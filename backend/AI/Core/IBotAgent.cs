@@ -4,8 +4,11 @@ using Warzone.AI.Spatial;
 
 namespace Warzone.AI.Core;
 
+/// <summary>
+/// Per-turn immutable context passed to an IBotAgent implementation.
+/// </summary>
 internal readonly record struct BotTurnContext(
-    GameRoom Room,
+    GameRoom? Room,
     LogisticsWorld World,
     IWorldReadContext ReadContext,
     IGameCommands Commands,
@@ -15,8 +18,10 @@ internal readonly record struct BotTurnContext(
     WorldIntelCache IntelCache,
     BotBlackboard Blackboard);
 
+/// <summary>
+/// Pluggable bot decision agent interface (default: UtilityV2BotAgent).
+/// </summary>
 internal interface IBotAgent
 {
-    BotEngineKind Kind { get; }
     void Act(in BotTurnContext context);
 }

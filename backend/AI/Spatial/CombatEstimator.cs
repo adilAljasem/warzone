@@ -35,6 +35,59 @@ internal readonly record struct ForceProfile(
     public double EffectiveCombatPower => TotalFighters <= 0
         ? 0.0
         : (TotalAttack * 0.55 + (AntiInfantryDef + AntiCavalryDef) * 0.225);
+
+    public static ForceProfile Combine(in ForceProfile a, in ForceProfile b)
+    {
+        if (a.TotalFighters <= 0) return b;
+        if (b.TotalFighters <= 0) return a;
+        var totalFighters = a.TotalFighters + b.TotalFighters;
+        var mounted = (a.MountedRatio * a.TotalFighters + b.MountedRatio * b.TotalFighters) / totalFighters;
+        var speed = a.MinSpeed <= 0 ? b.MinSpeed : b.MinSpeed <= 0 ? a.MinSpeed : Math.Min(a.MinSpeed, b.MinSpeed);
+        var smithy = (a.SmithyModifier * a.TotalFighters + b.SmithyModifier * b.TotalFighters) / totalFighters;
+        return new ForceProfile(
+            a.TotalAttack + b.TotalAttack,
+            a.AntiInfantryDef + b.AntiInfantryDef,
+            a.AntiCavalryDef + b.AntiCavalryDef,
+            mounted,
+            a.SiegePower + b.SiegePower,
+            speed,
+            totalFighters,
+            a.TotalWheatUpkeepPerMin + b.TotalWheatUpkeepPerMin,
+            a.TotalHitPoints + b.TotalHitPoints,
+            a.AttackerEffectiveDefVsInfantry + b.AttackerEffectiveDefVsInfantry,
+            a.AttackerEffectiveDefVsCavalry + b.AttackerEffectiveDefVsCavalry,
+            smithy,
+            a.RamCount + b.RamCount,
+            a.CatapultCount + b.CatapultCount,
+            a.GovernorCount + b.GovernorCount,
+            a.ScoutCount + b.ScoutCount,
+            a.WagonCount + b.WagonCount);
+    }
+
+    public static ForceProfile Scale(in ForceProfile p, double ratio)
+    {
+        var r = Math.Clamp(ratio, 0.0, 1.0);
+        if (r <= 0.0 || p.TotalFighters <= 0) return Empty;
+        if (r >= 0.999) return p;
+        return new ForceProfile(
+            p.TotalAttack * r,
+            p.AntiInfantryDef * r,
+            p.AntiCavalryDef * r,
+            p.MountedRatio,
+            p.SiegePower * r,
+            p.MinSpeed,
+            Math.Max(1, (int)Math.Round(p.TotalFighters * r)),
+            p.TotalWheatUpkeepPerMin * r,
+            p.TotalHitPoints * r,
+            p.AttackerEffectiveDefVsInfantry * r,
+            p.AttackerEffectiveDefVsCavalry * r,
+            p.SmithyModifier,
+            (int)Math.Round(p.RamCount * r),
+            (int)Math.Round(p.CatapultCount * r),
+            (int)Math.Round(p.GovernorCount * r),
+            (int)Math.Round(p.ScoutCount * r),
+            (int)Math.Round(p.WagonCount * r));
+    }
 }
 
 internal readonly record struct BattleEstimate(
@@ -42,6 +95,13 @@ internal readonly record struct BattleEstimate(
     double ExpectedAttackerLossRatio,
     double ExpectedDefenderLossRatio,
     bool RecommendedToEngage);
+
+internal readonly record struct BattleDurationEstimate(
+    double RemainingSeconds,
+    double AllySurvivalFractionAtEta,
+    double EnemySurvivalFractionAtEta,
+    bool ArrivesInTime,
+    bool AllyWinsWithoutHelp);
 
 /// <summary>
 /// Fast, allocation-free combat simulator calibrated to MultiArmyCombat.cs and Combat.cs rules:
@@ -248,6 +308,127 @@ internal static class CombatEstimator
 
         var recommended = winConfidence >= 0.60 && expectedAttLoss <= 0.65;
         return new BattleEstimate(winConfidence, expectedAttLoss, expectedDefLoss, recommended);
+    }
+
+    /// <summary>
+    /// Simulates remaining 5-second combat rounds (matching MultiArmyCombat.RoundPaceFactor)
+    /// to predict how many seconds an active battle will last and whether a reinforcement
+    /// with travel time <paramref name="reinforcementEtaSeconds"/> will arrive before it finishes.
+    /// Zero heap allocations.
+    /// </summary>
+    public static BattleDurationEstimate EstimateBattleTimeline(
+        in ForceProfile allySide,
+        in ForceProfile enemySide,
+        bool allyIsAttacker,
+        int currentRound,
+        double secondsUntilNextRound,
+        double reinforcementEtaSeconds)
+    {
+        if (allySide.TotalFighters <= 0 || allySide.TotalHitPoints <= 0)
+            return new BattleDurationEstimate(0.0, 0.0, 1.0, false, false);
+        if (enemySide.TotalFighters <= 0 || enemySide.TotalHitPoints <= 0)
+            return new BattleDurationEstimate(0.0, 1.0, 0.0, false, true);
+
+        var attacker = allyIsAttacker ? allySide : enemySide;
+        var defender = allyIsAttacker ? enemySide : allySide;
+
+        var attMounted = Math.Clamp(attacker.MountedRatio, 0.0, 1.0);
+        var defMounted = Math.Clamp(defender.MountedRatio, 0.0, 1.0);
+
+        var avgDefRawArmor =
+            ((1.0 - attMounted) * defender.AntiInfantryDef + attMounted * defender.AntiCavalryDef)
+            / Math.Max(1, defender.TotalFighters);
+        var defMitigation = 50.0 / (50.0 + Math.Max(0.0, avgDefRawArmor));
+        var baseAttackerDps = Math.Max(1e-6, attacker.TotalAttack * defMitigation);
+
+        var defenderOffense = (1.0 - attMounted) * defender.AntiInfantryDef + attMounted * defender.AntiCavalryDef;
+        var avgAttCappedArmor =
+            ((1.0 - defMounted) * attacker.AttackerEffectiveDefVsInfantry + defMounted * attacker.AttackerEffectiveDefVsCavalry)
+            / Math.Max(1, attacker.TotalFighters);
+        var attMitigation = 50.0 / (50.0 + Math.Max(0.0, avgAttCappedArmor));
+        var baseDefenderDps = Math.Max(1e-6, defenderOffense * attMitigation);
+
+        var initAttHp = Math.Max(1.0, attacker.TotalHitPoints);
+        var initDefHp = Math.Max(1.0, defender.TotalHitPoints);
+        var attHp = initAttHp;
+        var defHp = initDefHp;
+
+        var round = Math.Max(0, currentRound);
+        var t = Math.Max(0.0, secondsUntilNextRound);
+        var eta = Math.Max(0.0, reinforcementEtaSeconds);
+
+        var recordedAtEta = false;
+        var attFracAtEta = 1.0;
+        var defFracAtEta = 1.0;
+
+        if (eta <= t)
+        {
+            recordedAtEta = true;
+            attFracAtEta = 1.0;
+            defFracAtEta = 1.0;
+        }
+
+        // Simulate up to 60 rounds (300 seconds) matching MultiArmyCombat.AdvanceBattle (5s per round)
+        for (var step = 0; step < 60; step++)
+        {
+            round++;
+            var attFrac = Math.Clamp(attHp / initAttHp, 0.0, 1.0);
+            var defFrac = Math.Clamp(defHp / initDefHp, 0.0, 1.0);
+            var approxFighters = (int)Math.Round(attacker.TotalFighters * attFrac + defender.TotalFighters * defFrac);
+
+            var sizeBoost = 1.0 + Math.Min(0.30, Math.Max(0, approxFighters - 300) / 2400.0);
+            var roundBoost = round <= 10 ? 1.0 : 1.0 + Math.Min(2.0, (round - 10) * 0.12);
+            var pace = 0.22 * sizeBoost * roundBoost;
+
+            var dmgToDef = baseAttackerDps * attFrac * pace;
+            var dmgToAtt = baseDefenderDps * defFrac * pace;
+
+            defHp = Math.Max(0.0, defHp - dmgToDef);
+            attHp = Math.Max(0.0, attHp - dmgToAtt);
+
+            var postAttFrac = Math.Clamp(attHp / initAttHp, 0.0, 1.0);
+            var postDefFrac = Math.Clamp(defHp / initDefHp, 0.0, 1.0);
+
+            if (attHp <= 0.0 || defHp <= 0.0)
+            {
+                if (!recordedAtEta)
+                {
+                    attFracAtEta = postAttFrac;
+                    defFracAtEta = postDefFrac;
+                    recordedAtEta = true;
+                }
+                var allySurv = allyIsAttacker ? attFracAtEta : defFracAtEta;
+                var enemySurv = allyIsAttacker ? defFracAtEta : attFracAtEta;
+                var allyWins = allyIsAttacker ? (attHp > 0.0 && defHp <= 0.0) : (defHp > 0.0 && attHp <= 0.0);
+                // Require at least 1.5s margin before the finishing round so the army actually enters combat
+                var arrivesInTime = eta <= t - 1.5;
+                return new BattleDurationEstimate(t, allySurv, enemySurv, arrivesInTime, allyWins);
+            }
+
+            if (!recordedAtEta && t + 5.0 >= eta)
+            {
+                attFracAtEta = postAttFrac;
+                defFracAtEta = postDefFrac;
+                recordedAtEta = true;
+            }
+
+            t += 5.0;
+        }
+
+        // Prolonged battle (> 300s): reinforcement easily arrives in time
+        var finalAttFrac = Math.Clamp(attHp / initAttHp, 0.0, 1.0);
+        var finalDefFrac = Math.Clamp(defHp / initDefHp, 0.0, 1.0);
+        if (!recordedAtEta)
+        {
+            attFracAtEta = finalAttFrac;
+            defFracAtEta = finalDefFrac;
+        }
+        return new BattleDurationEstimate(
+            t,
+            allyIsAttacker ? attFracAtEta : defFracAtEta,
+            allyIsAttacker ? defFracAtEta : attFracAtEta,
+            eta <= t - 1.5,
+            allyIsAttacker ? finalAttFrac >= finalDefFrac : finalDefFrac >= finalAttFrac);
     }
 
     private static void AccumulateUnit(

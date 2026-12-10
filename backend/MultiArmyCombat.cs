@@ -286,6 +286,27 @@ public sealed partial class LogisticsWorld
         if (attackers.Length == 0 || defenders.Length == 0)
             EndBattle(battle, attackers.Length == 0 ? battle.Defender : battle.Attacker, now);
     }
+    internal bool IsRetreatEncircled(Army army, out int friendlyFighters, out int enemyFighters)
+    {
+        friendlyFighters = 0;
+        enemyFighters = 0;
+        var battle = battles.FirstOrDefault(b => b.Status == "Active" && b.ActiveContains(army));
+        if (battle is null) return false;
+        var isAttacker = battle.Attackers.Any(m => !m.Withdrawn && m.Army == army);
+        var friendlySide = isAttacker ? battle.Attackers : battle.Defenders;
+        var enemySide = isAttacker ? battle.Defenders : battle.Attackers;
+        friendlyFighters = Fighting(friendlySide).Sum(Fighters);
+        enemyFighters = Fighting(enemySide).Sum(Fighters);
+        return friendlyFighters > 0 && enemyFighters >= friendlyFighters * 2;
+    }
+
+    private void ValidateRetreatAllowed(Army army)
+    {
+        if (IsRetreatEncircled(army, out var friendlyFighters, out var enemyFighters))
+            throw new GameRuleException("encircled",
+                $"Cannot retreat: enemy forces ({enemyFighters}) outnumber your side ({friendlyFighters}) by 2:1 or more.");
+    }
+
     private void ApplyRetreatLoss(Army army,double now)
     {
         var battle=battles.FirstOrDefault(b=>b.Status=="Active"&&b.ActiveContains(army));

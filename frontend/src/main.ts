@@ -136,8 +136,6 @@ interface Snapshot {
     spectators?: SpectatorInfo[];
     speedMultiplier?: number;
     maskBots?: boolean;
-    isPaused?: boolean;
-    isAiArena?: boolean;
 }
 interface RoomSummary {
     id: string;
@@ -151,7 +149,6 @@ interface RoomSummary {
     isBotOnly?: boolean;
     maskBots?: boolean;
     isAmbient?: boolean;
-    isAiArena?: boolean;
 }
 interface AdminOnlinePlayer {
     playerId: string;
@@ -322,8 +319,6 @@ function syncWelcomeMatchmakingUi() {
     const isAr = currentLanguage() === "ar";
     const findLabel = document.getElementById("find-match-label");
     if (findLabel) findLabel.textContent = isAr ? "البحث عن جيم أونلاين (30د)" : "Find Online Match (30m)";
-    const blitzBtn = document.getElementById("play-blitz");
-    if (blitzBtn) blitzBtn.textContent = isAr ? "⚡ جيم سريع ضد البوتات (30د · 3x)" : "⚡ Instant Blitz vs AI (30m · 3x)";
     const tagline = document.getElementById("welcome-tagline");
     if (tagline) tagline.textContent = isAr ? "مباريات حاسمة في 30 دقيقة · 5 حضارات · تحالفات وخيانات" : "30-Min Fast Battles · 5 Civilizations · Alliances & Betrayals";
     const title = document.getElementById("matchmaking-title");
@@ -501,7 +496,7 @@ let dispatchAuto = true, campLoadedOnly = true, dispatchArmy = "new", preferredD
 let focusedMatchId = "", dismissedVictoryMatchId = "";
 let victoryRaf = 0, victoryKey = "";
 let clockReceived = performance.now();
-const now = () => state ? state.elapsedSeconds + (state.status === "Running" && !state.isPaused ? Math.min(2, (performance.now() - clockReceived) / 1000) * (state.speedMultiplier ?? 1) : 0) : 0;
+const now = () => state ? state.elapsedSeconds + (state.status === "Running" ? Math.min(2, (performance.now() - clockReceived) / 1000) * (state.speedMultiplier ?? 1) : 0) : 0;
 const ownArmies = () => state?.world?.armies.filter(a => a.ownerId === state!.you) ?? [];
 const army = () => ownArmies().find(a => a.id === activeArmy);
 const owner = (id: string | null | undefined) => state?.players.find(p => p.id === id)?.name ?? state?.spectators?.find(s => s.id === id)?.name ?? "Unclaimed";
@@ -529,14 +524,6 @@ function resetBetrayConfirm() {
     if (betrayConfirmTimer) { window.clearTimeout(betrayConfirmTimer); betrayConfirmTimer = 0; }
     betrayConfirmPlayerId = "";
 }
-
-type RoomPresetId = "blitz" | "standard" | "epic";
-let createRoomPreset: RoomPresetId = "blitz";
-const ROOM_PRESETS: Record<RoomPresetId, { durationMinutes: number; castleUnlockMinutes: number; resourceSpeed: number; shieldMinutes: number }> = {
-    blitz: { durationMinutes: 30, castleUnlockMinutes: 15, resourceSpeed: 3, shieldMinutes: 5 },
-    standard: { durationMinutes: 30, castleUnlockMinutes: 18, resourceSpeed: 2, shieldMinutes: 5 },
-    epic: { durationMinutes: 60, castleUnlockMinutes: 45, resourceSpeed: 1, shieldMinutes: 5 }
-};
 
 let streamerMode = false;
 let liveHudCollapsed = isMobilePhone();
@@ -1306,16 +1293,8 @@ function renderSpectatorBar() {
         return `<button type="button" class="spectator-follow-btn" data-action="focus-player-pos" data-id="${pos.x},${pos.y}" style="border-color:${esc(p.flagColor || "#94a3b8")}">${p.isBot ? "🤖 " : ""}${esc(p.name)}${stanceBadge}</button>`;
     }).join("");
     const currentSpeed = Math.round(state.speedMultiplier ?? 1);
-    const isPaused = !!state.isPaused;
-    const canControlPlayback = !!state.isAiArena || adminEnabled;
-    const playbackControls = canControlPlayback
-        ? `<div class="spectator-playback" data-no-translate>
-            <button type="button" class="spectator-speed-btn${isPaused ? " active" : ""}" data-action="arena-pause" title="${isPaused ? (isAr ? "استئناف" : "Resume") : (isAr ? "إيقاف مؤقت" : "Pause")}">${isPaused ? "▶" : "⏸"}</button>
-            ${[1, 2, 5, 10, 20].map(m => `<button type="button" class="spectator-speed-btn${!isPaused && currentSpeed === m ? " active" : ""}" data-action="arena-speed" data-id="${m}">${m}x</button>`).join("")}
-        </div>`
-        : "";
-    const speedTag = isPaused ? (isAr ? " · متوقف" : " · PAUSED") : currentSpeed > 1 ? ` · x${currentSpeed}` : "";
-    patchHtml(bar, `<span class="spectator-pill">👁 ${state.isAiArena ? (isAr ? "ساحة الذكاء الاصطناعي" : "AI Arena") : (isAr ? "وضع المشاهدة" : "Spectator Mode")}${speedTag}</span>${playbackControls}<div class="spectator-follow-list">${followButtons}</div>${button(isAr ? "مغادرة المشاهدة" : "Leave Match", "leave", "", "quiet")}`);
+    const speedTag = currentSpeed > 1 ? ` · x${currentSpeed}` : "";
+    patchHtml(bar, `<span class="spectator-pill">👁 ${isAr ? "وضع المشاهدة" : "Spectator Mode"}${speedTag}</span><div class="spectator-follow-list">${followButtons}</div>${button(isAr ? "مغادرة المشاهدة" : "Leave Match", "leave", "", "quiet")}`);
 }
 function renderWorld() {
     const inGame = !!state?.world;
@@ -2644,17 +2623,27 @@ function armyPanel() {
     const canSplit = !!info && running() && chosenSum > 0 && chosenSum < info.total && !blockedField;
     const confirmingDisband = !!info && chosenSum > 0 && disbandConfirmKey === currentDisbandKey(info.id, chosen);
 
+    const inActiveBattle = Boolean(battle && battle.status === "Active");
+    const armyIsAttacker = inActiveBattle && battle!.attackerArmyIds.includes(a.id);
+    const mySideTroops = inActiveBattle ? (armyIsAttacker ? battle!.attackerTroops : battle!.defenderTroops) : 0;
+    const enemySideTroops = inActiveBattle ? (armyIsAttacker ? battle!.defenderTroops : battle!.attackerTroops) : 0;
+    const retreatEncircled = inActiveBattle && mySideTroops > 0 && enemySideTroops >= mySideTroops * 2;
+    const recallLabel = inActiveBattle
+        ? (retreatEncircled ? (isAr ? "محاصَر (2:1+)" : "Encircled (2:1+)") : (isAr ? "انسحاب (-20%)" : "Retreat (-20%)"))
+        : (isAr ? "العودة للقرية" : "Return to village");
+    const recallDisabled = !running() || a.order === "Returning" || (inActiveBattle ? retreatEncircled : inCombat);
+
     const totalUnits = a.soldiers + a.wagons;
     return `${armyCountBanner(totalUnits, isAr, `${esc(t(a.order))} · ${a.soldiers.toLocaleString()} ${isAr ? "جندي" : "troops"} · ${a.wagons.toLocaleString()} ${isAr ? "عربة" : "wagons"}`)}
         ${stats}
         ${renderLootRow(carried, isAr ? "الموارد المحمولة" : "Carried resources")}
         ${renderCasualtiesGrid(a.wounded ?? 0, a.dead ?? 0, a.fled ?? 0, isAr)}
-        ${battle ? `<div class="battle-line"><strong>Battle · Round ${battle.round}</strong><p>${battle.attackerTroops} vs ${battle.defenderTroops} · ${time(battle.elapsed)}</p></div>` : ""}
+        ${battle ? `<div class="battle-line"><strong>Battle · Round ${battle.round}</strong><p>${battle.attackerTroops} vs ${battle.defenderTroops} · ${time(battle.elapsed)}${retreatEncircled ? `<br/><span style="color:#f87171">${isAr ? "محاصَر (تفوق العدو 2:1+) — لا يمكن الانسحاب" : "Encircled (outnumbered 2:1+) — Retreat blocked"}</span>` : ""}</p></div>` : ""}
         ${siege ? `<div class="battle-line"><strong>${siege.phase === "Persuading" ? "Establishing control" : "Siege in progress"}</strong><p>Gate ${Math.round(siege.gate)}% · Wall ${Math.round(siege.wall)}%<br/>Loyalty ${Math.round(siege.loyalty)}%</p></div>` : ""}
         ${info ? renderUnitSplitRows(info, isAr) : formationPortraits(a.formation, "Your army", "friendly")}
         ${afterSelect()}
         <div class="army-inspector-hint">${isAr ? "قلّل الأعداد عن الإجمالي لفصل جيش جديد، أو اختر عدداً واضغط «تسريح المحدد»، أو كليك يمين للأوامر." : "Reduce counts below total to split a new army, select counts to disband, or right-click to command."}</div>
-        <div class="panel-footer">${button(isAr ? "إنشاء جيش جديد" : "Create new army", "inspector-create-army", a.id, "primary wide", !canSplit)}${button(disbandButtonLabel(chosen, isAr, confirmingDisband), "inspector-disband", a.id, `danger wide${confirmingDisband ? " disband-confirm" : ""}`, !info || !running() || chosenSum <= 0 || blockedField)}${button(isAr ? "العودة للقرية" : "Return to village", "recall", a.id, "quiet wide", !running() || inCombat || a.order === "Returning")}</div>`;
+        <div class="panel-footer">${button(isAr ? "إنشاء جيش جديد" : "Create new army", "inspector-create-army", a.id, "primary wide", !canSplit)}${button(disbandButtonLabel(chosen, isAr, confirmingDisband), "inspector-disband", a.id, `danger wide${confirmingDisband ? " disband-confirm" : ""}`, !info || !running() || chosenSum <= 0 || blockedField)}${button(recallLabel, "recall", a.id, `${inActiveBattle && !retreatEncircled ? "danger" : "quiet"} wide`, recallDisabled)}</div>`;
 }
 function isArmyScouted(a: ArmyView): boolean {
     return Boolean(a.formation && Object.values(a.formation).some(n => n > 0) && (a.scoutedUntil == null || a.scoutedUntil > now()));
@@ -2755,13 +2744,8 @@ function lobbyPanel() {
     if (panelTab === "settings") {
         const t = s.settings;
         const ro = !isHost ? "disabled" : "";
-        const presetBar = isHost ? `<div class="preset-pills" data-no-translate>
-            <button type="button" class="preset-pill${t.durationMinutes === 30 && t.resourceSpeed === 3 ? " active" : ""}" data-action="lobby-preset" data-id="blitz">⚡ ${isAr ? "سريع / يوتيوب" : "Blitz / Stream"}<small>${isAr ? "30د · سرعة 3x · قلعة 15د" : "30m · 3x · Keep 15m"}</small></button>
-            <button type="button" class="preset-pill${t.durationMinutes === 30 && t.resourceSpeed === 2 ? " active" : ""}" data-action="lobby-preset" data-id="standard">⚔ ${isAr ? "متوازن" : "Standard"}<small>${isAr ? "30د · سرعة 2x · قلعة 18د" : "30m · 2x · Keep 18m"}</small></button>
-            <button type="button" class="preset-pill${t.durationMinutes === 60 && t.resourceSpeed === 1 ? " active" : ""}" data-action="lobby-preset" data-id="epic">🏰 ${isAr ? "ملحمي" : "Epic"}<small>${isAr ? "60د · سرعة 1x · قلعة 45د" : "60m · 1x · Keep 45m"}</small></button>
-        </div>` : "";
         return `<div class="lobby-settings-pane${!isHost ? " readonly" : ""}">
-            ${!isHost ? `<p class="muted">${isAr ? "هذه إعدادات الروم الحالية (منشئ الروم فقط يمكنه تعديلها)." : "Current room settings (only the host can modify them)."}</p>` : presetBar}
+            ${!isHost ? `<p class="muted">${isAr ? "هذه إعدادات الروم الحالية (منشئ الروم فقط يمكنه تعديلها)." : "Current room settings (only the host can modify them)."}</p>` : ""}
             <div class="form-grid">
                 <label>${isAr ? "عدد اللاعبين" : "Seats"}<input id="capacity" type="number" min="8" max="16" value="${t.capacity}" ${ro}/></label>
                 <label>${isAr ? "المدة (دقيقة)" : "Minutes"}<input id="duration" type="number" min="30" max="999" value="${t.durationMinutes}" ${ro}/></label>
@@ -3098,34 +3082,11 @@ function renderDrawer(force = false) {
         }).join("") || `<div class="rooms-empty">${isAr ? "لا توجد غرف مفتوحة حالياً. أنشئ غرفة جديدة لتبدأ المعركة." : "No open realms yet. Create one to begin."}</div>`;
         html = `<div class="rooms-browser">
             <section class="rooms-create-card">
-                ${button(isAr ? "⚡ دخول سريع أونلاين (انضمام أو إنشاء)" : "⚡ Quick Match (Auto-Join or Create)", "quick-match", "", "primary wide")}
-            </section>
-            <section class="rooms-create-card">
-                <div class="preset-pills" data-no-translate>
-                    <button type="button" class="preset-pill${createRoomPreset === "blitz" ? " active" : ""}" data-action="room-preset" data-id="blitz">⚡ ${isAr ? "سريع / يوتيوب" : "Blitz / Stream"}<small>${isAr ? "30د · سرعة 3x" : "30m · 3x"}</small></button>
-                    <button type="button" class="preset-pill${createRoomPreset === "standard" ? " active" : ""}" data-action="room-preset" data-id="standard">⚔ ${isAr ? "متوازن" : "Standard"}<small>${isAr ? "30د · سرعة 2x" : "30m · 2x"}</small></button>
-                    <button type="button" class="preset-pill${createRoomPreset === "epic" ? " active" : ""}" data-action="room-preset" data-id="epic">🏰 ${isAr ? "ملحمي" : "Epic"}<small>${isAr ? "60د · سرعة 1x" : "60m · 1x"}</small></button>
-                </div>
                 <div class="rooms-create-grid">
                     <label>${isAr ? "اسم الغرفة" : "Realm name"}<input id="room-name" maxlength="32" value="Sunmeadow friends"/></label>
                     <label>${isAr ? "عدد البوتات (0-7)" : "AI neighbors"}<input id="create-bots" type="number" min="0" max="7" value="3"/></label>
                 </div>
                 ${button(isAr ? "إنشاء غرفة جديدة" : "Create realm", "create", "", "primary wide")}
-            </section>
-            <section class="rooms-create-card ai-arena-card" data-no-translate>
-                <div class="ai-arena-header">
-                    <strong>🤖 ${isAr ? "ساحة اختبار الذكاء الاصطناعي (V2 ضد OLD)" : "AI Arena (UtilityV2 vs Legacy)"}</strong>
-                    <span class="room-pill live">${isAr ? "مشاهدة حية" : "Spectator"}</span>
-                </div>
-                <div class="rooms-create-grid">
-                    <label>${isAr ? "الصعوبة" : "Difficulty"}<select id="arena-difficulty"><option value="Hard" selected>Hard</option><option value="Normal">Normal</option><option value="Easy">Easy</option></select></label>
-                    <label>${isAr ? "الحجم" : "Match Size"}<select id="arena-size"><option value="4" selected>4v4 (8)</option><option value="6">6v6 (12)</option><option value="8">8v8 (16)</option></select></label>
-                </div>
-                <label class="ai-arena-fair-toggle">
-                    <input id="arena-fair" type="checkbox" checked />
-                    <span>${isAr ? "وضع التكافؤ العادل (تعطيل بونصات غش Hard لكلا الفريقين)" : "Fair Mode (disable Hard cheat bonuses for both teams)"}</span>
-                </label>
-                ${button(isAr ? "👁 تشغيل ومشاهدة ساحة V2 ضد OLD" : "👁 Launch & Spectate V2 vs OLD", "launch-ai-arena", "", "primary wide")}
             </section>
             <div class="rooms-list-header">
                 <span class="rooms-list-title">${isAr ? "الغرف المتاحة" : "Available Realms"} <span class="rooms-count-badge">${roomList.length}</span></span>
@@ -3634,29 +3595,6 @@ document.addEventListener("click", event => {
         }
         return;
     }
-    if (action === 'room-preset') {
-        if (id === 'blitz' || id === 'standard' || id === 'epic') {
-            createRoomPreset = id;
-            renderDrawer(true);
-        }
-        return;
-    }
-    if (action === 'lobby-preset') {
-        if (id === 'blitz' || id === 'standard' || id === 'epic') {
-            const p = ROOM_PRESETS[id];
-            const setVal = (elId: string, val: string | number) => {
-                const input = document.getElementById(elId) as HTMLInputElement | null;
-                if (input) input.value = String(val);
-            };
-            setVal('duration', p.durationMinutes);
-            setVal('castle-unlock', p.castleUnlockMinutes);
-            setVal('speed', p.resourceSpeed);
-            el('drawer').querySelectorAll<HTMLElement>('[data-action="lobby-preset"]').forEach(btn => {
-                btn.classList.toggle('active', btn.dataset.id === id);
-            });
-        }
-        return;
-    }
     if (action === 'toggle-streamer-mode') {
         streamerMode = !streamerMode;
         try { localStorage.setItem('warzone.streamerMode', String(streamerMode)); } catch { /* Optional */ }
@@ -3884,22 +3822,6 @@ document.addEventListener("click", event => {
             await command("RelocateVillage", state!.economy!.villageId, { x: selection?.position.x, y: selection?.position.y });
         else if (action === "castle-march")
             await command("CaptureCastle", activeArmy);
-        else if (action === "quick-match") {
-            roomList = await connection.invoke<RoomSummary[]>("ListRooms");
-            const open = roomList
-                .filter(r => r.status === "Lobby" && !r.isBotOnly && (r.humans + r.bots) < r.capacity)
-                .sort((a, b) => b.humans - a.humans)[0];
-            const initialTribe = el("tribe-picker").hidden ? "Random" : el<HTMLInputElement>("tribe").value;
-            const playerName = el<HTMLInputElement>("player-name").value;
-            if (open) {
-                render(await connection.invoke<Snapshot>("JoinRoom", open.id, playerName, initialTribe));
-                notice(currentLanguage() === "ar" ? `انضممت إلى ${open.name}!` : `Joined ${open.name}!`);
-            } else {
-                const realmTitle = currentLanguage() === "ar" ? "ساحة أونلاين سريعة" : "Quick Online Realm";
-                render(await connection.invoke<Snapshot>("CreateRoom", playerName, initialTribe, realmTitle, { capacity: 8, durationMinutes: 30, castleUnlockMinutes: 15, shieldMinutes: 5, resourceSpeed: 2, botCount: 4, botDifficulty: "Mixed" }));
-                notice(currentLanguage() === "ar" ? "تم إنشاء غرفة جديدة! انسخ رابط الدعوة لدعوة أصدقائك." : "Created a new realm! Copy the invite link for friends.");
-            }
-        }
         else if (action === "refresh") {
             roomList = await connection.invoke<RoomSummary[]>("ListRooms");
             syncLiveGamesBadge();
@@ -3916,35 +3838,11 @@ document.addEventListener("click", event => {
             const initialTribe = el("tribe-picker").hidden ? "Random" : el<HTMLInputElement>("tribe").value;
             const rawBots = (document.getElementById("create-bots") as HTMLInputElement | null)?.value;
             const createBots = Math.max(0, Math.min(7, Math.floor(rawBots !== undefined && rawBots !== "" ? Number(rawBots) : 3) || 0));
-            const preset = ROOM_PRESETS[createRoomPreset];
-            render(await connection.invoke<Snapshot>("CreateRoom", el<HTMLInputElement>("player-name").value, initialTribe, el<HTMLInputElement>("room-name").value, { capacity: 8, durationMinutes: preset.durationMinutes, castleUnlockMinutes: preset.castleUnlockMinutes, shieldMinutes: preset.shieldMinutes, resourceSpeed: preset.resourceSpeed, botCount: createBots, botDifficulty: "Mixed" }));
+            render(await connection.invoke<Snapshot>("CreateRoom", el<HTMLInputElement>("player-name").value, initialTribe, el<HTMLInputElement>("room-name").value, { capacity: 8, durationMinutes: 30, castleUnlockMinutes: 15, shieldMinutes: 5, resourceSpeed: 2, botCount: createBots, botDifficulty: "Mixed" }));
         }
         else if (action === "join") {
             const initialTribe = el("tribe-picker").hidden ? "Random" : el<HTMLInputElement>("tribe").value;
             render(await connection.invoke<Snapshot>("JoinRoom", id, el<HTMLInputElement>("player-name").value, initialTribe));
-        }
-        else if (action === "launch-ai-arena") {
-            const diff = (document.getElementById("arena-difficulty") as HTMLSelectElement | null)?.value || "Hard";
-            const perSide = Math.max(4, Math.min(8, Number((document.getElementById("arena-size") as HTMLSelectElement | null)?.value) || 4));
-            const fair = (document.getElementById("arena-fair") as HTMLInputElement | null)?.checked ?? true;
-            const spectatorName = el<HTMLInputElement>("player-name").value || "Spectator";
-            render(await connection.invoke<Snapshot>("CreateAiArena", spectatorName, perSide, diff, fair, 2, 5, 2));
-            el("welcome").hidden = true;
-            closePanel();
-        }
-        else if (action === "arena-speed") {
-            const mult = Math.max(1, Math.min(20, Number(id) || 1));
-            if (state?.isAiArena || adminEnabled) {
-                const updated = await connection.invoke<Snapshot>("SetArenaPlayback", mult, false);
-                render(updated);
-            }
-        }
-        else if (action === "arena-pause") {
-            if (state?.isAiArena || adminEnabled) {
-                const mult = Math.max(1, Math.min(20, Math.round(state?.speedMultiplier ?? 1)));
-                const updated = await connection.invoke<Snapshot>("SetArenaPlayback", mult, !state?.isPaused);
-                render(updated);
-            }
         }
         else if (action === "spectate") {
             render(await connection.invoke<Snapshot>("SpectateRoom", id, el<HTMLInputElement>("player-name").value || "Spectator"));
@@ -3991,7 +3889,7 @@ document.addEventListener("click", event => {
             render(null);
             roomList = await connection.invoke<RoomSummary[]>("ListRooms");
         }
-    }, !!action && ["quick-match", "refresh", "refresh-online-players", "create", "launch-ai-arena", "arena-speed", "arena-pause", "join", "spectate", "switch-to-spectator", "switch-to-player", "ready", "lobby-slot", "lobby-color", "start", "settings", "copy-invite", "copy-spectate", "leave"].includes(action));
+    }, !!action && ["refresh", "refresh-online-players", "create", "join", "spectate", "switch-to-spectator", "switch-to-player", "ready", "lobby-slot", "lobby-color", "start", "settings", "copy-invite", "copy-spectate", "leave"].includes(action));
 });
 el('language-picker').innerHTML = select('language-select', '', [{ value: 'ar', label: 'AR' }, { value: 'en', label: 'EN' }], currentLanguage());
 
@@ -4157,12 +4055,6 @@ el("cancel-matchmaking").onclick = () => {
     if (connection.state === HubConnectionState.Connected)
         void connection.invoke("CancelMatchmaking").catch(() => { /* ignore cancel error */ });
 };
-el("play-blitz").onclick = () => void perform(async () => {
-    const realmTitle = currentLanguage() === "ar" ? "معركة سريعة (30د · 3x)" : "Sunmeadow Blitz (3x)";
-    render(await connection.invoke<Snapshot>("CreateRoom", el<HTMLInputElement>("player-name").value, el<HTMLInputElement>("tribe").value, realmTitle, { capacity: 8, durationMinutes: 30, castleUnlockMinutes: 15, shieldMinutes: 5, resourceSpeed: 3, botCount: 7, botDifficulty: "Mixed" }));
-    await connection.invoke("SetReady", true);
-    render(await connection.invoke<Snapshot>("StartMatch"));
-}, true);
 el("multiplayer").onclick = () => void perform(async () => { roomList = await connection.invoke<RoomSummary[]>("ListRooms"); syncLiveGamesBadge(); el("welcome").hidden = true; openPanel("rooms"); }, true);
 el("play-tutorial").onclick = () => void perform(async () => {
     render(await connection.invoke<Snapshot>("CreateRoom", el<HTMLInputElement>("player-name").value, el<HTMLInputElement>("tribe").value, "Sunmeadow Valley (Tutorial)", { capacity: 8, durationMinutes: 30, castleUnlockMinutes: 20, shieldMinutes: 10, resourceSpeed: 2, botCount: 1, botDifficulty: "Easy" }));

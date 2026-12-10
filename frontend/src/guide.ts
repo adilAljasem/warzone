@@ -728,7 +728,7 @@ export class GameGuide {
                 </article>
                 <article class="guide-step-card">
                     <div class="guide-step-head"><span class="guide-step-badge">2</span><strong>${pick({ ar: 'السور والحداد والانسحاب', en: 'Wall, Smithy & Retreat' })}</strong></div>
-                    <p>${pick({ ar: 'الحدادة ترفع قوة الجيش +5%/مستوى. السور يعطي +4%/مستوى (8% للإغريق) بتوازن عادل دون مضاعفات مبالغة. تذكّر: سحب جيش من قتال أو حصار جارٍ يوقّع خسائر انسحاب 20%!', en: 'Smithy adds +5% power/lvl. Wall gives +4% protection/lvl (8% Greeks) with balanced counter-damage. Recalling an army out of active battle/siege inflicts 20% retreat losses!' })}</p>
+                    <p>${pick({ ar: 'الحدادة ترفع قوة الجيش +5%/مستوى. السور يعطي +4%/مستوى (8% للإغريق) بتوازن عادل دون مضاعفات مبالغة. تذكّر: سحب جيش من قتال أو حصار جارٍ يوقّع خسائر انسحاب 20%، وإذا كان إجمالي جيش الخصم في المعركة ضعف إجمالي طرفك أو أكثر (2:1+) يُمنع الانسحاب تماماً (محاصَر)!', en: 'Smithy adds +5% power/lvl. Wall gives +4% protection/lvl (8% Greeks) with balanced counter-damage. Recalling an army out of active battle/siege inflicts 20% retreat losses — and if the enemy side outnumbers your side 2:1 or more, retreat is blocked (encircled)!' })}</p>
                 </article>
                 <article class="guide-step-card">
                     <div class="guide-step-head"><span class="guide-step-badge">3</span><strong>${pick({ ar: 'أوضاع مهاجمة القرى', en: 'City Attack Modes' })}</strong></div>

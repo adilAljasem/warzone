@@ -33,32 +33,6 @@ public sealed class GameHub(GameServer server) : Hub
         throw new GameRuleException("player", "Invalid player or tribe.");
     }
 
-    public async Task<RoomSnapshot> CreateAiArena(
-        string spectatorName,
-        int botsPerSide = 4,
-        BotDifficulty difficulty = BotDifficulty.Hard,
-        bool disableHardBotBonuses = true,
-        double speedMultiplier = 1,
-        int shieldMinutes = 5,
-        double resourceSpeed = 2)
-    {
-        var previousRoomId = server.RoomIdFor(Actor);
-        var snapshot = server.CreateAiArena(Actor, spectatorName, botsPerSide, difficulty, disableHardBotBonuses, speedMultiplier, shieldMinutes, resourceSpeed);
-        await Clients.All.SendAsync("RoomsUpdated", server.ListRooms());
-        if (previousRoomId is not null && previousRoomId != snapshot.Id)
-            await BroadcastRoomAsync(previousRoomId);
-        await BroadcastRoomAsync(snapshot.Id, Context.ConnectionId);
-        return snapshot;
-    }
-
-    public async Task<RoomSnapshot> SetArenaPlayback(double speedMultiplier, bool paused)
-    {
-        var snapshot = server.SetArenaPlayback(Actor, speedMultiplier, paused);
-        await Clients.All.SendAsync("RoomsUpdated", server.ListRooms());
-        await BroadcastRoomAsync(snapshot.Id, Context.ConnectionId);
-        return snapshot;
-    }
-
     public async Task<RoomSnapshot> CreateRoom(string playerName, string tribe, string roomName, RoomSettings settings)
     {
         var previousRoomId = server.RoomIdFor(Actor);

@@ -252,53 +252,6 @@ public sealed class GameServer(TimeProvider time, ILogger<GameServer> logger)
         return names;
     }
 
-    public RoomSnapshot CreateAiArena(
-        Guid actor,
-        string spectatorName,
-        int botsPerSide,
-        BotDifficulty difficulty,
-        bool disableHardBotBonuses,
-        double speedMultiplier = 1,
-        int shieldMinutes = 5,
-        double resourceSpeed = 2)
-    {
-        lock (gate)
-        {
-            const int MaxActiveRooms = 100;
-            const int MaxActiveAiArenas = 4;
-            if (rooms.Count >= MaxActiveRooms) throw new GameRuleException("count", $"Total active room limit ({MaxActiveRooms}) exceeded.");
-            if (!admins.Contains(actor) && rooms.Values.Count(r => r.IsAiArena && r.Status == RoomStatus.Running) >= MaxActiveAiArenas)
-                throw new GameRuleException("count", $"Active AI Arena limit ({MaxActiveAiArenas}) reached. Join an existing Arena as spectator or wait for one to finish.");
-            if (!Enum.IsDefined(difficulty)) throw new GameRuleException("difficulty", "Invalid bot difficulty.");
-            var activeNames = CollectActivePlayerNamesLocked();
-            var label = $"AI Arena #{++botRoomSeq} (V2 vs OLD)";
-            var room = GameRoom.CreateAiArena(
-                label, actor, spectatorName, botsPerSide, difficulty, disableHardBotBonuses,
-                time.GetUtcNow(), speedMultiplier, shieldMinutes, resourceSpeed, reservedNames: activeNames);
-            if (memberships.ContainsKey(actor)) LeaveLocked(actor);
-            rooms.Add(room.Id, room);
-            memberships.Add(actor, room.Id);
-            roomsDirty = true;
-            lock (room.SyncRoot) return room.Snapshot(actor, Online);
-        }
-    }
-
-    public RoomSnapshot SetArenaPlayback(Guid actor, double speedMultiplier, bool paused)
-    {
-        lock (gate)
-        {
-            var room = RoomFor(actor);
-            var isAdmin = admins.Contains(actor);
-            lock (room.SyncRoot)
-            {
-                if (!room.IsAiArena && !isAdmin)
-                    throw new GameRuleException("permission", "Playback speed and pause controls are only available in AI Arena rooms or Admin mode.");
-                room.SetArenaPlayback(speedMultiplier, paused);
-                return room.Snapshot(actor, Online);
-            }
-        }
-    }
-
     public RoomSnapshot Create(Guid actor, string playerName, TribeType? tribe, string name, RoomSettings settings)
     {
         lock (gate)

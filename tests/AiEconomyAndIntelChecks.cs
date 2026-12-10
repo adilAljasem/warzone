@@ -90,7 +90,6 @@ internal static class AiEconomyAndIntelChecks
         {
             var settings = new RoomSettings(Capacity: 16, DurationMinutes: 30, ShieldMinutes: 5, ResourceSpeed: 2, BotCount: 16, BotDifficulty: BotDifficulty.Hard);
             var room = GameRoom.CreateBotMatch("IntelCache16", settings, DateTimeOffset.UtcNow, speedMultiplier: 1);
-            room.SetAllBotEngines(BotEngineKind.UtilityV2);
 
             // Window 1: t=0.25 (8 bots) and t=0.50 (8 bots) => all 16 bots act, only 1 cache refresh!
             room.Advance(0.25);
@@ -120,7 +119,6 @@ internal static class AiEconomyAndIntelChecks
             {
                 var settings = new RoomSettings(Capacity: 8, DurationMinutes: 30, ShieldMinutes: 10, ResourceSpeed: speed, BotCount: 8, BotDifficulty: BotDifficulty.Normal);
                 var room = GameRoom.CreateBotMatch($"EcoSpeed{speed}x", settings, DateTimeOffset.UtcNow, speedMultiplier: 1);
-                room.SetAllBotEngines(BotEngineKind.UtilityV2);
 
                 // Simulate 8 minutes (1920 ticks * 0.25s = 480s)
                 for (var step = 0; step < 1920; step++)
@@ -184,34 +182,24 @@ internal static class AiEconomyAndIntelChecks
                 $"EconomyBrain makes zero building upgrade attempts while Besieged (observed {buildingUpgradesAttempted})");
         }
 
-        // 4. Short live simulation: 6 UtilityV2 bots vs 6 Legacy bots at 20x speed multiplier
+        // 4. Short live simulation: 12 UtilityV2 bots at 20x speed multiplier
         {
             var settings = new RoomSettings(Capacity: 12, DurationMinutes: 30, ShieldMinutes: 0, ResourceSpeed: 2, BotCount: 12, BotDifficulty: BotDifficulty.Mixed, CastleUnlockMinutes: 10);
-            var room = GameRoom.CreateBotMatch("V2vsLegacy", settings, DateTimeOffset.UtcNow, speedMultiplier: 20);
+            var room = GameRoom.CreateBotMatch("UtilityV2Live20x", settings, DateTimeOffset.UtcNow, speedMultiplier: 20);
             var allBots = room.Players.Values.Where(p => p.IsBot).ToArray();
-            var v2Ids = new HashSet<Guid>();
-            var legacyIds = new HashSet<Guid>();
-            for (var i = 0; i < allBots.Length; i++)
-            {
-                var engine = i % 2 == 0 ? BotEngineKind.UtilityV2 : BotEngineKind.Legacy;
-                room.SetBotEngine(allBots[i].Id, engine);
-                if (engine == BotEngineKind.UtilityV2) v2Ids.Add(allBots[i].Id);
-                else legacyIds.Add(allBots[i].Id);
-            }
 
             // 150 calls * 20x * 0.25s = 750 simulated seconds (12.5 minutes, past Castle unlock at 10m)
             for (var tick = 0; tick < 150 && room.Status == RoomStatus.Running; tick++)
                 room.Advance(0.25);
 
-            Check(room.Status != RoomStatus.Faulted, "Mixed UtilityV2 vs Legacy 20x match runs without faulting");
-            var v2Decisions = v2Ids.Sum(id => room.BotOrchestrator.GetOrCreateBlackboard(id).EconomyDecisionCount);
-            Check(v2Decisions > 100, $"UtilityV2 bots executed EconomyBrain actively ({v2Decisions} turns)");
+            Check(room.Status != RoomStatus.Faulted, "12-bot UtilityV2 20x match runs without faulting");
+            var v2Decisions = allBots.Sum(b => room.BotOrchestrator.GetOrCreateBlackboard(b.Id).EconomyDecisionCount);
+            Check(v2Decisions > 200, $"UtilityV2 bots executed EconomyBrain actively ({v2Decisions} turns)");
 
-            var v2AvgMainHall = allBots.Where(b => v2Ids.Contains(b.Id) && b.Economy is not null).Select(b => (double)b.Economy!.BuildingLevel(BuildingType.MainHall)).DefaultIfEmpty(0).Average();
-            var legAvgMainHall = allBots.Where(b => legacyIds.Contains(b.Id) && b.Economy is not null).Select(b => (double)b.Economy!.BuildingLevel(BuildingType.MainHall)).DefaultIfEmpty(0).Average();
-            var v2Disbands = v2Ids.Sum(id => room.BotOrchestrator.GetOrCreateBlackboard(id).DisbandCount);
-            Check(v2AvgMainHall >= 3.0, $"UtilityV2 bots upgraded MainHall well in live combat (avg={v2AvgMainHall:0.0}, legacy avg={legAvgMainHall:0.0})");
-            Console.WriteLine($"[Sprint 2 V2 vs Legacy @20x, {room.ElapsedSeconds:0}s] V2 Avg MainHall={v2AvgMainHall:0.0}, Legacy Avg MainHall={legAvgMainHall:0.0}, V2 Disbands={v2Disbands}, IntelRefreshes={room.BotOrchestrator.IntelCache.RefreshCount}");
+            var v2AvgMainHall = allBots.Where(b => b.Economy is not null).Select(b => (double)b.Economy!.BuildingLevel(BuildingType.MainHall)).DefaultIfEmpty(0).Average();
+            var v2Disbands = allBots.Sum(b => room.BotOrchestrator.GetOrCreateBlackboard(b.Id).DisbandCount);
+            Check(v2AvgMainHall >= 3.0, $"UtilityV2 bots upgraded MainHall well in live combat (avg={v2AvgMainHall:0.0})");
+            Console.WriteLine($"[Sprint 2 UtilityV2 12-Bot @20x, {room.ElapsedSeconds:0}s] Avg MainHall={v2AvgMainHall:0.0}, Disbands={v2Disbands}, IntelRefreshes={room.BotOrchestrator.IntelCache.RefreshCount}");
         }
 
         return checks;

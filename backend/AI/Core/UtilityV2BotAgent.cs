@@ -20,8 +20,6 @@ internal sealed class UtilityV2BotAgent : IBotAgent
     private readonly ArmyMicroController microController = new();
     private readonly MilitaryBrain militaryBrain = new();
 
-    public BotEngineKind Kind => BotEngineKind.UtilityV2;
-
     public void Act(in BotTurnContext context)
     {
         var player = context.Player;
@@ -52,7 +50,7 @@ internal sealed class UtilityV2BotAgent : IBotAgent
         var microHandled = microController.Act(in context, cache, blackboard, in plan, in diffProfile, in tribeProfile, dispatcher);
 
         // 6. Multi-front Fair Fog-of-War Utility MilitaryBrain
-        if (diff == BotDifficulty.Hard || context.ElapsedSeconds > 8 || plan.Stance == StrategicStance.Defend)
+        if (diff == BotDifficulty.Hard || context.ElapsedSeconds > 8 || plan.Stance == StrategicStance.Defend || context.ReadContext.Battles.Count > 0)
             militaryBrain.Act(in context, cache, blackboard, in plan, in diffProfile, in persProfile, in tribeProfile, dispatcher, microHandled);
     }
 }

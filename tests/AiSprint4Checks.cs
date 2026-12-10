@@ -151,10 +151,10 @@ public static class AiSprint4Checks
 
         // 3. Mongol Nomad Relocation (ArmyMicroController + TribeStrategyProfile)
         {
-            // AI Arena with 4 bots/side deterministically spawns all tribes including Romans (0) and Mongols (3)
-            var arena = GameRoom.CreateAiArena("MongolArena", Guid.Empty, "", 4, BotDifficulty.Hard, true, DateTimeOffset.UtcNow, 1, 5, 2, 30, 10);
-            var actualMongol = arena.Players.Values.First(p => p.BotEngine == BotEngineKind.UtilityV2 && p.Economy!.Village.Tribe == TribeType.Mongols);
-            var actualRoman = arena.Players.Values.First(p => p.BotEngine == BotEngineKind.UtilityV2 && p.Economy!.Village.Tribe == TribeType.Romans);
+            // 8-bot match deterministically spawns all tribes including Romans and Mongols
+            var arena = GameRoom.CreateBotMatch("MongolMatch", new RoomSettings(Capacity: 8, DurationMinutes: 30, ShieldMinutes: 5, ResourceSpeed: 2, BotCount: 8, BotDifficulty: BotDifficulty.Hard, CastleUnlockMinutes: 10), DateTimeOffset.UtcNow, speedMultiplier: 1);
+            var actualMongol = arena.Players.Values.First(p => p.IsBot && p.Economy!.Village.Tribe == TribeType.Mongols);
+            var actualRoman = arena.Players.Values.First(p => p.IsBot && p.Economy!.Village.Tribe == TribeType.Romans);
             var mongolEco = actualMongol.Economy!;
             var romanEco = actualRoman.Economy!;
 
@@ -288,12 +288,17 @@ public static class AiSprint4Checks
 
         // 4.5. Crown Keep Hold Lock, Allied Handoff (No Reset), and Automatic Loot-Pickup Convoy (Zero Escort Deadlock)
         {
-            var arena = GameRoom.CreateAiArena("CastleAndLootTest", Guid.Empty, "", 4, BotDifficulty.Hard, true, DateTimeOffset.UtcNow, 1, 0, 2, 30, 1);
-            var team1 = arena.Players.Values.Where(p => p.Team == 1).ToArray();
-            var team2 = arena.Players.Values.Where(p => p.Team == 2).ToArray();
+            var arena = GameRoom.CreateBotMatch("CastleAndLootTest", new RoomSettings(Capacity: 8, DurationMinutes: 30, ShieldMinutes: 0, ResourceSpeed: 2, BotCount: 8, BotDifficulty: BotDifficulty.Hard, CastleUnlockMinutes: 1), DateTimeOffset.UtcNow, speedMultiplier: 1);
+            var allBots = arena.Players.Values.Where(p => p.IsBot).ToArray();
+            var team1 = allBots[..4];
+            var team2 = allBots[4..];
             var holderBot = team1[0];
             var allyBot = team1[1];
             var enemyBot = team2[0];
+            // Form real alliance between holderBot and allyBot using the alliance request ID
+            arena.Execute(holderBot.Id, new(Guid.NewGuid(), CommandKind.ProposeAlliance, allyBot.Id));
+            var hReq = arena.WorldReadContext!.PendingAllianceRequestsFor(allyBot.Id).First(r => r.SenderId == holderBot.Id);
+            arena.Execute(allyBot.Id, new(Guid.NewGuid(), CommandKind.RespondAlliance, hReq.Id, Enabled: true));
 
             var readCtx = arena.WorldReadContext!;
             var world = arena.World!;
@@ -517,53 +522,88 @@ public static class AiSprint4Checks
                 ecoBrain.Act(in vCtx, cache, bbVictim, in expandPlan);
                 Check(victim.Economy.HasJobInLane("MainHall"),
                     "EconomyBrain prioritizes training Conquest Governor in MainHall lane once MainHall >= 5");
+
+                // Test J: Battle Reinforcement Arrival-Time ETA (only reinforce if arriving before battle ends!)
+                {
+                    var allyFighting = CombatEstimator.FromUnitCounts(new Dictionary<string, int> { ["romans-infantry"] = 25 }, smithyLevel: 1);
+                    var enemyStrong = CombatEstimator.FromUnitCounts(new Dictionary<string, int> { ["greeks-heavycavalry"] = 25 }, smithyLevel: 1);
+                    var closeSpearHelp = CombatEstimator.FromUnitCounts(new Dictionary<string, int> { ["romans-spearman"] = 85 }, smithyLevel: 1);
+                    var smallLateHelp = CombatEstimator.FromUnitCounts(new Dictionary<string, int> { ["romans-infantry"] = 25 }, smithyLevel: 1);
+
+                    // Enemy 25 HeavyCavalry attacks our ally's 25 Infantry (allyIsAttacker: false) -> short lopsided battle!
+                    var fastTimeline = CombatEstimator.EstimateBattleTimeline(allyFighting, enemyStrong, allyIsAttacker: false, currentRound: 1, secondsUntilNextRound: 2.0, reinforcementEtaSeconds: 3.0);
+                    var lateTimeline = CombatEstimator.EstimateBattleTimeline(allyFighting, enemyStrong, allyIsAttacker: false, currentRound: 1, secondsUntilNextRound: 2.0, reinforcementEtaSeconds: 60.0);
+                    Check(fastTimeline.RemainingSeconds > 5.0 && fastTimeline.ArrivesInTime && fastTimeline.AllySurvivalFractionAtEta > 0.3,
+                        $"Fast close reinforcement arrives in time before battle ends (rem={fastTimeline.RemainingSeconds:0.0}s, allySurv={fastTimeline.AllySurvivalFractionAtEta:0.00})");
+                    Check(!lateTimeline.ArrivesInTime && lateTimeline.AllySurvivalFractionAtEta <= 0.01 && !lateTimeline.AllyWinsWithoutHelp,
+                        $"Distant slow reinforcement accurately predicts battle will finish before arrival (rem={lateTimeline.RemainingSeconds:0.0}s)");
+
+                    var assistTask = new MilitaryTask(
+                        MilitaryTaskKind.AttackArmy,
+                        Guid.NewGuid(),
+                        new Position(1000, 1000),
+                        0.84,
+                        enemyStrong,
+                        1.0,
+                        false,
+                        FormationPurpose.FastRaid,
+                        AttackObjective.Raid,
+                        OasisMode.Capture,
+                        2,
+                        "Assist",
+                        AlliedBattleSupport: allyFighting,
+                        AllyIsAttackerInBattle: false,
+                        BattleRound: 1,
+                        BattleSecondsUntilNextRound: 2.0,
+                        IsActiveBattleAssist: true);
+
+                    var canLateHelp = MilitaryBrain.EvaluateBattleAssistViability(smallLateHelp, travelDistance: 1200.0, travelSpeed: 22.0, assistTask, in hardProfile, out _);
+                    var canFastHelp = MilitaryBrain.EvaluateBattleAssistViability(closeSpearHelp, travelDistance: 120.0, travelSpeed: 40.0, assistTask, in hardProfile, out var fastConf);
+                    Check(!canLateHelp, "MilitaryBrain refuses to send distant slow reinforcement that arrives AFTER battle ends");
+                    Check(canFastHelp && fastConf >= 0.45, $"MilitaryBrain approves close/fast reinforcement that arrives in time to swing the battle (conf={fastConf:0.00})");
+
+                    // Already-won ally fight: late arrival must be skipped even when reinforcement is strong
+                    var winningAlly = CombatEstimator.FromUnitCounts(new Dictionary<string, int> { ["romans-heavycavalry"] = 60 }, smithyLevel: 1);
+                    var weakEnemy = CombatEstimator.FromUnitCounts(new Dictionary<string, int> { ["greeks-infantry"] = 18 }, smithyLevel: 1);
+                    var wonTask = assistTask with { AlliedBattleSupport = winningAlly, ExpectedDefense = weakEnemy, AllyIsAttackerInBattle = true };
+                    var skipAlreadyWon = MilitaryBrain.EvaluateBattleAssistViability(closeSpearHelp, travelDistance: 950.0, travelSpeed: 24.0, wonTask, in hardProfile, out _);
+                    Check(!skipAlreadyWon, "MilitaryBrain skips late reinforcement when ally will already win before arrival");
+                }
             }
         }
 
-        // 5. Default Engine Switchover + Fair Hard (1.0x) + Final 4v4 Fair Fog-of-War AI Arena Benchmark
+        // 5. Fair Hard UtilityV2 (1.0x) + Full 8-Bot Fair Fog-of-War Benchmark
         {
-            // Verify standard room defaults to UtilityV2 and gives UtilityV2 Hard bots fair 1.0x economy (no 2x cheat)
+            // Verify standard room runs UtilityV2 Hard bots with fair 1.0x economy (no 2x cheat)
             var stdSettings = new RoomSettings(Capacity: 8, DurationMinutes: 30, ShieldMinutes: 5, ResourceSpeed: 2, BotCount: 7, BotDifficulty: BotDifficulty.Hard);
-            var stdRoom = new GameRoom(Guid.NewGuid(), "Player1", TribeType.Romans, "DefaultSwitchCheck", stdSettings, DateTimeOffset.UtcNow);
+            var stdRoom = new GameRoom(Guid.NewGuid(), "Player1", TribeType.Romans, "FairCheck", stdSettings, DateTimeOffset.UtcNow);
             stdRoom.SetReady(stdRoom.HostId, true);
             stdRoom.Start(stdRoom.HostId, _ => true);
 
             var stdBots = stdRoom.Players.Values.Where(p => p.IsBot).ToArray();
-            Check(stdBots.All(b => stdRoom.BotEngineFor(b.Id) == BotEngineKind.UtilityV2),
-                "All standard room bots now default to BotEngineKind.UtilityV2");
+            Check(stdBots.Length == 7, "Standard room spawned 7 Hard bots");
             Check(stdBots.All(b => Math.Abs(b.Economy!.BotResourceMultiplier - 1.0) < 0.001),
                 "Hard UtilityV2 bots run 100% fair (BotResourceMultiplier == 1.0, zero 2x resource cheat)");
 
-            // Final 2-match 4v4 Fair Hard AI Arena series: UtilityV2 (WITH Fair Fog-of-War!) vs Legacy (with full peek)
-            long totalV2Score = 0, totalOldScore = 0;
-            int totalV2Kills = 0, totalOldKills = 0;
-            double totalV2Castle = 0, totalOldCastle = 0;
-            int totalV2Retreats = 0, totalV2Relocs = 0, crownWinsV2 = 0;
+            // 2-match 8-bot Fair Fog-of-War Hard UtilityV2 @20x stress & performance series
+            long totalScore = 0;
+            int totalKills = 0, totalRetreats = 0, totalRelocs = 0, crownWins = 0;
+            double totalCastle = 0;
             var maxAvgTickMs = 0.0;
 
             for (var match = 1; match <= 2; match++)
             {
                 var spectatorId = Guid.NewGuid();
-                var arena = GameRoom.CreateAiArena(
-                    name: $"Sprint4 Fair Fog Arena #{match}",
-                    spectatorId: spectatorId,
-                    spectatorName: "Benchmark",
-                    botsPerSide: 4,
-                    difficulty: BotDifficulty.Hard,
-                    disableHardBotBonuses: true,
-                    now: DateTimeOffset.UtcNow,
-                    speedMultiplier: 20,
-                    shieldMinutes: 5,
-                    resourceSpeed: 2,
-                    durationMinutes: 30,
-                    castleUnlockMinutes: 12);
+                var settings = new RoomSettings(Capacity: 8, DurationMinutes: 30, ShieldMinutes: 5, ResourceSpeed: 2, BotCount: 8, BotDifficulty: BotDifficulty.Hard, CastleUnlockMinutes: 12);
+                var room = GameRoom.CreateBotMatch($"Sprint4 Fair Fog Match #{match}", settings, DateTimeOffset.UtcNow, speedMultiplier: 20);
+                room.JoinSpectator(spectatorId, "Benchmark");
 
                 var sw = Stopwatch.StartNew();
                 const int ticks = 300; // 300 * 0.25s * 20x = 1500s (25 minutes of match time)
                 var ranTicks = 0;
-                for (var i = 0; i < ticks && arena.Status == RoomStatus.Running; i++)
+                for (var i = 0; i < ticks && room.Status == RoomStatus.Running; i++)
                 {
-                    arena.Advance(0.25);
+                    room.Advance(0.25);
                     ranTicks++;
                 }
                 sw.Stop();
@@ -571,41 +611,34 @@ public static class AiSprint4Checks
                 var avgSingleStepMs = (sw.Elapsed.TotalMilliseconds / Math.Max(1, ranTicks)) / 20.0;
                 if (avgSingleStepMs > maxAvgTickMs) maxAvgTickMs = avgSingleStepMs;
 
-                var arenaBots = arena.Players.Values.Where(p => p.IsBot).ToArray();
-                var v2Ids = arenaBots.Where(b => b.BotEngine == BotEngineKind.UtilityV2).Select(b => b.Id).ToHashSet();
-                var oldIds = arenaBots.Where(b => b.BotEngine == BotEngineKind.Legacy).Select(b => b.Id).ToHashSet();
-
-                var snap = arena.Snapshot(spectatorId, _ => true);
+                var bots = room.Players.Values.Where(p => p.IsBot).ToArray();
+                var snap = room.Snapshot(spectatorId, _ => true);
                 var rankings = snap.World!.Warfare.Rankings;
-                var v2Score = rankings.Where(r => v2Ids.Contains(r.PlayerId)).Sum(r => r.Score);
-                var oldScore = rankings.Where(r => oldIds.Contains(r.PlayerId)).Sum(r => r.Score);
-                var v2Kills = rankings.Where(r => v2Ids.Contains(r.PlayerId)).Sum(r => r.Kills);
-                var oldKills = rankings.Where(r => oldIds.Contains(r.PlayerId)).Sum(r => r.Kills);
-                var v2Castle = rankings.Where(r => v2Ids.Contains(r.PlayerId)).Sum(r => r.CastleSeconds);
-                var oldCastle = rankings.Where(r => oldIds.Contains(r.PlayerId)).Sum(r => r.CastleSeconds);
-                var v2Retreats = v2Ids.Sum(id => arena.BotOrchestrator.GetOrCreateBlackboard(id).TacticalRetreatsCount);
-                var v2Relocs = v2Ids.Sum(id => arena.BotOrchestrator.GetOrCreateBlackboard(id).RelocationsCount);
+                var score = rankings.Sum(r => r.Score);
+                var kills = rankings.Sum(r => r.Kills);
+                var castle = rankings.Sum(r => r.CastleSeconds);
+                var retreats = bots.Sum(b => room.BotOrchestrator.GetOrCreateBlackboard(b.Id).TacticalRetreatsCount);
+                var relocs = bots.Sum(b => room.BotOrchestrator.GetOrCreateBlackboard(b.Id).RelocationsCount);
 
-                if (arena.EndReason == "CrownKeep" && arena.Result is { WinnerIds.Length: > 0 } && v2Ids.Contains(arena.Result.WinnerIds[0]))
-                    crownWinsV2++;
+                if (room.EndReason == "CrownKeep" && room.Result is { WinnerIds.Length: > 0 })
+                    crownWins++;
 
-                totalV2Score += v2Score; totalOldScore += oldScore;
-                totalV2Kills += v2Kills; totalOldKills += oldKills;
-                totalV2Castle += v2Castle; totalOldCastle += oldCastle;
-                totalV2Retreats += v2Retreats; totalV2Relocs += v2Relocs;
+                totalScore += score;
+                totalKills += kills;
+                totalCastle += castle;
+                totalRetreats += retreats;
+                totalRelocs += relocs;
 
-                Check(arena.Status is RoomStatus.Running or RoomStatus.Finished, $"Sprint 4 AI Arena #{match} ran cleanly without faulting");
+                Check(room.Status is RoomStatus.Running or RoomStatus.Finished, $"Sprint 4 8-Bot Match #{match} ran cleanly without faulting");
                 Console.WriteLine(
-                    $"  [Sprint4 Arena #{match} 4v4 Fair Fog-of-War Hard @20x, {arena.ElapsedSeconds:0}s | Status={arena.Status} ({arena.EndReason ?? "Running"})] " +
-                    $"V2(Score={v2Score}, Kills={v2Kills}, CastleSec={v2Castle:0}, Retreats={v2Retreats}, Relocs={v2Relocs}) vs " +
-                    $"Legacy(Score={oldScore}, Kills={oldKills}, CastleSec={oldCastle:0}) | AvgSingleTick={avgSingleStepMs:0.00}ms");
+                    $"  [Sprint4 Match #{match} 8-Bot Fair Fog-of-War Hard @20x, {room.ElapsedSeconds:0}s | Status={room.Status} ({room.EndReason ?? "Running"})] " +
+                    $"Score={score}, Kills={kills}, CastleSec={castle:0}, Retreats={retreats}, Relocs={relocs} | AvgSingleTick={avgSingleStepMs:0.00}ms");
             }
 
             Console.WriteLine(
-                $"  [Sprint4 2-Match Series Totals] V2(Score={totalV2Score}, Kills={totalV2Kills}, CastleSec={totalV2Castle:0}, CrownWins={crownWinsV2}) vs " +
-                $"Legacy(Score={totalOldScore}, Kills={totalOldKills}, CastleSec={totalOldCastle:0})");
+                $"  [Sprint4 2-Match Series Totals] Score={totalScore}, Kills={totalKills}, CastleSec={totalCastle:0}, Retreats={totalRetreats}, Relocs={totalRelocs}, CrownWins={crownWins}");
 
-            Check(totalV2Score > totalOldScore, $"Fair Fog-of-War UtilityV2 outperforms Legacy across 2-match series ({totalV2Score} vs {totalOldScore})");
+            Check(totalScore > 10000 && totalKills > 100, $"Fair Fog-of-War UtilityV2 drives active full matches (Score={totalScore}, Kills={totalKills})");
             Check(maxAvgTickMs < 3.0, $"Single-tick latency stays well below 3.0ms ({maxAvgTickMs:0.00}ms)");
         }
 

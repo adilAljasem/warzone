@@ -7,32 +7,21 @@ namespace Warzone.AI.Core;
 /// <summary>
 /// Coordinates per-room bot execution with staggered time-slicing across ticks,
 /// owns the shared per-room WorldIntelCache and per-bot BotBlackboards, and
-/// dispatches each bot to its configured IBotAgent engine (Legacy vs. UtilityV2).
+/// dispatches every bot to UtilityV2BotAgent.
 /// </summary>
 internal sealed class BotOrchestrator
 {
-    private readonly Dictionary<BotEngineKind, IBotAgent> agents = [];
+    private IBotAgent agent = new UtilityV2BotAgent();
     private readonly Dictionary<Guid, BotBlackboard> blackboards = [];
-    private readonly IBotAgent fallbackAgent;
     private readonly List<RoomPlayer> dueBuffer = [];
 
     public WorldIntelCache IntelCache { get; } = new();
 
-    public BotOrchestrator()
+    public void RegisterAgent(IBotAgent customAgent)
     {
-        fallbackAgent = new LegacyBotAgent();
-        agents[BotEngineKind.Legacy] = fallbackAgent;
-        agents[BotEngineKind.UtilityV2] = new UtilityV2BotAgent();
+        ArgumentNullException.ThrowIfNull(customAgent);
+        agent = customAgent;
     }
-
-    public void RegisterAgent(IBotAgent agent)
-    {
-        ArgumentNullException.ThrowIfNull(agent);
-        agents[agent.Kind] = agent;
-    }
-
-    public IBotAgent ResolveAgent(BotEngineKind kind) =>
-        agents.TryGetValue(kind, out var agent) ? agent : fallbackAgent;
 
     public BotBlackboard GetOrCreateBlackboard(Guid playerId)
     {
@@ -102,18 +91,13 @@ internal sealed class BotOrchestrator
     {
         dueBuffer.Clear();
         var totalBots = 0;
-        var needsSharedIntel = false;
 
         foreach (var player in room.Players.Values)
         {
             if (!player.IsBot) continue;
             totalBots++;
             if (player.NextBotAction <= elapsedSeconds)
-            {
                 dueBuffer.Add(player);
-                if (player.BotEngine != BotEngineKind.Legacy)
-                    needsSharedIntel = true;
-            }
         }
 
         if (dueBuffer.Count == 0) return;
@@ -128,9 +112,8 @@ internal sealed class BotOrchestrator
                 dueBuffer[i].NextBotAction = elapsedSeconds + GameLoop.StepSeconds;
         }
 
-        // Refresh shared room intel at most once per 0.5s window across all non-Legacy bots
-        if (needsSharedIntel)
-            IntelCache.EnsureFresh(readContext);
+        // Refresh shared room intel at most once per 0.5s window across all bots
+        IntelCache.EnsureFresh(readContext);
 
         var runCount = Math.Min(dueBuffer.Count, maxBotsThisTick);
         for (var i = 0; i < runCount; i++)
@@ -140,7 +123,6 @@ internal sealed class BotOrchestrator
             if (player.Economy is null) continue;
 
             var diff = player.EffectiveDifficulty(room.Settings.BotDifficulty);
-            var agent = ResolveAgent(player.BotEngine);
             var blackboard = GetOrCreateBlackboard(player.Id);
             var turn = new BotTurnContext(room, world, readContext, room, player, diff, elapsedSeconds, IntelCache, blackboard);
             agent.Act(in turn);

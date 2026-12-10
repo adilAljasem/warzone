@@ -35,7 +35,7 @@ internal static class AiFoundationChecks
             eco.Besieged = true;
             Check(!eco.CanUpgrade(mainHall), "CanUpgrade blocks building upgrades while Besieged");
 
-            // BotController.ActEconomy must not attempt building upgrades when Besieged
+            // EconomyBrain must not attempt building upgrades when Besieged
             var attemptedBuildingUpgrade = false;
             var spyCmds = new SpyCommands(cmd =>
             {
@@ -43,8 +43,15 @@ internal static class AiFoundationChecks
                     attemptedBuildingUpgrade = true;
                 return new CommandResult(cmd.RequestId, false, "siege", "Blocked");
             });
-            BotController.ActEconomy(spyCmds, owner, eco.Snapshot(3.0), BotPersonality.Defensive, BotDifficulty.Hard);
-            Check(!attemptedBuildingUpgrade, "BotController.ActEconomy does not attempt building upgrades while Besieged");
+            var besiegedWorld = new LogisticsWorld([eco], terrainSeed: 11);
+            var botPlayer = new RoomPlayer(owner, "Bot", TribeType.Romans, "#2563eb", BotPersonality.Defensive, BotDifficulty.Hard) { Economy = eco, Ready = true };
+            var players = new Dictionary<Guid, RoomPlayer> { [owner] = botPlayer };
+            var readCtx = new StandaloneWorldReadContext(besiegedWorld, 3.0, BotDifficulty.Hard, players);
+            var cache = new Warzone.AI.Spatial.WorldIntelCache();
+            cache.EnsureFresh(readCtx);
+            var turn = new BotTurnContext(null, besiegedWorld, readCtx, spyCmds, botPlayer, BotDifficulty.Hard, 60.0, cache, new BotBlackboard(owner));
+            new Warzone.AI.Domains.EconomyBrain().Act(in turn, cache, turn.Blackboard);
+            Check(!attemptedBuildingUpgrade, "EconomyBrain does not attempt building upgrades while Besieged");
             eco.Besieged = false;
 
             // AutoQueue via TryStartTraining handles empty resources without throwing and resumes once resources recover
@@ -139,36 +146,29 @@ internal static class AiFoundationChecks
             Check(!world.IsScoutedBy(p1.Village.OwnerId, p2.Village.Id), "Expired village scout intel is automatically pruned");
         }
 
-        // 4. BotOrchestrator staggering on Hard bots, IWorldReadContext, and BotEngineKind feature-flag dispatch
+        // 4. BotOrchestrator staggering on Hard bots and IWorldReadContext dispatch
         {
             var settings = new RoomSettings(Capacity: 12, DurationMinutes: 30, ShieldMinutes: 5, ResourceSpeed: 3, BotCount: 12, BotDifficulty: BotDifficulty.Hard);
             var room = GameRoom.CreateBotMatch("StaggerTest", settings, DateTimeOffset.UtcNow, speedMultiplier: 1);
 
             var bots = room.Players.Values.Where(p => p.IsBot).ToArray();
             Check(bots.Length == 12, "Bot match spawned 12 Hard bots");
-            Check(bots.All(b => room.BotEngineFor(b.Id) == BotEngineKind.UtilityV2), "All bots default to BotEngineKind.UtilityV2");
 
             var slot1Count = bots.Count(b => Math.Abs(b.NextBotAction - 0.25) < 0.001);
             var slot2Count = bots.Count(b => Math.Abs(b.NextBotAction - 0.50) < 0.001);
             Check(slot1Count == 6 && slot2Count == 6,
                 $"Hard bots are evenly staggered across 0.25s and 0.50s ticks (observed {slot1Count} / {slot2Count})");
 
-            // Switch half the bots (3 from each stagger slot) to Legacy, register a custom UtilityV2 probe for the rest,
-            // and verify isolated dispatch + IWorldReadContext
+            // Register a custom UtilityV2 probe and verify staggered dispatch + IWorldReadContext
             var v2Probe = new ProbeUtilityV2Agent();
             room.BotOrchestrator.RegisterAgent(v2Probe);
-            var selectedLegacy = bots.Where(b => Math.Abs(b.NextBotAction - 0.25) < 0.001).Take(3)
-                .Concat(bots.Where(b => Math.Abs(b.NextBotAction - 0.50) < 0.001).Take(3));
-            foreach (var b in selectedLegacy)
-                room.SetBotEngine(b.Id, BotEngineKind.Legacy);
 
-            Check(bots.Count(b => room.BotEngineFor(b.Id) == BotEngineKind.UtilityV2) == 6, "Half the bots remain on UtilityV2");
             room.Advance(0.25); // t = 0.25
             var afterTick1 = v2Probe.Calls;
-            Check(afterTick1 == 3, $"Exactly 3 of 6 UtilityV2 Hard bots acted on tick 1 (observed {afterTick1})");
+            Check(afterTick1 == 6, $"Exactly 6 of 12 staggered Hard bots acted on tick 1 (observed {afterTick1})");
             room.Advance(0.25); // t = 0.50
             var afterTick2 = v2Probe.Calls;
-            Check(afterTick2 == 6, $"Remaining 3 UtilityV2 Hard bots acted on tick 2 (observed {afterTick2})");
+            Check(afterTick2 == 12, $"Remaining 6 Hard bots acted on tick 2 (observed {afterTick2})");
             Check(v2Probe.LastSeenResourceSpeed == 3.0 && v2Probe.LastSeenVillageCount == 12,
                 "IWorldReadContext exposes accurate ResourceSpeed and Villages to IBotAgent");
         }
@@ -183,7 +183,6 @@ internal static class AiFoundationChecks
 
     private sealed class ProbeUtilityV2Agent : IBotAgent
     {
-        public BotEngineKind Kind => BotEngineKind.UtilityV2;
         public int Calls { get; private set; }
         public double LastSeenResourceSpeed { get; private set; }
         public int LastSeenVillageCount { get; private set; }

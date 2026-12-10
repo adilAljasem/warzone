@@ -24,7 +24,12 @@ internal sealed record MilitaryTask(
     Guid? SecondaryTargetId = null,
     bool IgnoreDangerSuppression = false,
     double TargetSpeed = 0.0,
-    Position? TargetDestination = null);
+    Position? TargetDestination = null,
+    ForceProfile AlliedBattleSupport = default,
+    bool AllyIsAttackerInBattle = false,
+    int BattleRound = 0,
+    double BattleSecondsUntilNextRound = 0.0,
+    bool IsActiveBattleAssist = false);
 
 /// <summary>
 /// Multi-front Utility military coordinator for UtilityV2 bots.
@@ -400,28 +405,56 @@ internal sealed class MilitaryBrain
             if (alliedAtt == alliedDef) continue;
 
             var enemySide = alliedAtt ? battle.Defenders : battle.Attackers;
+            var allySide = alliedAtt ? battle.Attackers : battle.Defenders;
             Army? enemyTarget = null;
+            var enemyCombined = ForceProfile.Empty;
             for (var i = 0; i < enemySide.Count; i++)
             {
                 var m = enemySide[i];
-                if (!m.Withdrawn && m.Convoy is null && !m.Army.Routing && world.CanAttackIntoActiveBattle(actorId, m.Army))
-                { enemyTarget = m.Army; break; }
+                if (m.Withdrawn || m.Convoy is not null || m.Army.Routing) continue;
+                enemyCombined = ForceProfile.Combine(enemyCombined, cache.GetArmyProfile(m.Army.Id));
+                if (enemyTarget is null && world.CanAttackIntoActiveBattle(actorId, m.Army))
+                    enemyTarget = m.Army;
             }
             if (enemyTarget is null) continue;
+
+            var alliedSupport = ForceProfile.Empty;
+            for (var i = 0; i < allySide.Count; i++)
+            {
+                var m = allySide[i];
+                if (m.Withdrawn || m.Convoy is not null || m.Army.Routing) continue;
+                alliedSupport = ForceProfile.Combine(alliedSupport, cache.GetArmyProfile(m.Army.Id));
+            }
+            // Also count nearby allied armies already charging into this exact battle
+            var allArmies = world.Armies;
+            for (var i = 0; i < allArmies.Count; i++)
+            {
+                var a = allArmies[i];
+                if (a.OwnerId == actorId || a.Routing || !world.AreAllied(actorId, a.OwnerId)) continue;
+                if (a.Order == "Attacking" && a.TargetId == enemyTarget.Id && LogisticsWorld.Distance(a.Position, enemyTarget.Position) <= 180.0)
+                    alliedSupport = ForceProfile.Combine(alliedSupport, cache.GetArmyProfile(a.Id));
+            }
+
+            var finalEnemyProfile = enemyCombined.TotalFighters > 0 ? enemyCombined : cache.GetArmyProfile(enemyTarget.Id);
 
             tasks.Add(new MilitaryTask(
                 MilitaryTaskKind.AttackArmy,
                 enemyTarget.Id,
                 enemyTarget.Position,
-                BasePriority: 0.78,
-                ExpectedDefense: cache.GetArmyProfile(enemyTarget.Id),
+                BasePriority: 0.84,
+                ExpectedDefense: finalEnemyProfile,
                 WallMultiplier: 1.0,
                 IsSiege: false,
                 PreferredPurpose: FormationPurpose.FastRaid,
                 AttackObjective: AttackObjective.Raid,
                 OasisMode: OasisMode.Capture,
                 MaxAssignedArmies: 2,
-                MissionTag: "Assist"));
+                MissionTag: "Assist",
+                AlliedBattleSupport: alliedSupport,
+                AllyIsAttackerInBattle: alliedAtt,
+                BattleRound: battle.Round,
+                BattleSecondsUntilNextRound: Math.Max(0.0, battle.NextRound - world.ElapsedSeconds),
+                IsActiveBattleAssist: true));
         }
     }
 
@@ -1062,12 +1095,22 @@ internal sealed class MilitaryBrain
             && task.Kind is MilitaryTaskKind.CastleContest or MilitaryTaskKind.CastlePrepMove or MilitaryTaskKind.RaidVillage or MilitaryTaskKind.SiegeVillage or MilitaryTaskKind.ReinforceAlly)
             return 0.0;
 
-        // Combat viability gate via CombatEstimator
+        // Combat viability gate via CombatEstimator (with battle-duration ETA check for active battle reinforcements!)
         var combatFactor = 1.0;
-        if (task.ExpectedDefense.TotalFighters > 0)
+        if (task.IsActiveBattleAssist && task.ExpectedDefense.TotalFighters > 0)
         {
-            var est = CombatEstimator.EstimateBattle(profile, task.ExpectedDefense, task.WallMultiplier, task.IsSiege);
+            if (!EvaluateBattleAssistViability(profile, dist, army.Speed, task, in diffProfile, out var assistWinConf))
+                return 0.0;
+            combatFactor = 0.45 + assistWinConf * 0.55;
+        }
+        else if (task.ExpectedDefense.TotalFighters > 0)
+        {
+            var effectiveAttacker = task.AlliedBattleSupport.TotalFighters > 0
+                ? ForceProfile.Combine(profile, task.AlliedBattleSupport)
+                : profile;
+            var est = CombatEstimator.EstimateBattle(effectiveAttacker, task.ExpectedDefense, task.WallMultiplier, task.IsSiege);
             var minConfidence = task.IsEmergency ? 0.30
+                : task.AlliedBattleSupport.TotalFighters > 0 ? 0.36
                 : task.Kind == MilitaryTaskKind.CastleContest ? 0.42
                 : diffProfile.MinOffensiveWinConfidence;
             if (est.WinConfidence < minConfidence) return 0.0;
@@ -1242,9 +1285,17 @@ internal sealed class MilitaryBrain
                 }
             }
 
-            // Combat viability check via CombatEstimator before committing garrison troops
+            var dist = LogisticsWorld.Distance(village.Village.Position, task.Position);
+
+            // Combat viability check via CombatEstimator before committing garrison troops (with arrival ETA check for active battle assists)
             var combatFactor = 1.0;
-            if (task.Kind != MilitaryTaskKind.ScoutSite && task.ExpectedDefense.TotalFighters > 0)
+            if (task.IsActiveBattleAssist && task.ExpectedDefense.TotalFighters > 0)
+            {
+                if (!EvaluateBattleAssistViability(planned.Profile, dist, planned.Profile.MinSpeed, task, in diffProfile, out var assistWinConf))
+                    continue;
+                combatFactor = 0.45 + assistWinConf * 0.55;
+            }
+            else if (task.Kind != MilitaryTaskKind.ScoutSite && task.ExpectedDefense.TotalFighters > 0)
             {
                 var est = CombatEstimator.EstimateBattle(planned.Profile, task.ExpectedDefense, task.WallMultiplier, task.IsSiege);
                 var cutoff = task.IsEmergency ? 0.35 : task.Kind == MilitaryTaskKind.CastleContest ? 0.45 : diffProfile.MinOffensiveWinConfidence;
@@ -1252,7 +1303,6 @@ internal sealed class MilitaryBrain
                 combatFactor = 0.45 + est.WinConfidence * 0.55;
             }
 
-            var dist = LogisticsWorld.Distance(village.Village.Position, task.Position);
             var distFactor = UtilityCurves.InverseLinear(dist, 150.0, 2800.0);
             var dangerPenalty = task.IsEmergency || task.IgnoreDangerSuppression || task.Kind == MilitaryTaskKind.ScoutSite
                 ? 0.0
@@ -1416,6 +1466,59 @@ internal sealed class MilitaryBrain
             }
         }
         return strongestProfile;
+    }
+
+    internal static bool EvaluateBattleAssistViability(
+        in ForceProfile reinforcingForce,
+        double travelDistance,
+        double travelSpeed,
+        MilitaryTask task,
+        in DifficultyProfile diffProfile,
+        out double winConfidence)
+    {
+        winConfidence = 0.0;
+        if (reinforcingForce.TotalFighters <= 0 || travelSpeed <= 0.1) return false;
+
+        var eta = Math.Max(0.0, travelDistance - 35.0) / Math.Max(1.0, travelSpeed);
+        var timeline = CombatEstimator.EstimateBattleTimeline(
+            task.AlliedBattleSupport,
+            task.ExpectedDefense,
+            task.AllyIsAttackerInBattle,
+            task.BattleRound,
+            task.BattleSecondsUntilNextRound,
+            eta);
+
+        if (timeline.ArrivesInTime)
+        {
+            // If ally is already winning without us, don't pull distant armies off other objectives
+            // (nearby armies within ~8s travel time still jump in immediately to finish the fight and cut allied losses)
+            if (timeline.AllyWinsWithoutHelp && eta > 8.0 && (timeline.EnemySurvivalFractionAtEta < 0.55 || eta > timeline.RemainingSeconds * 0.55))
+                return false;
+
+            var allyAtArrival = ForceProfile.Scale(task.AlliedBattleSupport, timeline.AllySurvivalFractionAtEta);
+            var enemyAtArrival = ForceProfile.Scale(task.ExpectedDefense, timeline.EnemySurvivalFractionAtEta);
+            var combined = ForceProfile.Combine(reinforcingForce, allyAtArrival);
+            var est = task.AllyIsAttackerInBattle
+                ? CombatEstimator.EstimateBattle(combined, enemyAtArrival)
+                : CombatEstimator.EstimateBattle(enemyAtArrival, combined);
+            winConfidence = task.AllyIsAttackerInBattle ? est.WinConfidence : (1.0 - est.WinConfidence);
+            return winConfidence >= 0.36;
+        }
+
+        // Battle will finish BEFORE our reinforcement can arrive!
+        // If our ally will already win before we get there, don't waste the march.
+        if (timeline.AllyWinsWithoutHelp)
+            return false;
+
+        // If enemy will wipe our ally before we arrive, we get ZERO allied support:
+        // only engage if we are close enough to catch the weakened survivor AND strong enough to beat them ALONE.
+        if (eta > timeline.RemainingSeconds + 15.0)
+            return false;
+
+        var survivingEnemy = ForceProfile.Scale(task.ExpectedDefense, Math.Max(0.22, timeline.EnemySurvivalFractionAtEta));
+        var soloEst = CombatEstimator.EstimateBattle(reinforcingForce, survivingEnemy);
+        winConfidence = soloEst.WinConfidence;
+        return winConfidence >= diffProfile.MinOffensiveWinConfidence;
     }
 
     internal static bool CanCatchMovingTarget(

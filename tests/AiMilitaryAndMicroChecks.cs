@@ -16,7 +16,6 @@ internal static class AiMilitaryAndMicroChecks
         {
             var settings = new RoomSettings(Capacity: 8, DurationMinutes: 30, ShieldMinutes: 10, ResourceSpeed: 2, BotCount: 8, BotDifficulty: BotDifficulty.Hard, CastleUnlockMinutes: 10);
             var room = GameRoom.CreateBotMatch("DirectorTest", settings, DateTimeOffset.UtcNow, speedMultiplier: 1);
-            room.SetAllBotEngines(BotEngineKind.UtilityV2);
             var bot = room.Players.Values.First(p => p.IsBot);
 
             // During early shield (t = 1s): Boom
@@ -115,7 +114,6 @@ internal static class AiMilitaryAndMicroChecks
                 spawnedIds.Add(res.EntityId!.Value);
             }
 
-            room.SetBotEngine(bot.Id, BotEngineKind.UtilityV2);
             // Advance 2 ticks so bot runs MilitaryBrain once
             room.Advance(0.25);
             room.Advance(0.25);
@@ -138,8 +136,72 @@ internal static class AiMilitaryAndMicroChecks
             }
         }
 
-        // 4. ArmyMicroController tactical retreat saves survivors + wounded compared to fighting to annihilation
+        // 4. 2:1 Encirclement Retreat Lock (50 vs 100 blocked, 51 vs 100 & combined 30+30=60 vs 100 allowed) + ArmyMicroController Tactical Retreat
         {
+            // 4a. Exact boundary tests: 50 vs 100 blocked ("encircled"), 51 vs 100 allowed, combined 30+30=60 vs 100 allowed, 25+25=50 vs 100 blocked
+            static (bool Accepted, string Code) TryRecallInBattle(int[] friendlyCounts, int enemyCount)
+            {
+                var enemyOwner = Guid.NewGuid();
+                var enemyHome = new VillageEconomy(enemyOwner, TribeType.Greeks, new(1400, 1000));
+                enemyHome.AddResources(new(5000, 5000, 5000, 10000));
+                enemyHome.ReceiveGift([new(BaseUnit.Create(GameCatalog.Units["greeks-infantry"]), enemyCount), new(BaseUnit.Create(GameCatalog.Units["greeks-wagon"]), 4)]);
+
+                var friendHomes = new List<VillageEconomy>();
+                var allVillages = new List<VillageEconomy> { enemyHome };
+                for (var idx = 0; idx < friendlyCounts.Length; idx++)
+                {
+                    var fh = new VillageEconomy(Guid.NewGuid(), TribeType.Romans, new(1000, 1000 + idx * 120));
+                    fh.AddResources(new(5000, 5000, 5000, 10000));
+                    fh.ReceiveGift([new(BaseUnit.Create(GameCatalog.Units["romans-infantry"]), friendlyCounts[idx]), new(BaseUnit.Create(GameCatalog.Units["romans-wagon"]), 2)]);
+                    friendHomes.Add(fh);
+                    allVillages.Add(fh);
+                }
+
+                var world = new LogisticsWorld(allVillages, terrainSeed: 29);
+                if (friendHomes.Count >= 2)
+                    world.SetAlliances([new(friendHomes[0].Village.OwnerId, friendHomes[1].Village.OwnerId, 0)]);
+
+                var now = 0d;
+                var enemyId = world.ApplyWithResult(enemyOwner, new(Guid.NewGuid(), CommandKind.DispatchArmy, enemyHome.Village.Id,
+                    Quantity: enemyCount + 1, Enabled: false, X: 1200, Y: 1000,
+                    Formation: new Dictionary<string, int> { ["greeks-infantry"] = enemyCount, ["greeks-wagon"] = 1 }), now, 0)!.Value;
+
+                var friendIds = new List<Guid>();
+                for (var idx = 0; idx < friendHomes.Count; idx++)
+                {
+                    var aid = world.ApplyWithResult(friendHomes[idx].Village.OwnerId, new(Guid.NewGuid(), CommandKind.DispatchArmy, friendHomes[idx].Village.Id,
+                        Quantity: friendlyCounts[idx] + 1, Enabled: false, X: 1185, Y: 1000 + idx * 5,
+                        Formation: new Dictionary<string, int> { ["romans-infantry"] = friendlyCounts[idx], ["romans-wagon"] = 1 }), now, 0)!.Value;
+                    friendIds.Add(aid);
+                }
+
+                for (var i = 0; i < 80; i++) { now += 0.25; world.Advance(0.25, now, 0, 3600); }
+                for (var idx = 0; idx < friendHomes.Count; idx++)
+                    world.Apply(friendHomes[idx].Village.OwnerId, new(Guid.NewGuid(), CommandKind.AttackArmy, friendIds[idx], DestinationId: enemyId), now, 0);
+                // Advance just until all friend armies enter the active battle (before Round 1 kills change the exact counts!)
+                for (var i = 0; i < 16 && world.ReadBattles.All(b => b.Status != "Active" || b.Attackers.Count < friendIds.Count); i++)
+                { now += 0.25; world.Advance(0.25, now, 0, 3600); }
+
+                var cmds = new DirectWorldCommands(world, () => now);
+                var res = cmds.Execute(friendHomes[0].Village.OwnerId, new(Guid.NewGuid(), CommandKind.RecallArmy, friendIds[0]));
+                return (res.Accepted, res.Code);
+            }
+
+            var blocked50v100 = TryRecallInBattle([50], 100);
+            var allowed51v100 = TryRecallInBattle([51], 100);
+            var allowedAlly60v100 = TryRecallInBattle([30, 30], 100);
+            var blockedAlly50v100 = TryRecallInBattle([25, 25], 100);
+
+            Check(!blocked50v100.Accepted && blocked50v100.Code == "encircled",
+                $"50 vs 100 (exact 2:1) blocks retreat with code 'encircled' (got Accepted={blocked50v100.Accepted}, Code={blocked50v100.Code})");
+            Check(allowed51v100.Accepted,
+                $"51 vs 100 (< 2:1) allows retreat (got Accepted={allowed51v100.Accepted}, Code={allowed51v100.Code})");
+            Check(allowedAlly60v100.Accepted,
+                $"Combined allied side 30+30=60 vs 100 (< 2:1) allows retreat (got Accepted={allowedAlly60v100.Accepted}, Code={allowedAlly60v100.Code})");
+            Check(!blockedAlly50v100.Accepted && blockedAlly50v100.Code == "encircled",
+                $"Combined allied side 25+25=50 vs 100 (exact 2:1) blocks retreat (got Accepted={blockedAlly50v100.Accepted}, Code={blockedAlly50v100.Code})");
+
+            // 4b. Tactical retreat when NOT encircled (< 2:1 by count: 60 infantry vs 60 elite heavy cavalry) saves survivors & wounded
             (int SurvivorsAndWounded, int Retreats) RunBattleScenario(bool enableMicroRetreat)
             {
                 var attOwner = Guid.NewGuid();
@@ -148,15 +210,15 @@ internal static class AiMilitaryAndMicroChecks
                 var defHome = new VillageEconomy(defOwner, TribeType.Greeks, new(1400, 1000));
                 attHome.AddResources(new(5000, 5000, 5000, 10000));
                 defHome.AddResources(new(5000, 5000, 5000, 10000));
-                attHome.ReceiveGift([new(BaseUnit.Create(GameCatalog.Units["romans-infantry"]), 30), new(BaseUnit.Create(GameCatalog.Units["romans-wagon"]), 2)]);
-                defHome.ReceiveGift([new(BaseUnit.Create(GameCatalog.Units["greeks-spearman"]), 120), new(BaseUnit.Create(GameCatalog.Units["greeks-wagon"]), 4)]);
+                attHome.ReceiveGift([new(BaseUnit.Create(GameCatalog.Units["romans-infantry"]), 60), new(BaseUnit.Create(GameCatalog.Units["romans-wagon"]), 2)]);
+                defHome.ReceiveGift([new(BaseUnit.Create(GameCatalog.Units["greeks-heavycavalry"]), 60), new(BaseUnit.Create(GameCatalog.Units["greeks-wagon"]), 4)]);
 
                 var world = new LogisticsWorld([attHome, defHome], terrainSeed: 19);
                 var now = 0d;
                 var attId = world.ApplyWithResult(attOwner, new(Guid.NewGuid(), CommandKind.DispatchArmy, attHome.Village.Id,
-                    Quantity: 31, Enabled: false, X: 1180, Y: 1000, Formation: new Dictionary<string, int> { ["romans-infantry"] = 30, ["romans-wagon"] = 1 }), now, 0)!.Value;
+                    Quantity: 61, Enabled: false, X: 1180, Y: 1000, Formation: new Dictionary<string, int> { ["romans-infantry"] = 60, ["romans-wagon"] = 1 }), now, 0)!.Value;
                 var defId = world.ApplyWithResult(defOwner, new(Guid.NewGuid(), CommandKind.DispatchArmy, defHome.Village.Id,
-                    Quantity: 122, Enabled: false, X: 1200, Y: 1000, Formation: new Dictionary<string, int> { ["greeks-spearman"] = 120, ["greeks-wagon"] = 2 }), now, 0)!.Value;
+                    Quantity: 62, Enabled: false, X: 1200, Y: 1000, Formation: new Dictionary<string, int> { ["greeks-heavycavalry"] = 60, ["greeks-wagon"] = 2 }), now, 0)!.Value;
 
                 for (var i = 0; i < 80; i++) { now += 0.25; world.Advance(0.25, now, 0, 3600); }
                 world.Apply(attOwner, new(Guid.NewGuid(), CommandKind.AttackArmy, attId, DestinationId: defId), now, 0);
@@ -194,90 +256,60 @@ internal static class AiMilitaryAndMicroChecks
             var noRetreat = RunBattleScenario(enableMicroRetreat: false);
             var withRetreat = RunBattleScenario(enableMicroRetreat: true);
             Check(withRetreat.Retreats >= 1,
-                $"ArmyMicroController triggers tactical RecallArmy during hopeless battle (retreats={withRetreat.Retreats})");
+                $"ArmyMicroController triggers tactical RecallArmy during hopeless non-encircled battle (retreats={withRetreat.Retreats})");
             Check(withRetreat.SurvivorsAndWounded > noRetreat.SurvivorsAndWounded + 10,
                 $"Tactical retreat saves army survivors & wounded vs annihilation (saved={withRetreat.SurvivorsAndWounded} vs noRetreat={noRetreat.SurvivorsAndWounded})");
         }
 
-        // 5. AI Arena Spectator Mode + Fair 4v4 UtilityV2 vs Legacy 20x Simulation (25 simulated minutes)
+        // 5. Spectator Debug Visibility + Fair 8-Bot UtilityV2 20x Simulation (25 simulated minutes)
         {
             var spectatorId = Guid.NewGuid();
-            var arena = GameRoom.CreateAiArena(
-                "AI Arena Benchmark",
-                spectatorId,
-                "Architect",
-                botsPerSide: 4,
-                difficulty: BotDifficulty.Hard,
-                disableHardBotBonuses: true,
-                now: DateTimeOffset.UtcNow,
-                speedMultiplier: 20,
-                shieldMinutes: 5,
-                resourceSpeed: 2,
-                durationMinutes: 30,
-                castleUnlockMinutes: 15);
+            var settings = new RoomSettings(Capacity: 8, DurationMinutes: 30, ShieldMinutes: 5, ResourceSpeed: 2, BotCount: 8, BotDifficulty: BotDifficulty.Hard, CastleUnlockMinutes: 15);
+            var room = GameRoom.CreateBotMatch("UtilityV2Benchmark", settings, DateTimeOffset.UtcNow, speedMultiplier: 20);
+            room.JoinSpectator(spectatorId, "Architect");
 
-            Check(arena.IsAiArena && arena.DisableHardBotBonuses, "AI Arena flags configured properly");
-            var bots = arena.Players.Values.Where(p => p.IsBot).ToArray();
-            var v2Bots = bots.Where(b => b.BotEngine == BotEngineKind.UtilityV2).ToArray();
-            var oldBots = bots.Where(b => b.BotEngine == BotEngineKind.Legacy).ToArray();
-            Check(v2Bots.Length == 4 && oldBots.Length == 4, "AI Arena spawns balanced 4v4 V2 vs OLD teams");
-            Check(v2Bots.All(b => b.Name.StartsWith("[V2] ") && b.Team == 1), "UtilityV2 bots prefixed with [V2] on Team 1");
-            Check(oldBots.All(b => b.Name.StartsWith("[OLD] ") && b.Team == 2), "Legacy bots prefixed with [OLD] on Team 2");
+            var bots = room.Players.Values.Where(p => p.IsBot).ToArray();
+            Check(bots.Length == 8, "Bot match spawns 8 UtilityV2 Hard bots");
             Check(bots.All(b => Math.Abs(b.Economy!.BotResourceMultiplier - 1.0) < 0.001),
-                "Fair Mode disables Hard 2x resource cheat bonus for both V2 and OLD teams");
-
-            // Verify Pause freezes simulation clock and Resume restores it
-            arena.SetArenaPlayback(5, paused: true);
-            var pausedTime = arena.ElapsedSeconds;
-            arena.Advance(0.25);
-            Check(arena.IsPaused && Math.Abs(arena.ElapsedSeconds - pausedTime) < 1e-9,
-                "Pause freezes AI Arena simulation time");
-            arena.SetArenaPlayback(20, paused: false);
-            Check(!arena.IsPaused && Math.Abs(arena.SpeedMultiplier - 20) < 1e-9,
-                "Resume restores configured 20x playback speed");
+                "Hard UtilityV2 bots run 100% fair with 1.0x resource multiplier");
 
             // Simulate 25 minutes (300 calls * 20x * 0.25s = 1500s) and time tick performance
             var sw = Stopwatch.StartNew();
             var ticks = 0;
-            for (var i = 0; i < 300 && arena.Status == RoomStatus.Running; i++)
+            for (var i = 0; i < 300 && room.Status == RoomStatus.Running; i++)
             {
-                arena.Advance(0.25);
+                room.Advance(0.25);
                 ticks++;
             }
             sw.Stop();
             var avg20xStepMs = sw.Elapsed.TotalMilliseconds / Math.Max(1, ticks);
             var avgSingleTickMs = avg20xStepMs / 20.0;
 
-            Check(arena.Status != RoomStatus.Faulted, "25-minute 4v4 AI Arena match completes without faulting");
+            Check(room.Status != RoomStatus.Faulted, "25-minute 8-bot UtilityV2 match completes without faulting");
 
-            // Verify spectator snapshot exposes AiStance & AiEngine (only for spectators!)
-            var specSnap = arena.Snapshot(spectatorId, _ => true);
-            Check(specSnap.IsSpectator && specSnap.IsAiArena, "Spectator snapshot marks IsSpectator and IsAiArena");
-            Check(specSnap.Players.Any(p => p.AiEngine == "V2" && !string.IsNullOrEmpty(p.AiStance)),
+            // Verify spectator snapshot exposes AiStance (only for spectators!)
+            var specSnap = room.Snapshot(spectatorId, _ => true);
+            Check(specSnap.IsSpectator, "Spectator snapshot marks IsSpectator");
+            Check(specSnap.Players.Any(p => !string.IsNullOrEmpty(p.AiStance)),
                 "Spectator snapshot exposes live AiStance for UtilityV2 bots");
-            var nonSpecSnap = arena.Snapshot(v2Bots[0].Id, _ => true);
+            var nonSpecSnap = room.Snapshot(bots[0].Id, _ => true);
             Check(nonSpecSnap.Players.All(p => p.AiStance is null) && nonSpecSnap.World!.Armies.All(a => a.AiMission is null),
                 "Non-spectator snapshots never leak AiStance or AiMission debug fields");
 
             var rankings = specSnap.World!.Warfare.Rankings.ToDictionary(r => r.PlayerId);
-            var v2Score = v2Bots.Sum(b => rankings[b.Id].Score);
-            var oldScore = oldBots.Sum(b => rankings[b.Id].Score);
-            var v2CastleSec = v2Bots.Sum(b => rankings[b.Id].CastleSeconds);
-            var oldCastleSec = oldBots.Sum(b => rankings[b.Id].CastleSeconds);
-            var v2Kills = v2Bots.Sum(b => rankings[b.Id].Kills);
-            var oldKills = oldBots.Sum(b => rankings[b.Id].Kills);
-            var v2Oases = specSnap.World.Oases.Count(o => o.OwnerId is { } oid && v2Bots.Any(b => b.Id == oid));
-            var oldOases = specSnap.World.Oases.Count(o => o.OwnerId is { } oid && oldBots.Any(b => b.Id == oid));
-            var v2Retreats = v2Bots.Sum(b => arena.BotOrchestrator.GetOrCreateBlackboard(b.Id).TacticalRetreatsCount);
-            var v2Detaches = v2Bots.Sum(b => arena.BotOrchestrator.GetOrCreateBlackboard(b.Id).DetachSplitsCount);
-            var v2Merges = v2Bots.Sum(b => arena.BotOrchestrator.GetOrCreateBlackboard(b.Id).MergeOrdersCount);
-            var v2MilTurns = v2Bots.Sum(b => arena.BotOrchestrator.GetOrCreateBlackboard(b.Id).MilitaryDecisionCount);
+            var totalScore = bots.Sum(b => rankings[b.Id].Score);
+            var totalCastleSec = bots.Sum(b => rankings[b.Id].CastleSeconds);
+            var totalKills = bots.Sum(b => rankings[b.Id].Kills);
+            var ownedOases = specSnap.World.Oases.Count(o => o.OwnerId is not null);
+            var retreats = bots.Sum(b => room.BotOrchestrator.GetOrCreateBlackboard(b.Id).TacticalRetreatsCount);
+            var detaches = bots.Sum(b => room.BotOrchestrator.GetOrCreateBlackboard(b.Id).DetachSplitsCount);
+            var merges = bots.Sum(b => room.BotOrchestrator.GetOrCreateBlackboard(b.Id).MergeOrdersCount);
+            var milTurns = bots.Sum(b => room.BotOrchestrator.GetOrCreateBlackboard(b.Id).MilitaryDecisionCount);
 
-            Check(v2MilTurns > 1000, $"UtilityV2 MilitaryBrain actively drove the full match ({v2MilTurns} turns)");
-            Console.WriteLine($"[Sprint 3 AI Arena 4v4 Fair Hard @20x, {arena.ElapsedSeconds:0}s | Status={arena.Status} ({arena.EndReason ?? "Running"})]");
-            Console.WriteLine($"  Team [V2] : Score={v2Score}, Kills={v2Kills}, Oases={v2Oases}, CastleSec={v2CastleSec:0}, Retreats={v2Retreats}, Detaches={v2Detaches}, Merges={v2Merges}");
-            Console.WriteLine($"  Team [OLD]: Score={oldScore}, Kills={oldKills}, Oases={oldOases}, CastleSec={oldCastleSec:0}");
-            Console.WriteLine($"  Perf      : Total={sw.ElapsedMilliseconds}ms ({ticks} x 20-step calls), AvgSingleTick={avgSingleTickMs:0.00}ms");
+            Check(milTurns > 2000, $"UtilityV2 MilitaryBrain actively drove the full match ({milTurns} turns)");
+            Console.WriteLine($"[Sprint 3 UtilityV2 8-Bot Fair Hard @20x, {room.ElapsedSeconds:0}s | Status={room.Status} ({room.EndReason ?? "Running"})]");
+            Console.WriteLine($"  Totals: Score={totalScore}, Kills={totalKills}, Oases={ownedOases}, CastleSec={totalCastleSec:0}, Retreats={retreats}, Detaches={detaches}, Merges={merges}");
+            Console.WriteLine($"  Perf  : Total={sw.ElapsedMilliseconds}ms ({ticks} x 20-step calls), AvgSingleTick={avgSingleTickMs:0.00}ms");
         }
 
         return checks;

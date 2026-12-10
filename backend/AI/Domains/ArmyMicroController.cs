@@ -84,6 +84,9 @@ internal sealed class ArmyMicroController
         // 6. Abort hopeless convoy chases if target convoy outruns us and cannot be caught before arrival
         HandleHopelessConvoyChases(actorId, world, cache, blackboard, dispatcher);
 
+        // 7. Abort in-flight battle reinforcements if the battle will end before we arrive (avoid empty marches / late feeds)
+        HandleLateBattleReinforcements(actorId, elapsed, in diffProfile, world, cache, blackboard, dispatcher);
+
         return handledArmies;
     }
 
@@ -107,7 +110,8 @@ internal sealed class ArmyMicroController
         for (var b = 0; b < battles.Count; b++)
         {
             var battle = battles[b];
-            if (battle.Status != "Active" || battle.Round < 1) continue;
+            // Let the battle develop for at least 2 rounds before considering a retreat (prevents twitchy early fleeing)
+            if (battle.Status != "Active" || battle.Round < 2) continue;
 
             var ownOnAttackers = false;
             var ownOnDefenders = false;
@@ -123,16 +127,30 @@ internal sealed class ArmyMicroController
             // Compute live combined ForceProfiles directly from current battle members
             var attProfile = CombineBattleSide(battle.Attackers, world);
             var defProfile = CombineBattleSide(battle.Defenders, world);
+
+            // 2:1 Encirclement rule awareness: if opposing side has >= 2x total active fighters, retreat is locked by game rules!
+            var ourSideProfile = ownOnAttackers ? attProfile : defProfile;
+            var enemySideProfile = ownOnAttackers ? defProfile : attProfile;
+            if (ourSideProfile.TotalFighters <= 0 || enemySideProfile.TotalFighters >= ourSideProfile.TotalFighters * 2)
+                continue;
+
             var est = CombatEstimator.EstimateBattle(attProfile, defProfile);
             var ourWinConfidence = ownOnAttackers ? est.WinConfidence : (1.0 - est.WinConfidence);
             var expectedStayLossRatio = ownOnAttackers ? est.ExpectedAttackerLossRatio : est.ExpectedDefenderLossRatio;
 
-            // Explicitly account for ApplyRetreatLoss (20% instant casualties on RecallArmy):
-            // only retreat when staying risks severe defeat/annihilation (>55% loss + KillWoundedOfDeadArmy)
-            // so the 20% retreat penalty is strictly cheaper than staying in a doomed battle.
+            // Explicitly account for ApplyRetreatLoss (20% instant casualties on RecallArmy) and fight decisively:
+            // ONLY retreat in clearly doomed battles (>72% expected loss & very low win confidence), never on close fights.
             const double RetreatPenaltyRatio = 0.20;
-            if (ourWinConfidence >= retreatThreshold || expectedStayLossRatio <= RetreatPenaltyRatio + 0.35)
+            if (ourWinConfidence >= retreatThreshold || expectedStayLossRatio <= RetreatPenaltyRatio + 0.52)
                 continue;
+
+            var ourTimeline = CombatEstimator.EstimateBattleTimeline(
+                ourSideProfile,
+                enemySideProfile,
+                ownOnAttackers,
+                battle.Round,
+                Math.Max(0.0, battle.NextRound - elapsed),
+                0.0);
 
             var ourSide = ownOnAttackers ? battle.Attackers : battle.Defenders;
             for (var i = 0; i < ourSide.Count; i++)
@@ -143,16 +161,23 @@ internal sealed class ArmyMicroController
                 if (army.OwnerId != actorId || army.Routing) continue;
 
                 var remainingFighters = CountFighters(army);
-                if (remainingFighters < 12) continue;
+                if (remainingFighters < 18) continue;
 
-                // Don't retreat if friendly reinforcements are already close enough to swing the fight
+                // Don't retreat ONLY if friendly reinforcements are actually incoming AND fast enough to arrive BEFORE we lose!
                 var nearbyAllyHelp = 0.0;
                 var allArmies = world.Armies;
                 for (var k = 0; k < allArmies.Count; k++)
                 {
                     var ally = allArmies[k];
-                    if (ally.Id == army.Id || ally.Routing || ally.Order == "Returning" || !world.AreAllied(actorId, ally.OwnerId)) continue;
-                    if (LogisticsWorld.Distance(ally.Position, army.Position) <= 220.0)
+                    if (ally.Id == army.Id || ally.Routing || ally.Order is "Returning" or "Battle" || !world.AreAllied(actorId, ally.OwnerId)) continue;
+                    var distToBattle = LogisticsWorld.Distance(ally.Position, army.Position);
+                    if (distToBattle > 420.0) continue;
+                    var movingTowardUs = distToBattle <= 65.0
+                        || (ally.Order is "Attacking" or "Marching" or "Reinforcing"
+                            && LogisticsWorld.Distance(ally.Destination, army.Position) <= 120.0);
+                    if (!movingTowardUs) continue;
+                    var allyEta = Math.Max(0.0, distToBattle - 35.0) / Math.Max(1.0, ally.Speed);
+                    if (allyEta <= ourTimeline.RemainingSeconds - 1.5)
                         nearbyAllyHelp += CountFighters(ally);
                 }
                 if (nearbyAllyHelp >= remainingFighters * 1.2) continue;
@@ -636,6 +661,103 @@ internal sealed class ArmyMicroController
             if (convoyDest is { } dest && !MilitaryBrain.CanCatchMovingTarget(army.Position, army.Speed, targetConvoy.Position, dest, targetConvoy.Speed))
             {
                 // Stop hopeless chase and release commit lock so MilitaryBrain immediately picks a productive target
+                if (dispatcher.MoveArmy(actorId, army.Id, army.Position).Accepted)
+                    blackboard.ArmyAssignments.Remove(army.Id);
+            }
+        }
+    }
+
+    private void HandleLateBattleReinforcements(
+        Guid actorId,
+        double elapsed,
+        in DifficultyProfile diffProfile,
+        IWorldReadContext world,
+        WorldIntelCache cache,
+        BotBlackboard blackboard,
+        BotCommandDispatcher dispatcher)
+    {
+        var battles = world.Battles;
+
+        for (var i = 0; i < ownArmiesBuffer.Count; i++)
+        {
+            var army = ownArmiesBuffer[i];
+            if (handledArmies.Contains(army.Id) || army.Order != "Attacking" || army.Routing || world.IsArmyEngaged(army))
+                continue;
+            if (!blackboard.ArmyAssignments.TryGetValue(army.Id, out var assign) || assign.MissionTag != "Assist")
+                continue;
+            if (army.TargetId is not { } targetEnemyId)
+                continue;
+
+            // Find the active battle containing our target enemy
+            BattleState? targetBattle = null;
+            for (var b = 0; b < battles.Count; b++)
+            {
+                var candidate = battles[b];
+                if (candidate.Status != "Active") continue;
+                var found = false;
+                for (var m = 0; m < candidate.Attackers.Count; m++)
+                    if (!candidate.Attackers[m].Withdrawn && candidate.Attackers[m].Army.Id == targetEnemyId) { found = true; break; }
+                if (!found)
+                {
+                    for (var m = 0; m < candidate.Defenders.Count; m++)
+                        if (!candidate.Defenders[m].Withdrawn && candidate.Defenders[m].Army.Id == targetEnemyId) { found = true; break; }
+                }
+                if (found) { targetBattle = candidate; break; }
+            }
+
+            var myProfile = cache.GetArmyProfile(army.Id);
+            if (targetBattle is null)
+            {
+                // The battle already ended while we were en route! Only continue if we can cleanly win solo against the target army.
+                var targetProfile = cache.GetArmyProfile(targetEnemyId);
+                if (targetProfile.TotalFighters <= 0 || CombatEstimator.EstimateBattle(myProfile, targetProfile).WinConfidence < diffProfile.MinOffensiveWinConfidence)
+                {
+                    if (dispatcher.MoveArmy(actorId, army.Id, army.Position).Accepted)
+                        blackboard.ArmyAssignments.Remove(army.Id);
+                }
+                continue;
+            }
+
+            var alliedAtt = false;
+            var alliedDef = false;
+            for (var k = 0; k < targetBattle.Attackers.Count; k++)
+                if (!targetBattle.Attackers[k].Withdrawn && world.AreAllied(actorId, targetBattle.Attackers[k].Army.OwnerId)) { alliedAtt = true; break; }
+            for (var k = 0; k < targetBattle.Defenders.Count; k++)
+                if (!targetBattle.Defenders[k].Withdrawn && world.AreAllied(actorId, targetBattle.Defenders[k].Army.OwnerId)) { alliedDef = true; break; }
+
+            if (alliedAtt == alliedDef)
+            {
+                if (dispatcher.MoveArmy(actorId, army.Id, army.Position).Accepted)
+                    blackboard.ArmyAssignments.Remove(army.Id);
+                continue;
+            }
+
+            var allyProfile = CombineBattleSide(alliedAtt ? targetBattle.Attackers : targetBattle.Defenders, world);
+            var enemyProfile = CombineBattleSide(alliedAtt ? targetBattle.Defenders : targetBattle.Attackers, world);
+            var battlePos = targetBattle.Attacker.Position;
+            var dist = LogisticsWorld.Distance(army.Position, battlePos);
+
+            var assistTask = new MilitaryTask(
+                MilitaryTaskKind.AttackArmy,
+                targetEnemyId,
+                battlePos,
+                0.84,
+                enemyProfile,
+                1.0,
+                false,
+                FormationPurpose.FastRaid,
+                AttackObjective.Raid,
+                OasisMode.Capture,
+                2,
+                "Assist",
+                AlliedBattleSupport: allyProfile,
+                AllyIsAttackerInBattle: alliedAtt,
+                BattleRound: targetBattle.Round,
+                BattleSecondsUntilNextRound: Math.Max(0.0, targetBattle.NextRound - elapsed),
+                IsActiveBattleAssist: true);
+
+            if (!MilitaryBrain.EvaluateBattleAssistViability(myProfile, dist, army.Speed, assistTask, in diffProfile, out _))
+            {
                 if (dispatcher.MoveArmy(actorId, army.Id, army.Position).Accepted)
                     blackboard.ArmyAssignments.Remove(army.Id);
             }

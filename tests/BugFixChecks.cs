@@ -203,8 +203,6 @@ internal static class BugFixChecks
                 now += 1;
                 world.AdvanceEconomies(1, now, 1);
                 world.Advance(1, now, 1, 3600);
-                var eco = world.EconomySnapshot(bot.Village.OwnerId, null, 1)!;
-                BotController.ActEconomy(commands, bot.Village.OwnerId, eco, BotPersonality.Economic, BotDifficulty.Normal);
                 world.BotAct(bot.Village.OwnerId, commands, BotPersonality.Economic, BotDifficulty.Normal);
             }
             var netAfter = world.EconomySnapshot(bot.Village.OwnerId, null, 1)!.Production.Single(p => p.Resource == "Wheat").NetPerMinute;
@@ -365,8 +363,6 @@ internal static class BugFixChecks
                 now += 1;
                 world.AdvanceEconomies(1, now, 1);
                 world.Advance(1, now, 0, 3600);
-                var eco = world.EconomySnapshot(bot.Village.OwnerId, null, 1)!;
-                BotController.ActEconomy(commands, bot.Village.OwnerId, eco, BotPersonality.Defensive, BotDifficulty.Hard);
                 world.BotAct(bot.Village.OwnerId, commands, BotPersonality.Defensive, BotDifficulty.Hard);
             }
             var armiesOut = world.Snapshot(bot.Village.OwnerId).Armies.Count(a => a.OwnerId == bot.Village.OwnerId && a.Order != "Guarding");

@@ -89,7 +89,7 @@ internal static class CityObjectiveChecks
         blocked.Tick(200);
         Check(blocked.B.Besieged&&blocked.B.Garrison().Sum(t=>t.Count)==pre&&blocked.View.Warfare.Sieges.Single().Wall==100,"Pure blockade keeps surrounding the city without automatic assault or the old attack timeout");
         Reject(()=>blocked.World.Apply(blocked.A.Village.OwnerId,new(Guid.NewGuid(),CommandKind.BeginSiege,besieger,DestinationId:blocked.B.Village.Id,Objective:AttackObjective.Raid),blocked.Now,0),"engaged");
-        var aid=blocked.Send(AttackObjective.Raid,from:blocked.C,reinforce:true,troops:100);
+        var aid=blocked.Send(AttackObjective.Raid,from:blocked.C,reinforce:true,troops:55);
         blocked.Until(()=>blocked.World.Snapshot(blocked.C.Village.OwnerId).Armies.Any(a=>a.Id==aid&&a.Order=="Battle"));
         var relief=blocked.World.Snapshot(blocked.C.Village.OwnerId).Armies.Single(a=>a.Id==aid);
         Check(LogisticsWorld.Distance(relief.Position,blocked.B.Village.Position)>4&&blocked.B.Besieged,"Reinforcements must fight the blockade outside the city instead of entering its defense");

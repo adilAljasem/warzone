@@ -21,14 +21,14 @@ public sealed record RoomSettings(int Capacity = 8, int DurationMinutes = 60, in
 }
 
 public sealed record PlayerSnapshot(Guid Id, string Name, TribeType Tribe, bool IsBot, BotPersonality? Personality,
-    bool Ready, bool Online, Guid? VillageId, Position? Position, int? Level, string FlagColor, int Team = 0, bool RandomTribe = false, int? SpawnSlot = null, int? EffectiveSpawnSlot = null, string? AiStance = null, string? AiEngine = null);
+    bool Ready, bool Online, Guid? VillageId, Position? Position, int? Level, string FlagColor, int Team = 0, bool RandomTribe = false, int? SpawnSlot = null, int? EffectiveSpawnSlot = null, string? AiStance = null);
 public sealed record SpectatorSnapshot(Guid Id, string Name);
-public sealed record RoomSummary(string Id, string Name, RoomStatus Status, int Humans, int Bots, int Capacity, int Spectators = 0, double SpeedMultiplier = 1, bool IsBotOnly = false, bool MaskBots = false, bool IsAmbient = false, bool IsAiArena = false);
+public sealed record RoomSummary(string Id, string Name, RoomStatus Status, int Humans, int Bots, int Capacity, int Spectators = 0, double SpeedMultiplier = 1, bool IsBotOnly = false, bool MaskBots = false, bool IsAmbient = false);
 public sealed record RoomSnapshot(string Id, string Name, Guid HostId, Guid You, long Revision, RoomStatus Status,
     RoomSettings Settings, double ElapsedSeconds, double RemainingSeconds, double ShieldRemainingSeconds,
     string Phase, string? EndReason, PlayerSnapshot[] Players, EconomySnapshot? Economy, WorldSnapshot? World, MatchResult? Result,
     ChatMessageSnapshot[] Chat, AllianceSnapshot[] Alliances, AllianceRequestSnapshot[] AllianceRequests,
-    bool IsSpectator = false, SpectatorSnapshot[]? Spectators = null, double SpeedMultiplier = 1, bool MaskBots = false, bool IsPaused = false, bool IsAiArena = false);
+    bool IsSpectator = false, SpectatorSnapshot[]? Spectators = null, double SpeedMultiplier = 1, bool MaskBots = false);
 
 public interface IGameCommands
 {
@@ -47,7 +47,6 @@ internal sealed class RoomPlayer(Guid id, string name, TribeType tribe, string f
     public string FlagColor { get; set; } = flagColor;
     public BotPersonality? Personality { get; set; } = personality;
     public BotDifficulty? Difficulty { get; set; } = difficulty;
-    public BotEngineKind BotEngine { get; set; } = BotEngineKind.UtilityV2;
     public BotDifficulty EffectiveDifficulty(BotDifficulty roomDifficulty) =>
         Difficulty ?? (roomDifficulty == BotDifficulty.Mixed ? BotDifficulty.Normal : roomDifficulty);
     public bool IsBot => Personality.HasValue;
@@ -94,9 +93,6 @@ public sealed partial class GameRoom : IGameCommands
     public bool KeepAliveWhenEmpty { get; private set; }
     public bool MaskBots { get; private set; }
     public bool IsAmbient { get; private set; }
-    public bool IsAiArena { get; private set; }
-    public bool DisableHardBotBonuses { get; private set; }
-    public bool IsPaused { get; private set; }
     public double SpeedMultiplier { get; private set; } = 1;
     public IEnumerable<Guid> HumanIds => players.Values.Where(x => !x.IsBot).Select(x => x.Id);
     public IEnumerable<Guid> ViewerIds => HumanIds.Concat(spectators.Keys);
@@ -105,20 +101,9 @@ public sealed partial class GameRoom : IGameCommands
     public bool Contains(Guid playerId) => players.ContainsKey(playerId) || spectators.ContainsKey(playerId);
     public BotDifficulty? BotDifficultyFor(Guid playerId) => players.TryGetValue(playerId, out var p) && p.IsBot
         ? p.EffectiveDifficulty(Settings.BotDifficulty) : null;
-    public BotEngineKind BotEngineFor(Guid playerId) => players.TryGetValue(playerId, out var p)
-        ? p.BotEngine : BotEngineKind.UtilityV2;
     internal BotOrchestrator BotOrchestrator => botOrchestrator;
     internal LogisticsWorld? World => world;
     internal IWorldReadContext? WorldReadContext => worldReadContext;
-    internal void SetBotEngine(Guid playerId, BotEngineKind engine)
-    {
-        if (players.TryGetValue(playerId, out var p)) p.BotEngine = engine;
-    }
-    internal void SetAllBotEngines(BotEngineKind engine)
-    {
-        foreach (var p in players.Values)
-            if (p.IsBot) p.BotEngine = engine;
-    }
     internal IReadOnlyDictionary<Guid, RoomPlayer> Players => players;
 
     public GameRoom(Guid hostId, string playerName, TribeType? tribe, string name, RoomSettings settings, DateTimeOffset now, HashSet<string>? reservedNames = null)
@@ -165,106 +150,6 @@ public sealed partial class GameRoom : IGameCommands
         SyncBots(reservedNames);
         StartInternal();
     }
-
-    private GameRoom(
-        string name,
-        Guid spectatorId,
-        string spectatorName,
-        int botsPerSide,
-        BotDifficulty difficulty,
-        bool disableHardBotBonuses,
-        DateTimeOffset now,
-        double speedMultiplier,
-        int shieldMinutes,
-        double resourceSpeed,
-        int durationMinutes,
-        int castleUnlockMinutes,
-        HashSet<string>? reservedNames)
-    {
-        botsPerSide = Math.Clamp(botsPerSide, 4, 8);
-        var capacity = botsPerSide * 2;
-        var settings = new RoomSettings(
-            Capacity: capacity,
-            DurationMinutes: Math.Clamp(durationMinutes, 30, 120),
-            ShieldMinutes: shieldMinutes is 0 or 5 or 10 ? shieldMinutes : 5,
-            ResourceSpeed: Math.Clamp(resourceSpeed, 0.5, 5.0),
-            BotCount: capacity,
-            BotDifficulty: difficulty,
-            CastleUnlockMinutes: Math.Clamp(castleUnlockMinutes, 1, 120));
-        settings.Validate(allowBotOnly: true);
-
-        Name = ValidateName(name);
-        HostId = Guid.Empty;
-        Settings = settings;
-        LastOccupiedAt = now;
-        KeepAliveWhenEmpty = false;
-        IsAiArena = true;
-        DisableHardBotBonuses = disableHardBotBonuses;
-        SpeedMultiplier = ClampSpeed(speedMultiplier);
-
-        var usedNames = reservedNames is not null
-            ? new HashSet<string>(reservedNames, StringComparer.OrdinalIgnoreCase)
-            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        var allTribes = Enum.GetValues<TribeType>();
-        var team1Colors = new[] { "#2563eb", "#06b6d4", "#10b981", "#0f766e", "#3b82f6", "#14b8a6", "#84cc16", "#1e3a8a" };
-        var team2Colors = new[] { "#e11d48", "#f97316", "#facc15", "#9333ea", "#ec4899", "#f43f5e", "#d97706", "#78350f" };
-
-        // Spawn symmetric pairs: Team 1 = UtilityV2 ([V2]), Team 2 = Legacy ([OLD])
-        for (var i = 0; i < botsPerSide; i++)
-        {
-            var tribe = allTribes[i % allTribes.Length];
-            var personality = (BotPersonality)(i % 3);
-            var baseName1 = BotNames.PickPlayerName(usedNames);
-            reservedNames?.Add(baseName1);
-            var baseName2 = BotNames.PickPlayerName(usedNames);
-            reservedNames?.Add(baseName2);
-
-            var v2Name = $"[V2] {baseName1}";
-            if (v2Name.Length > 32) v2Name = v2Name[..32].TrimEnd();
-            var oldName = $"[OLD] {baseName2}";
-            if (oldName.Length > 32) oldName = oldName[..32].TrimEnd();
-
-            var v2Id = Guid.NewGuid();
-            players.Add(v2Id, new RoomPlayer(v2Id, v2Name, tribe, team1Colors[i % team1Colors.Length], personality, difficulty)
-            {
-                Ready = true,
-                RandomTribe = false,
-                Team = 1,
-                BotEngine = BotEngineKind.UtilityV2
-            });
-
-            var oldId = Guid.NewGuid();
-            players.Add(oldId, new RoomPlayer(oldId, oldName, tribe, team2Colors[i % team2Colors.Length], personality, difficulty)
-            {
-                Ready = true,
-                RandomTribe = false,
-                Team = 2,
-                BotEngine = BotEngineKind.Legacy
-            });
-        }
-
-        if (spectatorId != Guid.Empty)
-            JoinSpectator(spectatorId, string.IsNullOrWhiteSpace(spectatorName) ? "Spectator" : spectatorName);
-
-        StartInternal();
-    }
-
-    public static GameRoom CreateAiArena(
-        string name,
-        Guid spectatorId,
-        string spectatorName,
-        int botsPerSide,
-        BotDifficulty difficulty,
-        bool disableHardBotBonuses,
-        DateTimeOffset now,
-        double speedMultiplier = 1,
-        int shieldMinutes = 5,
-        double resourceSpeed = 2,
-        int durationMinutes = 30,
-        int castleUnlockMinutes = 15,
-        HashSet<string>? reservedNames = null)
-        => new(name, spectatorId, spectatorName, botsPerSide, difficulty, disableHardBotBonuses, now, speedMultiplier, shieldMinutes, resourceSpeed, durationMinutes, castleUnlockMinutes, reservedNames);
 
     public static GameRoom CreateBotMatch(string name, RoomSettings settings, DateTimeOffset now, double speedMultiplier = 1, HashSet<string>? reservedNames = null)
         => new(name, settings, now, speedMultiplier, reservedNames: reservedNames);
@@ -762,13 +647,14 @@ public sealed partial class GameRoom : IGameCommands
         world.ConfigureWorldEvents(
             id => players.TryGetValue(id, out var p) ? p.Name : "Commander",
             (kind, text) => AddChat(null, text, kind));
-        var activeHardBots = DisableHardBotBonuses
-            ? Array.Empty<RoomPlayer>()
-            : players.Values.Where(p => p.IsBot && p.EffectiveDifficulty(Settings.BotDifficulty) == BotDifficulty.Hard).ToArray();
+        var activeHardBots = players.Values
+            .Where(p => p.IsBot && p.EffectiveDifficulty(Settings.BotDifficulty) == BotDifficulty.Hard)
+            .Select(p => p.Id)
+            .ToArray();
         world.ConfigureBotContext(Settings.BotDifficulty,
-            activeHardBots.Select(p => p.Id),
+            activeHardBots,
             players.Values.Where(p => !p.IsBot).Select(p => p.Id),
-            activeHardBots.Where(p => p.BotEngine == BotEngineKind.UtilityV2).Select(p => p.Id));
+            activeHardBots);
         InitializeTeamAlliances();
         world.SetAlliances(AllianceView());
         Status = RoomStatus.Running;
@@ -843,7 +729,7 @@ public sealed partial class GameRoom : IGameCommands
     public void Advance(double seconds)
     {
         if (!double.IsFinite(seconds) || seconds <= 0 || seconds > 1) throw new ArgumentOutOfRangeException(nameof(seconds));
-        if (Status != RoomStatus.Running || IsPaused) return;
+        if (Status != RoomStatus.Running) return;
         var repeats = Math.Clamp((int)Math.Round(SpeedMultiplier), 1, 20);
         for (var i = 0; i < repeats && Status == RoomStatus.Running; i++)
             AdvanceStep(seconds);
@@ -875,13 +761,6 @@ public sealed partial class GameRoom : IGameCommands
     internal void AdminSetSpeed(double multiplier)
     {
         SpeedMultiplier = ClampSpeed(multiplier);
-        Revision++;
-    }
-
-    internal void SetArenaPlayback(double multiplier, bool paused)
-    {
-        SpeedMultiplier = ClampSpeed(multiplier);
-        IsPaused = paused;
         Revision++;
     }
 
@@ -918,7 +797,7 @@ public sealed partial class GameRoom : IGameCommands
         Revision++;
     }
 
-    public RoomSummary Summary() => new(Id, Name, Status, HumanIds.Count(), Settings.BotCount, Settings.Capacity, spectators.Count, SpeedMultiplier, KeepAliveWhenEmpty || IsAiArena, MaskBots, IsAmbient, IsAiArena);
+    public RoomSummary Summary() => new(Id, Name, Status, HumanIds.Count(), Settings.BotCount, Settings.Capacity, spectators.Count, SpeedMultiplier, KeepAliveWhenEmpty, MaskBots, IsAmbient);
     public RoomSnapshot Snapshot(Guid viewer, Func<Guid, bool> online)
     {
         var isSpectator = spectators.ContainsKey(viewer);
@@ -941,9 +820,8 @@ public sealed partial class GameRoom : IGameCommands
                 var effSlot = lobbySlots is not null && lobbySlots.TryGetValue(x.Id, out var slotIndex) ? slotIndex : x.SpawnSlot;
                 var pos = city?.Village.Position ?? (effSlot is { } s ? SlotPosition(s, ringSize) : (Position?)null);
                 var aiStance = isSpectator && x.IsBot ? botOrchestrator.GetBotStanceLabel(x.Id) : null;
-                var aiEngine = isSpectator && x.IsBot ? (x.BotEngine == BotEngineKind.UtilityV2 ? "V2" : "OLD") : null;
                 return new PlayerSnapshot(x.Id, x.Name, x.Tribe, x.IsBot, x.Personality,
-                    x.Ready, x.IsBot || online(x.Id), city?.Village.Id, pos, city?.Village.Level ?? (world is null ? 1 : (int?)null), x.FlagColor, x.Team, x.RandomTribe, x.SpawnSlot, effSlot, aiStance, aiEngine);
+                    x.Ready, x.IsBot || online(x.Id), city?.Village.Id, pos, city?.Village.Level ?? (world is null ? 1 : (int?)null), x.FlagColor, x.Team, x.RandomTribe, x.SpawnSlot, effSlot, aiStance);
             }).ToArray(),
             isSpectator ? null : world?.EconomySnapshot(viewer, players[viewer].SelectedVillageId, Settings.ResourceSpeed),
             world?.Snapshot(viewer, omniscient: omniscient, armyMissionLookup: isSpectator ? botOrchestrator.GetArmyMissionLabel : null),
@@ -952,381 +830,7 @@ public sealed partial class GameRoom : IGameCommands
             isSpectator,
             spectators.OrderBy(s => s.Value).Select(s => new SpectatorSnapshot(s.Key, s.Value)).ToArray(),
             SpeedMultiplier,
-            MaskBots,
-            IsPaused,
-            IsAiArena);
+            MaskBots);
     }
 }
 
-internal static class BotController
-{
-    private static int UnitPriority(TargetSnapshot target, BotPersonality? personality, BotDifficulty difficulty = BotDifficulty.Normal)
-    {
-        var role = target.UnitId?.Split('-').LastOrDefault() ?? "";
-        if (difficulty == BotDifficulty.Hard)
-        {
-            return role switch
-            {
-                "heavycavalry" => 98,
-                "swordsman" => 95,
-                "catapult" => 92,
-                "cavalry" => 89,
-                "spearman" => 85,
-                "lightcavalry" => 78,
-                "infantry" => 60,
-                _ => 0
-            };
-        }
-        return (role, personality) switch
-        {
-            ("heavycavalry", _) => 94,
-            ("swordsman", BotPersonality.Aggressive) => 91,
-            ("cavalry", BotPersonality.Aggressive) => 89,
-            ("spearman", BotPersonality.Defensive) => 90,
-            ("swordsman", _) => 86,
-            ("cavalry", _) => 84,
-            ("spearman", _) => 80,
-            ("lightcavalry", _) => 76,
-            ("infantry", _) => 55,
-            _ => 0
-        };
-    }
-
-    private static int BuildingScore(TargetSnapshot b, EconomySnapshot economy, BotPersonality? personality, BotDifficulty difficulty)
-    {
-        var score = b.Level * 10;
-        var nearCap = economy.Resources.Wood >= economy.Capacity * 2 / 3
-            || economy.Resources.Iron >= economy.Capacity * 2 / 3
-            || economy.Resources.Stone >= economy.Capacity * 2 / 3
-            || economy.Resources.Wheat >= economy.Capacity * 2 / 3;
-        var mainHallLevel = economy.Targets.FirstOrDefault(t => t.Name == "MainHall")?.Level ?? 1;
-        var barracksLevel = economy.Targets.FirstOrDefault(t => t.Name == "Barracks")?.Level ?? 1;
-        if (difficulty == BotDifficulty.Hard)
-        {
-            var militaryCapped = economy.Targets.Any(t => t.Kind == "Building"
-                && t.Name is "Barracks" or "Stable" or "SiegeWorkshop" or "Smithy"
-                && t.Level >= mainHallLevel);
-            score -= b.Name switch
-            {
-                "MainHall" => (militaryCapped ? 72 : mainHallLevel < 5 ? 52 : 34) + (personality == BotPersonality.Economic ? 6 : 0),
-                "Barracks" => (b.Level < 3 ? 84 : b.Level < 10 ? 66 : 46) + (personality == BotPersonality.Aggressive ? 8 : 0),
-                "Stable" => (b.Level < 5 ? 82 : b.Level < 10 ? 64 : 44) + (personality != BotPersonality.Defensive ? 6 : 0),
-                "SiegeWorkshop" => (barracksLevel >= 2 && b.Level < 3 ? 78 : b.Level < 10 ? 60 : 40),
-                "Smithy" => (b.Level < 10 ? 68 : 48) + (personality == BotPersonality.Aggressive ? 6 : 0),
-                "Warehouse" => nearCap ? 90 : b.Level < 6 ? 32 : 16,
-                "Hospital" => economy.Wounded > 0 ? 46 : b.Level < 4 ? 18 : 8,
-                "Wall" => b.Level < 4 ? 18 : 8,
-                "Market" => b.Level < 2 ? 26 : 6,
-                _ => 0
-            };
-            return score;
-        }
-        score -= b.Name switch
-        {
-            "Warehouse" => (nearCap ? 82 : 24) + (personality == BotPersonality.Economic ? 12 : 0),
-            "MainHall" => 26 + (personality == BotPersonality.Economic ? 12 : 0),
-            "Barracks" => (b.Level < 3 ? 52 : b.Level < 5 ? 30 : b.Level < 8 ? 18 : 8) + (personality == BotPersonality.Aggressive ? 12 : 0),
-            "Stable" => (b.Level < 3 ? 42 : b.Level < 5 ? 26 : b.Level < 8 ? 16 : 6) + (personality != BotPersonality.Defensive ? 8 : 0),
-            "Smithy" => (b.Level < 7 ? 26 : 14) + (personality == BotPersonality.Aggressive ? 10 : 0),
-            "Wall" => 14 + (personality == BotPersonality.Defensive ? 24 : b.Level < 3 ? 10 : 0),
-            "Hospital" => (economy.Wounded > 0 ? 40 : 10) + (personality == BotPersonality.Defensive ? 16 : b.Level < 3 ? 8 : 0),
-            "SiegeWorkshop" => (barracksLevel >= 3 && b.Level < 3 ? 30 : b.Level < 5 && personality == BotPersonality.Aggressive ? 20 : 6),
-            "Market" => b.Level < (personality == BotPersonality.Economic ? 4 : 2) ? (personality == BotPersonality.Economic ? 24 : 10) : 0,
-            _ => 0
-        };
-        return score;
-    }
-
-    public static void Act(IGameCommands commands, RoomPlayer player, BotDifficulty difficulty = BotDifficulty.Normal, double resourceSpeed = 1) =>
-        ActEconomy(commands, player.Id, player.Economy!.Snapshot(resourceSpeed), player.Personality, difficulty, () => player.Economy!.Snapshot(resourceSpeed));
-
-    public static void ActEconomy(IGameCommands commands, Guid actorId, EconomySnapshot economy, BotPersonality? personality,
-        BotDifficulty difficulty = BotDifficulty.Normal, Func<EconomySnapshot>? refresh = null)
-    {
-        var isHard = difficulty == BotDifficulty.Hard;
-        var garrisonTotal = economy.Garrison.Values.Sum();
-        var marchWheatReserve = garrisonTotal >= (isHard ? 140 : 100)
-            ? Math.Clamp(garrisonTotal * 3L, isHard ? 700L : 450L, isHard ? 4500L : 2500L)
-            : 0L;
-        var wheatNet = economy.Production.FirstOrDefault(p => p.Resource == "Wheat")?.NetPerMinute ?? 0;
-        var starving = isHard
-            ? (economy.FoodShortage && wheatNet < 0) || (garrisonTotal >= 200 && (wheatNet < 20 || (economy.Resources.Wheat < marchWheatReserve && wheatNet < 160)))
-            : economy.FoodShortage || (wheatNet < 0 && (economy.Resources.Wheat < Math.Max(400L, marchWheatReserve) || garrisonTotal >= 120))
-                || (garrisonTotal >= 150 && economy.Resources.Wheat < marchWheatReserve && wheatNet < 80);
-
-        var autoPasses = isHard ? 8 : 1;
-        for (var pass = 0; pass < autoPasses; pass++)
-        {
-            var trainings = economy.Targets.Where(x => x.Kind == "Training").ToArray();
-            var acted = false;
-            if (starving)
-            {
-                var active = trainings.Where(x => x.Auto).OrderBy(x => UnitPriority(x, personality, difficulty)).FirstOrDefault();
-                if (active is not null)
-                    acted = commands.Execute(actorId, new(Guid.NewGuid(), CommandKind.SetAutoQueue, active.Id, Enabled: false)).Accepted;
-            }
-            else if (isHard || (wheatNet >= (garrisonTotal >= 140 ? 15 : -5) && (economy.Resources.Wheat >= Math.Max(300L, marchWheatReserve) || wheatNet >= 20)))
-            {
-                var nonCombatAuto = trainings.FirstOrDefault(x => x.Auto && UnitPriority(x, personality, difficulty) == 0);
-                if (nonCombatAuto is not null)
-                {
-                    acted = commands.Execute(actorId, new(Guid.NewGuid(), CommandKind.SetAutoQueue, nonCombatAuto.Id, Enabled: false)).Accepted;
-                }
-                else
-                {
-                    var unlockedCombat = trainings.Where(x => x.Unlocked && UnitPriority(x, personality, difficulty) > 0)
-                        .OrderByDescending(x => UnitPriority(x, personality, difficulty)).ToArray();
-                    var desired = new List<TargetSnapshot>();
-                    if (unlockedCombat.FirstOrDefault(x => x.TrainingBuilding == "Barracks") is { } bestBarracks)
-                        desired.Add(bestBarracks);
-                    if (unlockedCombat.FirstOrDefault(x => x.TrainingBuilding == "Stable") is { } bestStable)
-                        desired.Add(bestStable);
-                    if (isHard && unlockedCombat.FirstOrDefault(x => x.TrainingBuilding == "SiegeWorkshop") is { } bestSiege)
-                        desired.Add(bestSiege);
-                    foreach (var unit in unlockedCombat)
-                        if (desired.Count < economy.AutoSlots && !desired.Contains(unit)
-                            && (difficulty == BotDifficulty.Easy || UnitPriority(unit, personality, difficulty) >= 75 || desired.Count == 0))
-                            desired.Add(unit);
-
-                    var obsolete = trainings.Where(x => x.Auto && !desired.Contains(x))
-                        .OrderBy(x => UnitPriority(x, personality, difficulty)).FirstOrDefault();
-                    var missing = desired.FirstOrDefault(x => !x.Auto);
-                    if (missing is not null)
-                    {
-                        if (economy.UsedAutoSlots < economy.AutoSlots)
-                            acted = commands.Execute(actorId, new(Guid.NewGuid(), CommandKind.SetAutoQueue, missing.Id, Enabled: true)).Accepted;
-                        else if (obsolete is not null)
-                            acted = commands.Execute(actorId, new(Guid.NewGuid(), CommandKind.SetAutoQueue, obsolete.Id, Enabled: false)).Accepted;
-                    }
-                }
-            }
-            if (!acted || refresh is null) break;
-            economy = refresh();
-        }
-
-        var maxUnitTier = isHard ? 10 : difficulty == BotDifficulty.Normal ? 5 : 2;
-        var upgradePasses = isHard ? 8 : 1;
-        for (var pass = 0; pass < upgradePasses; pass++)
-        {
-            var mainHallLevel = economy.Targets.FirstOrDefault(t => t.Name == "MainHall")?.Level ?? 1;
-            var remaining = economy.Resources;
-            var trainings = economy.Targets.Where(x => x.Kind == "Training").ToArray();
-            var upgradeWheatFloor = garrisonTotal >= 60 ? Math.Max(400L, marchWheatReserve) : (isHard ? 140L : 0L);
-            var building = economy.Besieged
-                ? null
-                : economy.Targets
-                    .Where(x => x.Kind == "Building" && (x.Name == "MainHall" || x.Level < mainHallLevel)
-                        && x.UpgradeCost is { } cost && remaining.Covers(cost)
-                        && remaining.Wheat >= cost.Wheat + (x.Name == "Warehouse" && economy.Resources.Total >= economy.Capacity * 0.8 ? 0L : upgradeWheatFloor))
-                    .OrderBy(x => BuildingScore(x, economy, personality, difficulty))
-                    .FirstOrDefault();
-
-            var upgradedAny = false;
-            if (building is not null && commands.Execute(actorId, new(Guid.NewGuid(), CommandKind.Upgrade, building.Id)).Accepted)
-            {
-                upgradedAny = true;
-                if (refresh is not null)
-                {
-                    economy = refresh();
-                    remaining = economy.Resources;
-                    mainHallLevel = economy.Targets.FirstOrDefault(t => t.Name == "MainHall")?.Level ?? 1;
-                    trainings = economy.Targets.Where(x => x.Kind == "Training").ToArray();
-                }
-                else
-                {
-                    remaining -= building.UpgradeCost!.Value;
-                }
-            }
-
-            var canInvestTier = isHard
-                ? mainHallLevel >= 2 && (building is null || remaining.Total > economy.Capacity * 0.35)
-                : difficulty == BotDifficulty.Normal && mainHallLevel >= 3 && building is null && remaining.Total > economy.Capacity * 1.1;
-            if (canInvestTier)
-            {
-                var tier = trainings
-                    .Where(x => (x.Auto || UnitPriority(x, personality, difficulty) >= 84) && x.Unlocked && x.Level < maxUnitTier
-                        && x.UpgradeCost is { } c && remaining.Covers(c) && remaining.Wheat >= c.Wheat + Math.Max(upgradeWheatFloor, marchWheatReserve))
-                    .OrderBy(x => x.Level)
-                    .ThenByDescending(x => UnitPriority(x, personality, difficulty))
-                    .FirstOrDefault();
-                if (tier is not null && commands.Execute(actorId, new(Guid.NewGuid(), CommandKind.Upgrade, tier.Id)).Accepted)
-                {
-                    upgradedAny = true;
-                    if (refresh is not null) economy = refresh();
-                }
-            }
-
-            if (!upgradedAny || refresh is null) break;
-        }
-
-        if (isHard && !starving)
-        {
-            var siegeLvl = economy.Targets.FirstOrDefault(t => t.Name == "SiegeWorkshop")?.Level ?? 1;
-            var mainLvl = economy.Targets.FirstOrDefault(t => t.Name == "MainHall")?.Level ?? 1;
-            var needUnlockSave = mainLvl < 5 || siegeLvl < 3;
-            var keepWood = needUnlockSave ? 220L : 0L;
-            var keepIron = needUnlockSave ? 200L : 0L;
-            var keepStone = needUnlockSave ? 150L : 0L;
-            foreach (var lane in new[] { "Barracks", "Stable", "SiegeWorkshop" })
-            {
-                if (lane == "SiegeWorkshop" && siegeLvl < 3) continue;
-                for (var batchPass = 0; batchPass < 2; batchPass++)
-                {
-                    if (economy.Jobs.Count(j => j.Lane == lane) >= 2) break;
-                    var bestUnit = economy.Targets
-                        .Where(x => x.Kind == "Training" && x.Unlocked && x.TrainingBuilding == lane
-                            && UnitPriority(x, personality, difficulty) > 0 && x.TrainingCost is not null)
-                        .OrderByDescending(x => UnitPriority(x, personality, difficulty))
-                        .FirstOrDefault();
-                    if (bestUnit?.TrainingCost is not { } unitCost) break;
-                    var batch = Math.Max(1, bestUnit.AutoBatchSize);
-                    var batchCost = new Resources(unitCost.Wood * batch, unitCost.Iron * batch, unitCost.Stone * batch, unitCost.Wheat * batch);
-                    var wheatReserve = Math.Max(needUnlockSave ? 150L : 0L, Math.Max(marchWheatReserve, wheatNet > 60 ? 0L : 200L));
-                    if (!economy.Resources.Covers(batchCost)
-                        || economy.Resources.Wood < batchCost.Wood + keepWood
-                        || economy.Resources.Iron < batchCost.Iron + keepIron
-                        || economy.Resources.Stone < batchCost.Stone + keepStone
-                        || economy.Resources.Wheat < batchCost.Wheat + wheatReserve) break;
-                    if (!commands.Execute(actorId, new(Guid.NewGuid(), CommandKind.Train, bestUnit.Id, Quantity: batch)).Accepted) break;
-                    if (refresh is null) break;
-                    economy = refresh();
-                }
-            }
-        }
-    }
-
-    public static void ActSocial(GameRoom room, RoomPlayer player)
-    {
-        var isHardCoalition = room.Settings.BotDifficulty == BotDifficulty.Hard && room.HumanIds.Any();
-        var pending = room.PendingRequestsFor(player.Id);
-        if (player.PendingResponseAt.Count > 0)
-        {
-            var activeReqIds = pending.Select(r => r.Id).ToHashSet();
-            foreach (var staleId in player.PendingResponseAt.Keys.Where(id => !activeReqIds.Contains(id)).ToArray())
-                player.PendingResponseAt.Remove(staleId);
-        }
-
-        foreach (var req in pending)
-        {
-            var sender = room.Players.GetValueOrDefault(req.SenderId);
-            var sameTeam = sender is not null && player.Team > 0 && player.Team == sender.Team;
-            var teamMismatch = sender is not null && (player.Team > 0 || sender.Team > 0) && player.Team != sender.Team;
-            bool accept;
-            if (isHardCoalition)
-            {
-                if (sender is not null && !sender.IsBot)
-                    accept = sameTeam;
-                else
-                    accept = sender is not null && sender.IsBot && !teamMismatch;
-            }
-            else
-            {
-                // Realistic thinking pause before answering so bots don't accept/decline instantaneously.
-                if (!player.PendingResponseAt.TryGetValue(req.Id, out var respondAt))
-                {
-                    var thinkSeconds = 4.0 + Random.Shared.NextDouble() * 8.0; // 4s - 12s
-                    player.PendingResponseAt[req.Id] = room.ElapsedSeconds + thinkSeconds;
-                    continue;
-                }
-                if (room.ElapsedSeconds < respondAt)
-                    continue;
-                player.PendingResponseAt.Remove(req.Id);
-
-                var currentAlliances = room.AllianceCount(player.Id);
-                if (sender is not null && !sender.IsBot)
-                {
-                    if (teamMismatch || currentAlliances >= 2)
-                    {
-                        accept = false;
-                    }
-                    else
-                    {
-                        var acceptChance = currentAlliances == 0
-                            ? (player.Personality == BotPersonality.Aggressive ? 0.72 : 0.88)
-                            : 0.55;
-                        accept = Random.Shared.NextDouble() < acceptChance;
-                    }
-                }
-                else
-                {
-                    var hasUnalliedHuman = room.Players.Values.Any(p => !p.IsBot && p.Economy is not null && p.Team == 0 && room.AllianceCount(p.Id) == 0);
-                    var maxBotAlliances = hasUnalliedHuman ? 1 : (player.Personality == BotPersonality.Economic ? 2 : 1);
-                    accept = !teamMismatch && currentAlliances < maxBotAlliances;
-                }
-            }
-            room.Execute(player.Id, new(Guid.NewGuid(), CommandKind.RespondAlliance, req.Id, Enabled: accept));
-        }
-
-        if (!isHardCoalition && (room.ElapsedSeconds < 20 || player.NextSocialAction > room.ElapsedSeconds)) return;
-        if (!isHardCoalition) player.NextSocialAction = room.ElapsedSeconds + 55 + Random.Shared.Next(0, 85);
-
-        // Team alliances are established at match start; bots assigned to a team never ally outside it.
-        if (player.Team > 0) return;
-
-        if (isHardCoalition)
-        {
-            var botAllies = room.Players.Values
-                .Where(p => p.Id != player.Id && p.IsBot && p.Economy is not null && p.Team == 0
-                    && !room.IsAllied(player.Id, p.Id)
-                    && !room.HasPendingRequest(player.Id, p.Id))
-                .ToArray();
-            foreach (var botAlly in botAllies)
-                room.Execute(player.Id, new(Guid.NewGuid(), CommandKind.ProposeAlliance, botAlly.Id));
-            return;
-        }
-
-        var maxOwnAlliances = player.Personality == BotPersonality.Aggressive ? 1 : 2;
-        if (room.AllianceCount(player.Id) >= maxOwnAlliances) return;
-
-        var candidates = room.Players.Values
-            .Where(p => p.Id != player.Id && p.Economy is not null && p.Team == 0
-                && !room.IsAllied(player.Id, p.Id)
-                && !room.HasPendingRequest(player.Id, p.Id)
-                && !room.RecentlyDeclinedAlliance(player.Id, p.Id)
-                && room.AllianceCount(p.Id) < 2)
-            .ToArray();
-
-        if (candidates.Length == 0) return;
-
-        RoomPlayer? chosen = null;
-
-        // Include human players organically without piling multiple invites on them at once.
-        var unalliedHumans = candidates
-            .Where(c => !c.IsBot && room.AllianceCount(c.Id) == 0 && room.PendingIncomingCount(c.Id) == 0)
-            .ToArray();
-        if (unalliedHumans.Length > 0 && Random.Shared.NextDouble() < 0.55)
-        {
-            chosen = unalliedHumans[Random.Shared.Next(unalliedHumans.Length)];
-        }
-        else if (player.Personality == BotPersonality.Economic)
-        {
-            var preferred = candidates
-                .Where(c => !c.IsBot ? room.PendingIncomingCount(c.Id) == 0 : c.Personality is BotPersonality.Economic or BotPersonality.Defensive)
-                .ToArray();
-            var pool = preferred.Length > 0 ? preferred : candidates;
-            chosen = pool[Random.Shared.Next(pool.Length)];
-        }
-        else if (player.Personality == BotPersonality.Defensive)
-        {
-            chosen = candidates
-                .Where(c => c.IsBot || room.PendingIncomingCount(c.Id) == 0)
-                .MinBy(c => player.Economy is not null && c.Economy is not null
-                    ? LogisticsWorld.Distance(player.Economy.Village.Position, c.Economy.Village.Position) : 1000);
-        }
-        else if (player.Personality == BotPersonality.Aggressive && candidates.Length > 1)
-        {
-            chosen = candidates
-                .Where(c => c.IsBot || room.PendingIncomingCount(c.Id) == 0)
-                .MaxBy(c => player.Economy is not null && c.Economy is not null
-                    ? LogisticsWorld.Distance(player.Economy.Village.Position, c.Economy.Village.Position) : 0);
-        }
-        else
-        {
-            var open = candidates.Where(c => c.IsBot || room.PendingIncomingCount(c.Id) == 0).ToArray();
-            if (open.Length > 0) chosen = open[Random.Shared.Next(open.Length)];
-        }
-
-        if (chosen is not null)
-            room.Execute(player.Id, new(Guid.NewGuid(), CommandKind.ProposeAlliance, chosen.Id));
-    }
-}
