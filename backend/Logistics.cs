@@ -4,7 +4,7 @@ public sealed record ArmySnapshot(Guid Id, Guid OwnerId, Guid HomeVillageId, Pos
     string Order, int Soldiers, int Wagons, double Speed, double? Wheat, double Capacity,
     bool AutoSupply, int SupplyWagons, int Escorts, string? SupplyStatus, Guid? TargetId, double ActionSeconds,
     Guid SupplyVillageId, Resources? Loot, IReadOnlyDictionary<string, int>? Formation, AfterAttack AfterAttack, TribeType Tribe, Guid? DefendingSiteId, Guid? SupportedOwnerId,
-    IReadOnlyDictionary<string, int>? MapFigures = null, double? CampRadius = null, int Wounded = 0, int Dead = 0, int Fled = 0, double? ScoutedUntil = null, AttackObjective? Objective = null);
+    IReadOnlyDictionary<string, int>? MapFigures = null, double? CampRadius = null, int Wounded = 0, int Dead = 0, int Fled = 0, double? ScoutedUntil = null, AttackObjective? Objective = null, string? AiMission = null);
 public sealed record ConvoySnapshot(Guid Id, Guid OwnerId, Guid? TargetArmyId, Position Position, Position Destination,
     bool Returning, int Wagons, int Escorts, double? Wheat, double Speed, ConvoyKind Kind, bool InBattle, Resources? Cargo, Guid? RecipientId);
 public sealed record WorldNotice(long Id, double At, string Text, string Kind = "info", double? EndsAt = null, Guid? TargetId = null);
@@ -130,17 +130,20 @@ public sealed partial class LogisticsWorld
         if (command.Wagons is < 0 or > 20 || command.Escorts is < 0 or > 100)
             throw new GameRuleException("supply", "Use 0-20 supply wagons (0 calculates automatically) and 0-100 escorts.");
     }
-    public void Apply(Guid actor, GameCommand command, double now, double shieldUntil)
+    public void Apply(Guid actor, GameCommand command, double now, double shieldUntil) =>
+        ApplyWithResult(actor, command, now, shieldUntil);
+
+    internal Guid? ApplyWithResult(Guid actor, GameCommand command, double now, double shieldUntil)
     {
         if (!Enum.IsDefined(command.AfterAttack)) throw new GameRuleException("directive", "Unknown post-attack order.");
         if (!Enum.IsDefined(command.OasisMode)) throw new GameRuleException("directive", "Unknown oasis order.");
         if (!Enum.IsDefined(command.Objective)) throw new GameRuleException("objective", "Choose a valid attack objective.");
-        if (command.Kind == CommandKind.SetAfterAttack) { Owned(actor, command.TargetId).AfterAttack = command.AfterAttack; return; }
-        if (ApplyShipment(actor, command, now)) return;
-        if (ApplyMarket(actor, command, now)) return;
-        if (ApplyOasis(actor, command, now)) return;
-        if (ApplyWarfare(actor, command, now, shieldUntil)) return;
-        if (command.Kind == CommandKind.DisbandTroops) { ApplyDisbandTroops(actor, command, now); return; }
+        if (command.Kind == CommandKind.SetAfterAttack) { Owned(actor, command.TargetId).AfterAttack = command.AfterAttack; return null; }
+        if (ApplyShipment(actor, command, now)) return null;
+        if (ApplyMarket(actor, command, now, out var marketEntityId)) return marketEntityId;
+        if (ApplyOasis(actor, command, now)) return null;
+        if (ApplyWarfare(actor, command, now, shieldUntil)) return null;
+        if (command.Kind == CommandKind.DisbandTroops) { ApplyDisbandTroops(actor, command, now); return null; }
         var home = Primary(actor) ?? throw new GameRuleException("eliminated", "You have no surviving settlements.");
         if (command.Kind == CommandKind.DispatchArmy)
         {
@@ -219,12 +222,12 @@ public sealed partial class LogisticsWorld
             Note(actor, now, Distance(home.Village.Position, destination) < .01 && cityTarget is null && castleTarget is null && target is null && !command.Camp && !command.Reinforcement
                 ? "A new field army has been formed outside the village."
                 : "Your expedition has set off. Keep its supply road open.");
-            return;
+            return army.Id;
         }
         if (command.Kind == CommandKind.MergeArmies)
         {
             ApplyMergeArmies(actor, command, now);
-            return;
+            return null;
         }
         var selected = Owned(actor, command.TargetId);
         home = villages[selected.HomeVillageId];
@@ -309,6 +312,7 @@ public sealed partial class LogisticsWorld
                 break;
             default: throw new GameRuleException("command", "Unknown map command.");
         }
+        return null;
     }
 
     private static double Move(MapEntity entity, Position destination, double distance)
@@ -697,13 +701,13 @@ public sealed partial class LogisticsWorld
             .FirstOrDefault();
     }
 
-    private void BotManageTradeAndAid(Guid actor, VillageEconomy home, Army[] ownArmies, IGameCommands commands, BotDifficulty difficulty)
+    private void BotManageTradeAndAid(Guid actor, VillageEconomy home, Army[] ownArmies, IGameCommands commands, BotDifficulty difficulty, double resourceSpeed = 1)
     {
         if (home.Besieged || home.Relocating || home.BuildingLevel(BuildingType.Market) < 1) return;
 
         // Instant 2:1 market swap to prevent wheat bankruptcy and avoid overflowing warehouse capacity.
         var homeTroops = HomeCombatTroops(home);
-        var homeWheatNet = home.Production().FirstOrDefault(p => p.Resource == ResourceType.Wheat.ToString())?.NetPerMinute ?? 0;
+        var homeWheatNet = home.NetWheatPerMinute(resourceSpeed);
         var wheatGoal = Math.Clamp(Math.Max(500L, homeTroops * 3L), 500L, Math.Max(500L, (long)(home.Capacity * 0.65)));
         if (home.FoodShortage || homeWheatNet < 20 || home.Resources.Wheat < wheatGoal)
         {
@@ -973,13 +977,13 @@ public sealed partial class LogisticsWorld
         }
     }
 
-    internal void BotAct(Guid actor, IGameCommands commands, BotPersonality personality = BotPersonality.Economic, BotDifficulty difficulty = BotDifficulty.Normal)
+    internal void BotAct(Guid actor, IGameCommands commands, BotPersonality personality = BotPersonality.Economic, BotDifficulty difficulty = BotDifficulty.Normal, double resourceSpeed = 1)
     {
         var home = Primary(actor);
         if (home is null) return;
         foreach (var extra in villages.Values.Where(v => !v.Ruined && v.Village.OwnerId == actor && v != home))
         {
-            BotController.ActEconomy(commands, actor, extra.Snapshot(), personality, difficulty, () => extra.Snapshot());
+            BotController.ActEconomy(commands, actor, extra.Snapshot(resourceSpeed), personality, difficulty, () => extra.Snapshot(resourceSpeed));
             // Project surplus resources and troops from secondary conquered settlements toward capital/front
             if (difficulty != BotDifficulty.Easy && !extra.Besieged && extra.Resources.Total > extra.Capacity * 0.58
                 && extra.Available(UnitId(extra, UnitRole.Wagon)) >= 2 && convoys.Count(c => c.OwnerId == actor && c.Kind is ConvoyKind.Trade or ConvoyKind.Shipment) < 3)
@@ -1003,8 +1007,8 @@ public sealed partial class LogisticsWorld
                         UnitId(extra, UnitRole.Infantry), 0, 2, home.Village.Id, Reinforcement: true, Formation: reinforcement));
             }
         }
-        var economy = home.Snapshot();
-        var wheatNet = economy.Production.FirstOrDefault(p => p.Resource == "Wheat")?.NetPerMinute ?? 0;
+        var economy = home.Snapshot(resourceSpeed);
+        var wheatNet = home.NetWheatPerMinute(resourceSpeed);
         var homeTroops = HomeCombatTroops(home);
         var ownArmies = armies.Where(x => x.OwnerId == actor).ToArray();
         var desiredWagons = difficulty == BotDifficulty.Hard
@@ -1026,7 +1030,7 @@ public sealed partial class LogisticsWorld
                 && economy.Resources.Wheat >= unitCost.Wheat * count + wheatBuffer)
             {
                 if (commands.Execute(actor, new(Guid.NewGuid(), CommandKind.Train, target.Id, Quantity: count)).Accepted)
-                    economy = home.Snapshot();
+                    economy = home.Snapshot(resourceSpeed);
             }
         }
 
@@ -1098,28 +1102,12 @@ public sealed partial class LogisticsWorld
                 commands.Execute(actor, new(Guid.NewGuid(), CommandKind.UpgradeOasisWall, fortify.Id));
         }
 
-        BotManageTradeAndAid(actor, home, ownArmies, commands, difficulty);
-        TryBotScout(actor, home, ownArmies, commands, difficulty);
-
-        var fieldCount = ActiveFieldArmyCount(ownArmies);
-        var maxArmies = difficulty == BotDifficulty.Hard ? (warTime < protectionUntil ? 3 : 4) : 3;
-        if (TryBotMergeArmies(actor, home, ownArmies, commands, difficulty, maxArmies)) return;
-
-        // Release stale solo blockades (> 120s with no allied siege assault coming) so bots don't park armies in eternal blockades.
-        var staleBlockade = ownArmies.FirstOrDefault(a => a.Order == "Sieging"
-            && sieges.Any(s => s.Status == "Active" && s.Objective == AttackObjective.Blockade && s.Attackers.Contains(a)
-                && warTime - s.Started >= 120
-                && !armies.Any(other => other.Order == "Approaching" && other.TargetId == s.City.Village.Id && CampAllied(actor, other.OwnerId) && other.Objective != AttackObjective.Blockade)));
-        if (staleBlockade is not null)
-        {
-            commands.Execute(actor, new(Guid.NewGuid(), CommandKind.RecallArmy, staleBlockade.Id));
-            return;
-        }
+        BotManageTradeAndAid(actor, home, ownArmies, commands, difficulty, resourceSpeed);
 
         bool TryRelieveWheatDeadlock()
         {
             var currentHome = HomeCombatTroops(home);
-            var currentNet = home.Snapshot().Production.FirstOrDefault(p => p.Resource == "Wheat")?.NetPerMinute ?? 0;
+            var currentNet = home.NetWheatPerMinute(resourceSpeed);
             if (home.Besieged || currentHome < 120) return false;
             if (!home.FoodShortage && !(currentNet < 60 && home.Resources.Wheat < 500)) return false;
 
@@ -1158,10 +1146,42 @@ public sealed partial class LogisticsWorld
             return commands.Execute(actor, new(Guid.NewGuid(), CommandKind.DisbandTroops, home.Village.Id, Formation: cutFormation)).Accepted;
         }
 
-        if (homeTroops >= 200 && home.FoodShortage && TryRelieveWheatDeadlock()) return;
+        BotActMilitaryCore(actor, home, ownArmies, homeTroops, commands, personality, difficulty, TryRelieveWheatDeadlock);
+    }
+
+    // Temporary military delegation entry point for UtilityV2 during Sprint 2 (replaced in Sprint 3).
+    internal void BotActMilitaryLegacy(Guid actor, IGameCommands commands, BotPersonality personality = BotPersonality.Economic, BotDifficulty difficulty = BotDifficulty.Normal)
+    {
+        var home = Primary(actor);
+        if (home is null) return;
+        var ownArmies = armies.Where(x => x.OwnerId == actor).ToArray();
+        BotActMilitaryCore(actor, home, ownArmies, HomeCombatTroops(home), commands, personality, difficulty, relieveWheatDeadlock: null);
+    }
+
+    private void BotActMilitaryCore(Guid actor, VillageEconomy home, Army[] ownArmies, int homeTroops,
+        IGameCommands commands, BotPersonality personality, BotDifficulty difficulty, Func<bool>? relieveWheatDeadlock)
+    {
+        TryBotScout(actor, home, ownArmies, commands, difficulty);
+
+        var fieldCount = ActiveFieldArmyCount(ownArmies);
+        var maxArmies = difficulty == BotDifficulty.Hard ? (warTime < protectionUntil ? 3 : 4) : 3;
+        if (TryBotMergeArmies(actor, home, ownArmies, commands, difficulty, maxArmies)) return;
+
+        // Release stale solo blockades (> 120s with no allied siege assault coming) so bots don't park armies in eternal blockades.
+        var staleBlockade = ownArmies.FirstOrDefault(a => a.Order == "Sieging"
+            && sieges.Any(s => s.Status == "Active" && s.Objective == AttackObjective.Blockade && s.Attackers.Contains(a)
+                && warTime - s.Started >= 120
+                && !armies.Any(other => other.Order == "Approaching" && other.TargetId == s.City.Village.Id && CampAllied(actor, other.OwnerId) && other.Objective != AttackObjective.Blockade)));
+        if (staleBlockade is not null)
+        {
+            commands.Execute(actor, new(Guid.NewGuid(), CommandKind.RecallArmy, staleBlockade.Id));
+            return;
+        }
+
+        if (relieveWheatDeadlock is not null && homeTroops >= 200 && home.FoodShortage && relieveWheatDeadlock()) return;
 
         var dispatchedOrActed = WarBotAct(actor, commands, personality, difficulty);
-        if (HomeCombatTroops(home) >= homeTroops && TryRelieveWheatDeadlock()) return;
+        if (relieveWheatDeadlock is not null && HomeCombatTroops(home) >= homeTroops && relieveWheatDeadlock()) return;
         if (dispatchedOrActed) return;
 
         var weakCutoff = difficulty == BotDifficulty.Hard && fieldCount >= 2 ? 28 : 16;
@@ -1306,7 +1326,7 @@ public sealed partial class LogisticsWorld
 
     private bool CanInspect(Guid viewer, Guid ownerId) => ownerId == viewer || CampAllied(viewer, ownerId);
 
-    public WorldSnapshot Snapshot(Guid viewer, bool omniscient = false) => new(
+    public WorldSnapshot Snapshot(Guid viewer, bool omniscient = false, Func<Guid, Guid, string?>? armyMissionLookup = null) => new(
         armies.Where(x => (omniscient || !(x.Order == "Guarding" && x.DefendingSiteId is { } siteId && (oases.Any(o => o.Id == siteId) || villages.ContainsKey(siteId)) && x.OwnerId != viewer && x.SupportedOwnerId != viewer))
                 && (omniscient || CanInspect(viewer, x.OwnerId) || !IsScoutOnly(x)))
             .Select(x => {
@@ -1320,7 +1340,8 @@ public sealed partial class LogisticsWorld
                 x.Troops.Where(t => t.Count > 0 && (allied || t.Unit.Definition.Role != UnitRole.Scout)).ToDictionary(t => t.Unit.UnitId, t => (int)Math.Ceiling(t.Count / 10.0)), x.CampRadius,
                 allied ? LiveArmyWounded(x.Id) : 0, allied ? x.DeadCount : 0, allied ? x.FledCount : 0,
                 !allied && TryScoutExpiry(viewer, x.Id, out var scoutUntil) ? scoutUntil : null,
-                allied ? x.Objective : null);
+                allied ? x.Objective : null,
+                omniscient && armyMissionLookup is not null ? armyMissionLookup(x.OwnerId, x.Id) : null);
             }).ToArray(),
         convoys.Select(x => {
             var alliedConvoy = omniscient || CanInspect(viewer, x.OwnerId) || (x.RecipientId is { } rec && CanInspect(viewer, rec));

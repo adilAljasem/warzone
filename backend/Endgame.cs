@@ -135,7 +135,7 @@ public sealed partial class LogisticsWorld
                 attacker.Troops = Array.AsReadOnly(attacker.Troops.Select(x => x == governor ? x.Count > 1 ? new TroopStack(x.Unit, x.Count - 1) : null : x)
                     .Where(x => x is not null).Cast<TroopStack>().ToArray());
                 city.ChangeOwner(attacker.OwnerId, fallback);
-                city.SetHardBotBonuses(hardBotOwners.Contains(attacker.OwnerId));
+                city.SetHardBotBonuses(hardBotOwners.Contains(attacker.OwnerId), fairHardBotOwners.Contains(attacker.OwnerId));
                 Note(attacker.OwnerId, now, "The city's loyalty reached zero. Your governor has established a new province.");
                 Note(former, now, "Your city has been conquered.");
             }
@@ -228,6 +228,7 @@ public sealed partial class LogisticsWorld
     private readonly Dictionary<string, (Guid EnemyId, double ExpiresAt)> teamFocusTargets = [];
     private readonly Dictionary<string, Guid> lastTeamFocusTargets = [];
     private readonly HashSet<Guid> hardBotOwners = [];
+    private readonly HashSet<Guid> fairHardBotOwners = [];
     private readonly HashSet<Guid> humanOwners = [];
     private BotDifficulty worldBotDifficulty = BotDifficulty.Normal;
     private Func<Guid, string>? commanderNameLookup;
@@ -238,15 +239,18 @@ public sealed partial class LogisticsWorld
         commanderNameLookup = nameLookup;
         OnWorldEvent = onEvent;
     }
-    internal void ConfigureBotContext(BotDifficulty difficulty, IEnumerable<Guid> hardBots, IEnumerable<Guid> humans)
+    internal void ConfigureBotContext(BotDifficulty difficulty, IEnumerable<Guid> hardBots, IEnumerable<Guid> humans, IEnumerable<Guid>? fairHardBots = null)
     {
         worldBotDifficulty = difficulty;
         hardBotOwners.Clear();
+        fairHardBotOwners.Clear();
         foreach (var id in hardBots) hardBotOwners.Add(id);
+        if (fairHardBots is not null)
+            foreach (var id in fairHardBots) fairHardBotOwners.Add(id);
         humanOwners.Clear();
         foreach (var id in humans) humanOwners.Add(id);
         foreach (var v in villages.Values)
-            v.SetHardBotBonuses(hardBotOwners.Contains(v.Village.OwnerId));
+            v.SetHardBotBonuses(hardBotOwners.Contains(v.Village.OwnerId), fairHardBotOwners.Contains(v.Village.OwnerId));
     }
     private void AdvanceNomadRelocations(double seconds, double now)
     {

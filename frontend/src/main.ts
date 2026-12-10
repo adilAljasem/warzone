@@ -136,6 +136,8 @@ interface Snapshot {
     spectators?: SpectatorInfo[];
     speedMultiplier?: number;
     maskBots?: boolean;
+    isPaused?: boolean;
+    isAiArena?: boolean;
 }
 interface RoomSummary {
     id: string;
@@ -149,6 +151,7 @@ interface RoomSummary {
     isBotOnly?: boolean;
     maskBots?: boolean;
     isAmbient?: boolean;
+    isAiArena?: boolean;
 }
 interface AdminOnlinePlayer {
     playerId: string;
@@ -498,7 +501,7 @@ let dispatchAuto = true, campLoadedOnly = true, dispatchArmy = "new", preferredD
 let focusedMatchId = "", dismissedVictoryMatchId = "";
 let victoryRaf = 0, victoryKey = "";
 let clockReceived = performance.now();
-const now = () => state ? state.elapsedSeconds + (state.status === "Running" ? Math.min(2, (performance.now() - clockReceived) / 1000) * (state.speedMultiplier ?? 1) : 0) : 0;
+const now = () => state ? state.elapsedSeconds + (state.status === "Running" && !state.isPaused ? Math.min(2, (performance.now() - clockReceived) / 1000) * (state.speedMultiplier ?? 1) : 0) : 0;
 const ownArmies = () => state?.world?.armies.filter(a => a.ownerId === state!.you) ?? [];
 const army = () => ownArmies().find(a => a.id === activeArmy);
 const owner = (id: string | null | undefined) => state?.players.find(p => p.id === id)?.name ?? state?.spectators?.find(s => s.id === id)?.name ?? "Unclaimed";
@@ -1299,10 +1302,20 @@ function renderSpectatorBar() {
         const city = settlements.find(s => s.ownerId === p.id && !s.ruined) ?? settlements.find(s => s.ownerId === p.id);
         const pos = city?.position ?? p.position;
         if (!pos) return "";
-        return `<button type="button" class="spectator-follow-btn" data-action="focus-player-pos" data-id="${pos.x},${pos.y}" style="border-color:${esc(p.flagColor || "#94a3b8")}">${p.isBot ? "🤖 " : ""}${esc(p.name)}</button>`;
+        const stanceBadge = p.aiStance ? ` <span class="spectator-stance">${esc(p.aiStance)}</span>` : "";
+        return `<button type="button" class="spectator-follow-btn" data-action="focus-player-pos" data-id="${pos.x},${pos.y}" style="border-color:${esc(p.flagColor || "#94a3b8")}">${p.isBot ? "🤖 " : ""}${esc(p.name)}${stanceBadge}</button>`;
     }).join("");
-    const speedTag = (state.speedMultiplier ?? 1) > 1 ? ` · x${state.speedMultiplier}` : "";
-    patchHtml(bar, `<span class="spectator-pill">👁 ${isAr ? "وضع المشاهدة" : "Spectator Mode"}${speedTag}</span><div class="spectator-follow-list">${followButtons}</div>${button(isAr ? "مغادرة المشاهدة" : "Leave Match", "leave", "", "quiet")}`);
+    const currentSpeed = Math.round(state.speedMultiplier ?? 1);
+    const isPaused = !!state.isPaused;
+    const canControlPlayback = !!state.isAiArena || adminEnabled;
+    const playbackControls = canControlPlayback
+        ? `<div class="spectator-playback" data-no-translate>
+            <button type="button" class="spectator-speed-btn${isPaused ? " active" : ""}" data-action="arena-pause" title="${isPaused ? (isAr ? "استئناف" : "Resume") : (isAr ? "إيقاف مؤقت" : "Pause")}">${isPaused ? "▶" : "⏸"}</button>
+            ${[1, 2, 5, 10, 20].map(m => `<button type="button" class="spectator-speed-btn${!isPaused && currentSpeed === m ? " active" : ""}" data-action="arena-speed" data-id="${m}">${m}x</button>`).join("")}
+        </div>`
+        : "";
+    const speedTag = isPaused ? (isAr ? " · متوقف" : " · PAUSED") : currentSpeed > 1 ? ` · x${currentSpeed}` : "";
+    patchHtml(bar, `<span class="spectator-pill">👁 ${state.isAiArena ? (isAr ? "ساحة الذكاء الاصطناعي" : "AI Arena") : (isAr ? "وضع المشاهدة" : "Spectator Mode")}${speedTag}</span>${playbackControls}<div class="spectator-follow-list">${followButtons}</div>${button(isAr ? "مغادرة المشاهدة" : "Leave Match", "leave", "", "quiet")}`);
 }
 function renderWorld() {
     const inGame = !!state?.world;
@@ -2722,7 +2735,14 @@ function standingsPanel() {
         if (outgoing) return button(isAr ? "إلغاء الطلب" : "Cancel", "alliance-cancel", outgoing.id, "quiet rank-alliance-btn", !running());
         return button(isAr ? "🤝 تحالف" : "🤝 Ally", "alliance-propose", playerId, "quiet rank-alliance-btn", !running());
     };
-    return `${pendingAllianceRequests()}${state!.result ? `<div class="victory"><h3>${state!.result.winnerIds.includes(state!.you) ? (isAr ? "انتصرت!" : "Victory!") : (isAr ? "انتهت المباراة" : "Match complete")}</h3><div class="victory-winner-inline">${isAr ? (state!.result.winnerIds.length > 1 ? `الفائزون: ${esc(winnerNames)}` : `الفائز: ${esc(winnerNames)}`) : (state!.result.winnerIds.length > 1 ? `Winners: ${esc(winnerNames)}` : `Winner: ${esc(winnerNames)}`)}</div><p class="muted">${esc(state!.result.reason)}</p></div>` : `<div class="battle-line"><strong>${isAr ? "قلعة التاج" : "Crown Keep"}</strong><p>${keep.active ? `${keep.contested ? (isAr ? "متنازع عليها (متوقف)" : "Contested (Paused)") : keep.controllerId ? (isAr ? "المسيطر: " : "Ruler: ") + esc(owner(keep.controllerId)) : (isAr ? "مفتوحة" : "Open")} · ${time(keep.captureProgress)} / 5:00` : `${isAr ? `تفتح عند ${time(unlockSeconds)}` : `Opens at ${time(unlockSeconds)}`} (${time(Math.max(0, unlockSeconds - now()))})`}</p>${keep.active ? button(isAr ? "هجوم / احتلال القلعة" : "Attack / Capture Keep", "plan-castle-attack", keep.id, "primary wide", !running()) : ""}</div>`}<div>${ranks.slice(page * 6, page * 6 + 6).map((r, i) => `<div class="rank-row ${r.playerId === state!.you ? "own" : ""}"><span>${page * 6 + i + 1}</span><span>${esc(owner(r.playerId))}${rankAllianceControl(r.playerId, r.eliminated)}<small>${r.eliminated ? "Eliminated" : `${r.settlements} provinces · ${r.kills} kills · ${r.wounded} wounded`}</small></span><strong>${r.score.toLocaleString()}</strong></div>`).join("")}</div>${pager(ranks.length)}${state!.status !== "Running" ? button("Leave realm", "leave", "", "quiet wide") : ""}`;
+    const resultReasonLabel = state!.result
+        ? (state!.result.reason === "CrownKeep"
+            ? (isAr ? "السيطرة المتواصلة على قلعة التاج (5:00)" : "Crown Keep held for 5 continuous minutes")
+            : state!.result.reason === "Domination"
+                ? (isAr ? "الهيمنة الكاملة على الخريطة" : "Total domination")
+                : (isAr ? "انتهاء وقت المباراة — الفوز بأعلى نقاط" : "Match time expired — Score victory"))
+        : "";
+    return `${pendingAllianceRequests()}${state!.result ? `<div class="victory"><h3>${state!.result.winnerIds.includes(state!.you) ? (isAr ? "انتصرت!" : "Victory!") : (isAr ? "انتهت المباراة" : "Match complete")}</h3><div class="victory-winner-inline">${isAr ? (state!.result.winnerIds.length > 1 ? `الفائزون: ${esc(winnerNames)}` : `الفائز: ${esc(winnerNames)}`) : (state!.result.winnerIds.length > 1 ? `Winners: ${esc(winnerNames)}` : `Winner: ${esc(winnerNames)}`)}</div><p class="muted">${esc(resultReasonLabel)}</p></div>` : `<div class="battle-line"><strong>${isAr ? "قلعة التاج" : "Crown Keep"}</strong><p>${keep.active ? `${keep.contested ? (isAr ? "متنازع عليها (متوقف)" : "Contested (Paused)") : keep.controllerId ? (isAr ? "المسيطر: " : "Ruler: ") + esc(owner(keep.controllerId)) : (isAr ? "مفتوحة" : "Open")} · ${time(keep.captureProgress)} / 5:00` : `${isAr ? `تفتح عند ${time(unlockSeconds)}` : `Opens at ${time(unlockSeconds)}`} (${time(Math.max(0, unlockSeconds - now()))})`}</p>${keep.active ? button(isAr ? "هجوم / احتلال القلعة" : "Attack / Capture Keep", "plan-castle-attack", keep.id, "primary wide", !running()) : ""}</div>`}<div>${ranks.slice(page * 6, page * 6 + 6).map((r, i) => `<div class="rank-row ${r.playerId === state!.you ? "own" : ""}"><span>${page * 6 + i + 1}</span><span>${esc(owner(r.playerId))}${rankAllianceControl(r.playerId, r.eliminated)}<small>${r.eliminated ? "Eliminated" : `${r.settlements} provinces · ${r.kills} kills · ${r.wounded} wounded`}</small></span><strong>${r.score.toLocaleString()}</strong></div>`).join("")}</div>${pager(ranks.length)}${state!.status !== "Running" ? button("Leave realm", "leave", "", "quiet wide") : ""}`;
 }
 function lobbyPanel() {
     const s = state!;
@@ -3091,6 +3111,21 @@ function renderDrawer(force = false) {
                     <label>${isAr ? "عدد البوتات (0-7)" : "AI neighbors"}<input id="create-bots" type="number" min="0" max="7" value="3"/></label>
                 </div>
                 ${button(isAr ? "إنشاء غرفة جديدة" : "Create realm", "create", "", "primary wide")}
+            </section>
+            <section class="rooms-create-card ai-arena-card" data-no-translate>
+                <div class="ai-arena-header">
+                    <strong>🤖 ${isAr ? "ساحة اختبار الذكاء الاصطناعي (V2 ضد OLD)" : "AI Arena (UtilityV2 vs Legacy)"}</strong>
+                    <span class="room-pill live">${isAr ? "مشاهدة حية" : "Spectator"}</span>
+                </div>
+                <div class="rooms-create-grid">
+                    <label>${isAr ? "الصعوبة" : "Difficulty"}<select id="arena-difficulty"><option value="Hard" selected>Hard</option><option value="Normal">Normal</option><option value="Easy">Easy</option></select></label>
+                    <label>${isAr ? "الحجم" : "Match Size"}<select id="arena-size"><option value="4" selected>4v4 (8)</option><option value="6">6v6 (12)</option><option value="8">8v8 (16)</option></select></label>
+                </div>
+                <label class="ai-arena-fair-toggle">
+                    <input id="arena-fair" type="checkbox" checked />
+                    <span>${isAr ? "وضع التكافؤ العادل (تعطيل بونصات غش Hard لكلا الفريقين)" : "Fair Mode (disable Hard cheat bonuses for both teams)"}</span>
+                </label>
+                ${button(isAr ? "👁 تشغيل ومشاهدة ساحة V2 ضد OLD" : "👁 Launch & Spectate V2 vs OLD", "launch-ai-arena", "", "primary wide")}
             </section>
             <div class="rooms-list-header">
                 <span class="rooms-list-title">${isAr ? "الغرف المتاحة" : "Available Realms"} <span class="rooms-count-badge">${roomList.length}</span></span>
@@ -3888,6 +3923,29 @@ document.addEventListener("click", event => {
             const initialTribe = el("tribe-picker").hidden ? "Random" : el<HTMLInputElement>("tribe").value;
             render(await connection.invoke<Snapshot>("JoinRoom", id, el<HTMLInputElement>("player-name").value, initialTribe));
         }
+        else if (action === "launch-ai-arena") {
+            const diff = (document.getElementById("arena-difficulty") as HTMLSelectElement | null)?.value || "Hard";
+            const perSide = Math.max(4, Math.min(8, Number((document.getElementById("arena-size") as HTMLSelectElement | null)?.value) || 4));
+            const fair = (document.getElementById("arena-fair") as HTMLInputElement | null)?.checked ?? true;
+            const spectatorName = el<HTMLInputElement>("player-name").value || "Spectator";
+            render(await connection.invoke<Snapshot>("CreateAiArena", spectatorName, perSide, diff, fair, 2, 5, 2));
+            el("welcome").hidden = true;
+            closePanel();
+        }
+        else if (action === "arena-speed") {
+            const mult = Math.max(1, Math.min(20, Number(id) || 1));
+            if (state?.isAiArena || adminEnabled) {
+                const updated = await connection.invoke<Snapshot>("SetArenaPlayback", mult, false);
+                render(updated);
+            }
+        }
+        else if (action === "arena-pause") {
+            if (state?.isAiArena || adminEnabled) {
+                const mult = Math.max(1, Math.min(20, Math.round(state?.speedMultiplier ?? 1)));
+                const updated = await connection.invoke<Snapshot>("SetArenaPlayback", mult, !state?.isPaused);
+                render(updated);
+            }
+        }
         else if (action === "spectate") {
             render(await connection.invoke<Snapshot>("SpectateRoom", id, el<HTMLInputElement>("player-name").value || "Spectator"));
             el("welcome").hidden = true;
@@ -3933,7 +3991,7 @@ document.addEventListener("click", event => {
             render(null);
             roomList = await connection.invoke<RoomSummary[]>("ListRooms");
         }
-    }, !!action && ["quick-match", "refresh", "refresh-online-players", "create", "join", "spectate", "switch-to-spectator", "switch-to-player", "ready", "lobby-slot", "lobby-color", "start", "settings", "copy-invite", "copy-spectate", "leave"].includes(action));
+    }, !!action && ["quick-match", "refresh", "refresh-online-players", "create", "launch-ai-arena", "arena-speed", "arena-pause", "join", "spectate", "switch-to-spectator", "switch-to-player", "ready", "lobby-slot", "lobby-color", "start", "settings", "copy-invite", "copy-spectate", "leave"].includes(action));
 });
 el('language-picker').innerHTML = select('language-select', '', [{ value: 'ar', label: 'AR' }, { value: 'en', label: 'EN' }], currentLanguage());
 
@@ -4206,7 +4264,13 @@ window.setInterval(async () => {
             onlinePlayersList = await connection.invoke<AdminOnlinePlayer[]>("AdminListOnlinePlayers");
             syncAdminOverlay();
             if (panel === "online-players") renderDrawer();
-        } catch { /* ignore background polling errors */ }
+        } catch (err) {
+            if (String(err).includes("admin:")) {
+                adminEnabled = false;
+                onlinePlayersList = [];
+                syncAdminOverlay();
+            }
+        }
     }
 }, 3000);
 connection.onreconnecting(() => { if (searchingMatch || matchReadyState) setMatchmakingUi(false); gameAudio.reset(); status(); });
@@ -4216,6 +4280,9 @@ connection.onreconnected(() => {
     status();
     void perform(async () => {
         if (supportsGzipDecompress) await connection.invoke("SetSnapshotCompression", true).catch(() => { /* Fall back to plain JSON snapshots. */ });
+        adminEnabled = await connection.invoke<boolean>("CheckAdmin").catch(() => false);
+        if (!adminEnabled) onlinePlayersList = [];
+        syncAdminOverlay();
         const resumed = await connection.invoke<Snapshot | null>("Resume");
         if (resumed || state?.status !== "Finished") render(resumed);
     });

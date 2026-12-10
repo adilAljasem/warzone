@@ -14,12 +14,12 @@ import { loadUnitArt, unitSprite } from './unit-art';
 import { loadArt, oasisSprite } from "./art";
 
 export interface Point { x: number; y: number }
-export interface MapPlayer { tribe?: string; id: string; name: string; villageId: string | null; position: Point | null; level: number | null; ruined?: boolean; flagColor?: string; isBot?: boolean; team?: number; spawnSlot?: number | null; effectiveSpawnSlot?: number | null; relocateTarget?: Point | null }
+export interface MapPlayer { tribe?: string; id: string; name: string; villageId: string | null; position: Point | null; level: number | null; ruined?: boolean; flagColor?: string; isBot?: boolean; team?: number; spawnSlot?: number | null; effectiveSpawnSlot?: number | null; relocateTarget?: Point | null; aiStance?: string | null; aiEngine?: string | null }
 export interface ArmyView { id: string; ownerId: string; homeVillageId: string; position: Point; destination: Point; order: string; soldiers: number; wagons: number; speed: number; wheat: number | null; capacity: number; autoSupply: boolean; supplyWagons: number; escorts: number; supplyStatus: string | null; targetId: string | null; actionSeconds: number }
 export interface ConvoyView { id: string; ownerId: string; targetArmyId: string | null; position: Point; destination: Point; returning: boolean; wagons: number; escorts: number; wheat: number | null; speed: number; cargo: Cargo | null; recipientId: string | null }
 export interface OasisView { id: string; name: string; position: Point; resource: string; ownerId: string | null; villageId: string | null; defenders: number; stock: Cargo | null; capacity: number; productionPerMinute: Cargo; autoTransport: boolean | null; transportStatus: string | null; convoyId: string | null; wallLevel: number; wallHealth: number; wallMaximum: number; wallUpgradeCost: Cargo | null; underAttack: boolean; blockaded:boolean; siegeReportId:string|null; wheatUpkeepPerMinute:number|null; garrison?: Record<string, number> | null; level: number; levelUpgradeCost: Cargo | null; burnedRemainingSeconds: number; burningProgress: number }
 export interface ArmyView { supplyVillageId: string; formation: Record<string, number> | null; mapFigures?:Record<string,number>|null; loot: Cargo | null }
-export interface ArmyView { afterAttack: string; tribe: string; defendingSiteId: string | null; supportedOwnerId: string | null; campRadius: number | null; scoutedUntil?: number | null; objective?: string | null; wounded?: number; dead?: number; fled?: number }
+export interface ArmyView { afterAttack: string; tribe: string; defendingSiteId: string | null; supportedOwnerId: string | null; campRadius: number | null; scoutedUntil?: number | null; objective?: string | null; wounded?: number; dead?: number; fled?: number; aiMission?: string | null }
 export interface ConvoyView { kind: "Supply" | "Trade" | "Oasis" | "Shipment"; inBattle: boolean }
 export interface SettlementView { id: string; ownerId: string; tribe: string; position: Point; level: number; ruined: boolean; besieged: boolean; relocateIn: number; biome: string; smokeSeconds?: number; relocateTarget?: Point | null }
 export interface RankView { playerId: string; score: number; castleSeconds: number; settlements: number; kills: number; dead: number; wounded: number; fled: number; eliminated: boolean }
@@ -398,6 +398,7 @@ export class WorldMap {
         const subText = isLobbyPreview
           ? `${player.isBot ? (isAr ? "بوت" : "Bot") : (player.id === viewer ? (isAr ? "أنت" : "You") : (isAr ? "لاعب" : "Player"))} · ${isAr ? t(player.tribe ?? 'Romans') : (player.tribe ?? 'Romans')}${player.team ? (isAr ? ` · حلف ${player.team}` : ` · T${player.team}`) : ""}`
           : relocating ? `${isAr ? 'قافلة ترحيل' : 'Relocating caravan'} · ${stage}`
+          : player.aiStance ? `${stage} / LV ${player.level} · ${player.aiStance}`
           : `${stage} / LEVEL ${player.level}`;
         const level=label(subText,9,relocating?0xffe49e:0xd2d6b2);level.anchor.set(.5,0);level.position.set(0,54);plate.addChild(level);
         this.secondaryLabels.push(level);
@@ -557,7 +558,8 @@ export class WorldMap {
         else if (node.marching) node.party.scale.x = entity.destination.x < entity.position.x ? -1 : 1;
       }
       const ownerName = players.find(p => p.id === entity.ownerId)?.name ?? t("Settlement");
-      const statusText = t(isArmy ? entity.order === "Camping" ? "Establishing camp" : entity.campRadius ? "Camped" : entity.order === "Guarding" ? "Guarding" : entity.order === "Reinforcing" ? "Reinforcing" : entity.order === "Merging" ? "Merging" : `${entity.soldiers + entity.wagons} units` : entity.inBattle ? "AMBUSH" : entity.returning ? "Returning" : entity.kind === "Oasis" ? "Oasis collection" : entity.kind === "Trade" ? "Trade" : entity.kind === "Shipment" ? "Resource shipment" : "Supply");
+      const baseStatus = t(isArmy ? entity.order === "Camping" ? "Establishing camp" : entity.campRadius ? "Camped" : entity.order === "Guarding" ? "Guarding" : entity.order === "Reinforcing" ? "Reinforcing" : entity.order === "Merging" ? "Merging" : `${entity.soldiers + entity.wagons} units` : entity.inBattle ? "AMBUSH" : entity.returning ? "Returning" : entity.kind === "Oasis" ? "Oasis collection" : entity.kind === "Trade" ? "Trade" : entity.kind === "Shipment" ? "Resource shipment" : "Supply");
+      const statusText = isArmy && entity.aiMission ? `${baseStatus} [${entity.aiMission}]` : baseStatus;
       node.label.text = isArmy ? (entity.ownerId === viewer ? statusText : `${ownerName.slice(0, 12)} · ${statusText}`) : `${ownerName.slice(0, 12)} · ${statusText}`;
       const isFighting = isArmy ? (
         entity.order === "Battle" || entity.order === "Sieging" ||

@@ -111,7 +111,7 @@ public sealed record GameCommand(Guid RequestId, CommandKind Kind, Guid TargetId
     IReadOnlyDictionary<string, int>? Formation = null, AfterAttack AfterAttack = AfterAttack.Hold,
     ResourceType OfferResource = ResourceType.Wood, long OfferAmount = 0, ResourceType AskResource = ResourceType.Iron, long AskAmount = 0, bool Reinforcement = false, OasisMode OasisMode = OasisMode.Capture,
     Resources Shipment = default, string? Message = null, bool Camp = false, bool LoadedOnly = true, Guid[]? TargetIds = null);
-public sealed record CommandResult(Guid RequestId, bool Accepted, string Code, string Message);
+public sealed record CommandResult(Guid RequestId, bool Accepted, string Code, string Message, Guid? EntityId = null);
 public sealed record TrainingOrder(Guid TargetId, string Lane, int Quantity, double CompletesAt, double StartedAt);
 public sealed record TargetSnapshot(Guid Id, string Name, string Kind, int Level, int MaxLevel, bool Auto,
     Resources? UpgradeCost, Resources? TrainingCost, double? TrainingSeconds, int AutoBatchSize, string? IconUrl = null,
@@ -140,11 +140,11 @@ public sealed class VillageEconomy
     internal double BotTrainingSpeedMultiplier { get; private set; } = 1.0;
     internal double BotBuildCostMultiplier { get; private set; } = 1.0;
     internal long BotCapacityMultiplier { get; private set; } = 1L;
-    internal void SetHardBotBonuses(bool enabled)
+    internal void SetHardBotBonuses(bool enabled, bool fairSkillOnly = false)
     {
-        BotResourceMultiplier = enabled ? 2.0 : 1.0;
+        BotResourceMultiplier = (enabled && !fairSkillOnly) ? 2.0 : 1.0;
         BotTrainingSpeedMultiplier = 1.0;
-        BotBuildCostMultiplier = enabled ? 0.55 : 1.0;
+        BotBuildCostMultiplier = (enabled && !fairSkillOnly) ? 0.55 : 1.0;
         BotCapacityMultiplier = enabled ? 2L : 1L;
     }
     public BiomeType Biome { get; internal set; }
@@ -208,7 +208,62 @@ public sealed class VillageEconomy
         garrison.Add(Training.Single(x => x.Unit.Role == UnitRole.Wagon).Unit.UnitId, 2);
     }
 
-    public int BuildingLevel(BuildingType type) => Village.Buildings.Single(x => x.Type == type).Level;
+    public int BuildingLevel(BuildingType type)
+    {
+        for (var i = 0; i < Village.Buildings.Count; i++)
+            if (Village.Buildings[i].Type == type) return Village.Buildings[i].Level;
+        throw new InvalidOperationException($"Missing building type {type}.");
+    }
+    internal IReadOnlyDictionary<string, int> RawGarrison => garrison;
+    internal IReadOnlyList<TrainingOrder> ActiveJobs => jobs;
+    internal int WoundedCount
+    {
+        get
+        {
+            var sum = 0;
+            for (var i = 0; i < wounded.Count; i++) sum += wounded[i].Count;
+            return sum;
+        }
+    }
+    internal double GrossProductionPerMinute(ResourceType resource, double resourceSpeed = 1) => Ruined
+        ? 0
+        : BaseProductionPerMinute(resource) * resourceSpeed * MainHallProductionMultiplier * BotResourceMultiplier
+            * bonuses.ResourceMultiplier * Biomes.Multiplier(Biome, resource) * (1 + OasisBonuses[(int)resource])
+            * (Besieged && resource == ResourceType.Wheat ? .5 : 1);
+    internal double NetWheatPerMinute(double resourceSpeed = 1) =>
+        Ruined ? 0 : GrossProductionPerMinute(ResourceType.Wheat, resourceSpeed) - HomeUpkeep;
+    internal Resources? GetEffectiveUpgradeCost(UpgradeableTarget target) => EffectiveUpgradeCost(target);
+    internal Resources GetTrainingCost(UnitTraining target, int count = 1) => TrainingCost(target, count);
+    internal double GetTrainingSeconds(UnitTraining target, int count = 1) => TrainingSeconds(target, count);
+    internal bool IsUnlocked(UnitTraining target) => Unlocked(target);
+    internal bool CanUpgrade(UpgradeableTarget target)
+    {
+        if (Ruined) return false;
+        if (target is Building building)
+        {
+            if (Besieged) return false;
+            if (building.Type != BuildingType.MainHall && building.Level >= BuildingLevel(BuildingType.MainHall))
+                return false;
+        }
+        else if (target is UnitTraining training)
+        {
+            if (!Unlocked(training)) return false;
+        }
+        return EffectiveUpgradeCost(target) is { } cost && Resources.Covers(cost);
+    }
+    internal int JobCountInLane(string lane)
+    {
+        var count = 0;
+        for (var i = 0; i < jobs.Count; i++)
+            if (string.Equals(jobs[i].Lane, lane, StringComparison.Ordinal)) count++;
+        return count;
+    }
+    internal bool HasJobInLane(string lane)
+    {
+        for (var i = 0; i < jobs.Count; i++)
+            if (string.Equals(jobs[i].Lane, lane, StringComparison.Ordinal)) return true;
+        return false;
+    }
     public bool ContainsTarget(Guid id) => targets.Any(x => x.QueueId == id);
     private UpgradeableTarget Find(Guid id) => targets.FirstOrDefault(x => x.QueueId == id)
         ?? throw new GameRuleException("not_owned", "This target does not belong to your village.");
@@ -274,6 +329,29 @@ public sealed class VillageEconomy
         Pay(cost);
         target.CompleteUpgrade(target.Level);
         OnEvent?.Invoke("build", $"{TargetName(target)} reached level {target.Level}.", now, null);
+    }
+
+    private bool TryStartTraining(UnitTraining target, int quantity, double now)
+    {
+        if (Ruined || quantity is < 1 or > 100) return false;
+        var facility = Facility(target);
+        if (BuildingLevel(facility) == 0 || !Unlocked(target)) return false;
+        var lane = facility.ToString();
+        if (JobCountInLane(lane) >= 12) return false;
+        if (Population + quantity > 100000) return false;
+        var cost = TrainingCost(target, quantity);
+        if (!Resources.Covers(cost)) return false;
+        stock[0] -= cost.Wood; stock[1] -= cost.Iron; stock[2] -= cost.Stone; stock[3] -= cost.Wheat;
+        var startAt = now;
+        for (var i = 0; i < jobs.Count; i++)
+        {
+            if (string.Equals(jobs[i].Lane, lane, StringComparison.Ordinal) && jobs[i].CompletesAt > startAt)
+                startAt = jobs[i].CompletesAt;
+        }
+        var completesAt = startAt + TrainingSeconds(target, quantity);
+        jobs.Add(new(target.QueueId, lane, quantity, completesAt, startAt));
+        OnEvent?.Invoke("train", $"Training {quantity} {target.Unit.DisplayName}.", now, completesAt);
+        return true;
     }
 
     private void StartTraining(UnitTraining target, int quantity, double now)
@@ -453,13 +531,24 @@ public sealed class VillageEconomy
             jobs.Remove(job);
             OnEvent?.Invoke("train", $"{job.Quantity} {TargetName(training)} ready for duty.", now, null);
         }
-        autoOrder.RemoveAll(id => !((UnitTraining)Find(id)).AutoQueueEnabled);
-        foreach (var id in autoOrder.ToArray())
+        for (var i = autoOrder.Count - 1; i >= 0; i--)
+            if (!((UnitTraining)Find(autoOrder[i])).AutoQueueEnabled) autoOrder.RemoveAt(i);
+        List<Guid>? startedAuto = null;
+        for (var i = 0; i < autoOrder.Count; i++)
         {
+            var id = autoOrder[i];
             var training = (UnitTraining)Find(id);
-            if (jobs.Any(x => x.Lane == Facility(training).ToString())) continue;
-            try { StartTraining(training, training.BatchSize, now); autoOrder.Remove(id); autoOrder.Add(id); }
-            catch (GameRuleException) { /* Retry when the facility, supplies or population permits. */ }
+            if (HasJobInLane(Facility(training).ToString())) continue;
+            if (TryStartTraining(training, training.BatchSize, now))
+                (startedAuto ??= []).Add(id);
+        }
+        if (startedAuto is not null)
+        {
+            for (var i = 0; i < startedAuto.Count; i++)
+            {
+                autoOrder.Remove(startedAuto[i]);
+                autoOrder.Add(startedAuto[i]);
+            }
         }
     }
 

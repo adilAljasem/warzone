@@ -1,0 +1,250 @@
+using Warzone;
+using Warzone.AI.Adapters;
+using Warzone.AI.Core;
+using Warzone.AI.Spatial;
+
+namespace Warzone.AI.Domains;
+
+public enum StrategicStance
+{
+    Boom,
+    Expand,
+    Harass,
+    AllInSiege,
+    Defend,
+    CastlePrep,
+    CastleContest
+}
+
+internal readonly record struct StrategicPlan(
+    StrategicStance Stance,
+    double EconomyWeight,
+    double MilitaryWeight,
+    double OasisWeight,
+    double CastleWeight,
+    double SiegeWeight,
+    BuildingType? TechGoal,
+    double EvaluatedAt)
+{
+    public static StrategicPlan Default => new(
+        StrategicStance.Boom,
+        EconomyWeight: 0.85,
+        MilitaryWeight: 0.55,
+        OasisWeight: 0.75,
+        CastleWeight: 0.15,
+        SiegeWeight: 0.25,
+        TechGoal: BuildingType.MainHall,
+        EvaluatedAt: -1);
+}
+
+/// <summary>
+/// Macro strategic director evaluated every 3.5s per bot (or immediately when any owned
+/// settlement is besieged or threatened by an approaching hostile force).
+/// Outputs a StrategicPlan that steers both EconomyBrain and MilitaryBrain.
+/// </summary>
+internal sealed class StrategicDirector
+{
+    public const double ReevalIntervalSeconds = 3.5;
+    public const double CastlePrepLeadSeconds = 150.0;
+
+    public StrategicPlan Evaluate(in BotTurnContext context, WorldIntelCache cache, BotBlackboard blackboard)
+    {
+        var world = context.ReadContext;
+        var actorId = context.Player.Id;
+        var elapsed = world.ElapsedSeconds;
+        var personality = context.Player.Personality ?? BotPersonality.Economic;
+        var difficulty = context.Difficulty;
+
+        var homeEmergency = HasHomeEmergency(actorId, world, cache);
+        var castleStateChanged = (world.Castle.Active && blackboard.CurrentPlan.Stance != StrategicStance.CastleContest && !homeEmergency)
+            || (!world.Castle.Active && world.CastleUnlockSeconds - elapsed <= CastlePrepLeadSeconds
+                && world.CastleUnlockSeconds - elapsed > 0
+                && blackboard.CurrentPlan.Stance is not (StrategicStance.CastlePrep or StrategicStance.Defend));
+
+        if (blackboard.CurrentPlan.EvaluatedAt >= 0
+            && !homeEmergency
+            && !castleStateChanged
+            && elapsed < blackboard.NextStrategicEvalAt)
+        {
+            return blackboard.CurrentPlan;
+        }
+
+        var plan = ComputePlan(actorId, personality, difficulty, homeEmergency, world, cache);
+        blackboard.CurrentPlan = plan;
+        blackboard.ShortTermTechGoal = plan.TechGoal;
+        blackboard.NextStrategicEvalAt = elapsed + ReevalIntervalSeconds;
+        return plan;
+    }
+
+    private static bool HasHomeEmergency(Guid actorId, IWorldReadContext world, WorldIntelCache cache)
+    {
+        foreach (var village in world.Villages.Values)
+        {
+            if (village.Ruined || village.Village.OwnerId != actorId) continue;
+            if (village.Besieged) return true;
+            var node = cache.ThreatMap.FindNode(village.Village.Id);
+            if (node is not null)
+            {
+                if (node.UnderSiege) return true;
+                var threat = NodeThreatMap.EvaluateNodeThreat(node, actorId, world);
+                if (threat.NearbyHostilePower > 150.0 && threat.ThreatRatio >= 0.45)
+                    return true;
+            }
+        }
+
+        // Also detect enemy armies actively approaching any owned settlement even before entering nearby radius
+        var armies = world.Armies;
+        for (var i = 0; i < armies.Count; i++)
+        {
+            var a = armies[i];
+            if (a.Routing || a.Order != "Approaching" || a.TargetId is not { } tid) continue;
+            if (world.AreAllied(actorId, a.OwnerId)) continue;
+            if (world.Villages.TryGetValue(tid, out var city) && !city.Ruined && city.Village.OwnerId == actorId)
+                return true;
+        }
+        return false;
+    }
+
+    private static StrategicPlan ComputePlan(
+        Guid actorId,
+        BotPersonality personality,
+        BotDifficulty difficulty,
+        bool homeEmergency,
+        IWorldReadContext world,
+        WorldIntelCache cache)
+    {
+        var elapsed = world.ElapsedSeconds;
+        var shieldActive = elapsed < world.ProtectionUntilSeconds;
+        var castle = world.Castle;
+        var timeToCastle = world.CastleUnlockSeconds - elapsed;
+        var mainHallLevel = 1;
+        var barracksLvl = 1;
+        var siegeLvl = 1;
+        var ownedOases = cache.GetOwnerOwnedOasisCount(actorId);
+        var totalOwnPower = 0.0;
+        var hasSiegeReady = false;
+        foreach (var v in world.Villages.Values)
+        {
+            if (v.Ruined || v.Village.OwnerId != actorId) continue;
+            var mh = v.BuildingLevel(BuildingType.MainHall);
+            if (mh > mainHallLevel) mainHallLevel = mh;
+            var bk = v.BuildingLevel(BuildingType.Barracks);
+            if (bk > barracksLvl) barracksLvl = bk;
+            var sw = v.BuildingLevel(BuildingType.SiegeWorkshop);
+            if (sw > siegeLvl) siegeLvl = sw;
+            var gar = cache.GetVillageGarrisonProfile(v.Village.Id);
+            totalOwnPower += gar.EffectiveCombatPower;
+            if (gar.CatapultCount > 0 || gar.GovernorCount > 0) hasSiegeReady = true;
+        }
+        var armies = world.Armies;
+        for (var i = 0; i < armies.Count; i++)
+        {
+            if (armies[i].OwnerId != actorId) continue;
+            var p = cache.GetArmyProfile(armies[i].Id);
+            totalOwnPower += p.EffectiveCombatPower;
+            if (p.CatapultCount > 0 || p.GovernorCount > 0) hasSiegeReady = true;
+        }
+
+        // 1. Immediate homeland defense overrides everything else
+        if (homeEmergency)
+        {
+            return new StrategicPlan(
+                StrategicStance.Defend,
+                EconomyWeight: 0.45,
+                MilitaryWeight: 1.0,
+                OasisWeight: 0.15,
+                CastleWeight: castle.Active && castle.Controller == actorId && castle.Progress >= 200 ? 0.85 : 0.20,
+                SiegeWeight: 0.15,
+                TechGoal: BuildingType.Barracks,
+                EvaluatedAt: elapsed);
+        }
+
+        // 2. Crown Keep is open: contest or defend the central victory objective
+        if (castle.Active)
+        {
+            var allyHolding = castle.Controller is { } holder && world.AreAllied(actorId, holder);
+            var urgentCastle = !allyHolding || castle.Contested;
+            return new StrategicPlan(
+                StrategicStance.CastleContest,
+                EconomyWeight: urgentCastle ? 0.50 : 0.62,
+                MilitaryWeight: 0.96,
+                OasisWeight: urgentCastle ? 0.25 : 0.45,
+                CastleWeight: urgentCastle ? 1.0 : 0.78,
+                SiegeWeight: urgentCastle ? 0.35 : 0.60,
+                TechGoal: BuildingType.Smithy,
+                EvaluatedAt: elapsed);
+        }
+
+        // 3. CastlePrep: 2.5 minutes before Crown Keep opens, build strike force & stage near center
+        if (timeToCastle is > 0 and <= CastlePrepLeadSeconds)
+        {
+            return new StrategicPlan(
+                StrategicStance.CastlePrep,
+                EconomyWeight: 0.58,
+                MilitaryWeight: 0.90,
+                OasisWeight: 0.40,
+                CastleWeight: 0.85,
+                SiegeWeight: 0.30,
+                TechGoal: mainHallLevel < 6 ? BuildingType.MainHall : BuildingType.Smithy,
+                EvaluatedAt: elapsed);
+        }
+
+        // 4. Foundation / Shield protection: Boom economy & claim neutral oases
+        if (shieldActive || (elapsed < 300.0 && mainHallLevel < 5 && personality != BotPersonality.Aggressive))
+        {
+            var techGoal = mainHallLevel < 5 ? BuildingType.MainHall
+                : barracksLvl < 5 ? BuildingType.Barracks
+                : BuildingType.Stable;
+            return new StrategicPlan(
+                StrategicStance.Boom,
+                EconomyWeight: personality == BotPersonality.Economic ? 0.98 : 0.90,
+                MilitaryWeight: 0.48,
+                OasisWeight: 0.90,
+                CastleWeight: 0.10,
+                SiegeWeight: 0.15,
+                TechGoal: techGoal,
+                EvaluatedAt: elapsed);
+        }
+
+        // 5. Expansion: secure 2-3 oases and unlock mid/high-tier military facilities
+        if (ownedOases < 2 && elapsed < 780.0 && personality != BotPersonality.Aggressive)
+        {
+            return new StrategicPlan(
+                StrategicStance.Expand,
+                EconomyWeight: 0.78,
+                MilitaryWeight: 0.72,
+                OasisWeight: 0.90,
+                CastleWeight: 0.20,
+                SiegeWeight: 0.45,
+                TechGoal: mainHallLevel < 6 ? BuildingType.MainHall : BuildingType.Stable,
+                EvaluatedAt: elapsed);
+        }
+
+        // 6. AllInSiege: strong force + siege specialists ready (or aggressive power spike)
+        var strongForceThreshold = difficulty == BotDifficulty.Hard ? 1400.0 : 1100.0;
+        if ((hasSiegeReady && totalOwnPower >= strongForceThreshold)
+            || (personality == BotPersonality.Aggressive && totalOwnPower >= strongForceThreshold * 1.25 && mainHallLevel >= 5))
+        {
+            return new StrategicPlan(
+                StrategicStance.AllInSiege,
+                EconomyWeight: 0.55,
+                MilitaryWeight: 0.94,
+                OasisWeight: 0.45,
+                CastleWeight: 0.25,
+                SiegeWeight: 0.96,
+                TechGoal: siegeLvl < 3 ? BuildingType.SiegeWorkshop : BuildingType.Smithy,
+                EvaluatedAt: elapsed);
+        }
+
+        // 7. Harass: balanced mid-game pressure (raids, convoys, oases, corridor camps)
+        return new StrategicPlan(
+            StrategicStance.Harass,
+            EconomyWeight: personality == BotPersonality.Economic ? 0.78 : 0.65,
+            MilitaryWeight: 0.82,
+            OasisWeight: 0.72,
+            CastleWeight: 0.25,
+            SiegeWeight: 0.65,
+            TechGoal: siegeLvl < 3 && mainHallLevel >= 3 ? BuildingType.SiegeWorkshop : BuildingType.Stable,
+            EvaluatedAt: elapsed);
+    }
+}

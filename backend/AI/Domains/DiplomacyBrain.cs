@@ -1,0 +1,289 @@
+using Warzone;
+using Warzone.AI.Adapters;
+using Warzone.AI.Core;
+using Warzone.AI.Perception;
+using Warzone.AI.Profiles;
+
+namespace Warzone.AI.Domains;
+
+/// <summary>
+/// Geopolitical Utility-based diplomacy engine for UtilityV2 bots.
+/// Replaces the legacy random/anti-human-coalition ActSocial with fair, symmetric reasoning:
+/// grudge rejection, anti-snowball coalitions against runaway leaders, geographic synergy,
+/// realistic human-like thinking pauses, and calculated endgame betrayal when an ally nears solo victory.
+/// </summary>
+internal sealed class DiplomacyBrain
+{
+    public void Act(
+        in BotTurnContext context,
+        BotBlackboard blackboard,
+        in BotPersonalityProfile personality,
+        in DifficultyProfile difficulty,
+        BotCommandDispatcher dispatcher)
+    {
+        var world = context.ReadContext;
+        var player = context.Player;
+        var actorId = player.Id;
+        var elapsed = world.ElapsedSeconds;
+        var memory = blackboard.Memory;
+
+        // 1. Evaluate pending incoming alliance invitations (with realistic thinking pause)
+        HandleIncomingRequests(player, actorId, elapsed, world, blackboard, in personality, memory, dispatcher);
+
+        // 2. Check calculated endgame betrayal (non-team alliances only, Hard + opportunistic archetypes)
+        if (difficulty.EnableEndgameBetrayal && player.Team == 0 && personality.BetrayalWillingness >= 0.45)
+            EvaluateEndgameBetrayal(player, actorId, elapsed, world, blackboard, in personality, dispatcher);
+
+        // 3. Outgoing geopolitical alliance proposals (rate-limited by player.NextSocialAction)
+        if (elapsed < 20.0 || player.NextSocialAction > elapsed) return;
+        player.NextSocialAction = elapsed + 45.0 + blackboard.Rng.Next(0, 50);
+
+        if (player.Team > 0) return;
+        if (world.AllianceCount(actorId) >= personality.MaxAlliances) return;
+
+        TryProposeGeopoliticalAlliance(player, actorId, elapsed, world, blackboard, in personality, memory, dispatcher);
+    }
+
+    private static void HandleIncomingRequests(
+        RoomPlayer player,
+        Guid actorId,
+        double elapsed,
+        IWorldReadContext world,
+        BotBlackboard blackboard,
+        in BotPersonalityProfile personality,
+        EnemyModelMemory memory,
+        BotCommandDispatcher dispatcher)
+    {
+        var pending = world.PendingAllianceRequestsFor(actorId);
+        if (player.PendingResponseAt.Count > 0)
+        {
+            var activeIds = new HashSet<Guid>(pending.Length);
+            for (var i = 0; i < pending.Length; i++) activeIds.Add(pending[i].Id);
+            List<Guid>? stale = null;
+            foreach (var key in player.PendingResponseAt.Keys)
+                if (!activeIds.Contains(key)) (stale ??= []).Add(key);
+            if (stale is not null)
+                for (var i = 0; i < stale.Count; i++) player.PendingResponseAt.Remove(stale[i]);
+        }
+
+        if (pending.Length == 0) return;
+
+        var rankings = world.GetRankings();
+        FindLeaderStats(rankings, out var leaderId, out var leaderScore, out var avgScore);
+        var hasRunawayLeader = elapsed >= 120.0 && leaderId != Guid.Empty && leaderScore > Math.Max(400, avgScore * 1.35);
+        var ownPos = world.PrimaryVillage(actorId)?.Village.Position;
+
+        for (var i = 0; i < pending.Length; i++)
+        {
+            var req = pending[i];
+            if (!world.Players.TryGetValue(req.SenderId, out var sender)) continue;
+
+            // Realistic human-like thinking delay (4s - 10s) even for Hard bots
+            if (!player.PendingResponseAt.TryGetValue(req.Id, out var respondAt))
+            {
+                player.PendingResponseAt[req.Id] = elapsed + 4.0 + blackboard.Rng.NextDouble() * 6.0;
+                continue;
+            }
+            if (elapsed < respondAt) continue;
+            player.PendingResponseAt.Remove(req.Id);
+
+            bool accept;
+            var sameTeam = player.Team > 0 && player.Team == sender.Team;
+            var teamMismatch = (player.Team > 0 || sender.Team > 0) && player.Team != sender.Team;
+
+            if (sameTeam)
+            {
+                accept = true;
+            }
+            else if (teamMismatch || world.AllianceCount(actorId) >= personality.MaxAlliances)
+            {
+                accept = false;
+            }
+            else
+            {
+                var grudge = memory.GetGrudge(req.SenderId);
+                var score = personality.DiplomacyTrust;
+
+                // Grudge strongly blocks alliance with recent aggressors
+                score -= UtilityCurves.Linear(grudge, 8.0, 50.0) * 0.70;
+
+                // Anti-Snowball geopolitics: reject runaway leader / castle holder, ally against them
+                var senderHoldingCastle = world.Castle.Active && world.Castle.Controller == req.SenderId;
+                if (senderHoldingCastle || (hasRunawayLeader && req.SenderId == leaderId))
+                    score -= 0.45;
+                else if (hasRunawayLeader && leaderId != actorId && !world.AreAllied(req.SenderId, leaderId))
+                    score += 0.24;
+
+                // Geographic synergy
+                var senderPos = world.PrimaryVillage(req.SenderId)?.Village.Position;
+                if (ownPos is { } p1 && senderPos is { } p2)
+                {
+                    var dist = LogisticsWorld.Distance(p1, p2);
+                    if (personality.BasePersonality is BotPersonality.Defensive or BotPersonality.Economic)
+                        score += UtilityCurves.InverseLinear(dist, 500, 2600) * 0.16;
+                    else
+                        score += UtilityCurves.Linear(dist, 800, 3000) * 0.12;
+                }
+
+                // Openness to forming a first alliance when neutral
+                if (world.AllianceCount(actorId) == 0 && grudge < 10.0 && !senderHoldingCastle)
+                    score += 0.14;
+
+                accept = score >= 0.50;
+            }
+
+            if (dispatcher.Execute(actorId, new(Guid.NewGuid(), CommandKind.RespondAlliance, req.Id, Enabled: accept)).Accepted)
+                blackboard.DiplomacyActionsCount++;
+        }
+    }
+
+    private static void TryProposeGeopoliticalAlliance(
+        RoomPlayer player,
+        Guid actorId,
+        double elapsed,
+        IWorldReadContext world,
+        BotBlackboard blackboard,
+        in BotPersonalityProfile personality,
+        EnemyModelMemory memory,
+        BotCommandDispatcher dispatcher)
+    {
+        var ownPos = world.PrimaryVillage(actorId)?.Village.Position;
+        if (ownPos is null) return;
+
+        var rankings = world.GetRankings();
+        FindLeaderStats(rankings, out var leaderId, out var leaderScore, out var avgScore);
+        var hasRunawayLeader = elapsed >= 120.0 && leaderId != Guid.Empty && leaderScore > Math.Max(400, avgScore * 1.35);
+
+        Guid? bestCandidate = null;
+        var bestScore = 0.0;
+
+        foreach (var cand in world.Players.Values)
+        {
+            if (cand.Id == actorId || cand.Team != 0) continue;
+            var candCity = world.PrimaryVillage(cand.Id);
+            if (candCity is null) continue;
+            if (world.AreAllied(actorId, cand.Id) || world.HasPendingAllianceRequest(actorId, cand.Id)
+                || world.RecentlyDeclinedAlliance(actorId, cand.Id))
+                continue;
+            if (world.AllianceCount(cand.Id) >= 2) continue;
+            if (!cand.IsBot && world.PendingIncomingAllianceCount(cand.Id) > 0) continue;
+
+            var grudge = memory.GetGrudge(cand.Id);
+            if (grudge >= 20.0) continue;
+
+            var holdingCastle = world.Castle.Active && world.Castle.Controller == cand.Id;
+            if (holdingCastle) continue;
+
+            var score = personality.DiplomacyTrust * 0.65;
+            score -= UtilityCurves.Linear(grudge, 5.0, 25.0) * 0.35;
+
+            if (hasRunawayLeader && cand.Id != leaderId && leaderId != actorId && !world.AreAllied(cand.Id, leaderId))
+                score += 0.28;
+            else if (hasRunawayLeader && cand.Id == leaderId)
+                score -= 0.40;
+
+            var dist = LogisticsWorld.Distance(ownPos.Value, candCity.Village.Position);
+            if (personality.BasePersonality is BotPersonality.Defensive or BotPersonality.Economic)
+                score += UtilityCurves.InverseLinear(dist, 400, 2800) * 0.24;
+            else
+                score += UtilityCurves.Linear(dist, 900, 3200) * 0.20;
+
+            // Keep human players naturally engaged in diplomacy when they have no allies yet
+            if (!cand.IsBot && world.AllianceCount(cand.Id) == 0)
+                score += 0.20;
+
+            // Slight per-bot deterministic noise to prevent all bots inviting the exact same target
+            score += blackboard.Rng.NextDouble() * 0.08;
+
+            if (score > bestScore)
+            {
+                bestScore = score;
+                bestCandidate = cand.Id;
+            }
+        }
+
+        if (bestCandidate is { } targetId && bestScore >= 0.45)
+        {
+            if (dispatcher.Execute(actorId, new(Guid.NewGuid(), CommandKind.ProposeAlliance, targetId)).Accepted)
+                blackboard.DiplomacyActionsCount++;
+        }
+    }
+
+    private static void EvaluateEndgameBetrayal(
+        RoomPlayer player,
+        Guid actorId,
+        double elapsed,
+        IWorldReadContext world,
+        BotBlackboard blackboard,
+        in BotPersonalityProfile personality,
+        BotCommandDispatcher dispatcher)
+    {
+        var castle = world.Castle;
+        var nearMatchEnd = world.RemainingSeconds <= 180.0;
+        var castleThreat = castle.Active && castle.Controller is { } holder && holder != actorId && castle.Progress >= 180.0;
+        if (!castleThreat && !nearMatchEnd) return;
+
+        var rankings = world.GetRankings();
+        var ownScore = 0L;
+        for (var i = 0; i < rankings.Length; i++)
+            if (rankings[i].PlayerId == actorId) { ownScore = rankings[i].Score; break; }
+
+        foreach (var other in world.Players.Values)
+        {
+            if (other.Id == actorId || !world.AreAllied(actorId, other.Id)) continue;
+            if (player.Team > 0 && player.Team == other.Team) continue; // Fixed teams cannot be broken
+
+            var isCastleWinnerThreat = castle.Active && castle.Controller == other.Id && castle.Progress >= 180.0;
+            var otherScore = 0L;
+            for (var i = 0; i < rankings.Length; i++)
+                if (rankings[i].PlayerId == other.Id) { otherScore = rankings[i].Score; break; }
+            var isScoreWinnerThreat = nearMatchEnd && otherScore > Math.Max(1500, ownScore * 1.35);
+
+            if (!isCastleWinnerThreat && !isScoreWinnerThreat) continue;
+
+            // Don't betray an ally currently defending our besieged village
+            var allyDefendingUs = false;
+            var armies = world.Armies;
+            for (var a = 0; a < armies.Count; a++)
+            {
+                if (armies[a].OwnerId == other.Id && armies[a].SupportedOwnerId == actorId
+                    && armies[a].Order is "Guarding" or "Reinforcing")
+                { allyDefendingUs = true; break; }
+            }
+            if (allyDefendingUs) continue;
+
+            var betrayUtility = personality.BetrayalWillingness + (isCastleWinnerThreat ? 0.35 : 0.18);
+            if (betrayUtility >= 0.72)
+            {
+                if (dispatcher.Execute(actorId, new(Guid.NewGuid(), CommandKind.BreakAlliance, other.Id)).Accepted)
+                {
+                    blackboard.BetrayalsCount++;
+                    blackboard.DiplomacyActionsCount++;
+                    blackboard.Memory.AddGrudge(other.Id, 20.0, elapsed);
+                    return;
+                }
+            }
+        }
+    }
+
+    private static void FindLeaderStats(RankSnapshot[] rankings, out Guid leaderId, out long leaderScore, out double avgScore)
+    {
+        leaderId = Guid.Empty;
+        leaderScore = 0;
+        var sum = 0L;
+        var alive = 0;
+        for (var i = 0; i < rankings.Length; i++)
+        {
+            var r = rankings[i];
+            if (r.Eliminated) continue;
+            alive++;
+            sum += r.Score;
+            if (r.Score > leaderScore)
+            {
+                leaderScore = r.Score;
+                leaderId = r.PlayerId;
+            }
+        }
+        avgScore = alive > 0 ? sum / (double)alive : 0.0;
+    }
+}

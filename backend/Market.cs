@@ -29,8 +29,9 @@ public sealed partial class LogisticsWorld
         if (city.Relocating) throw new GameRuleException("relocating", "A relocating market cannot trade.");
         if (city.BuildingLevel(BuildingType.Market) < 1) throw new GameRuleException("market", "A market is required.");
     }
-    private bool ApplyMarket(Guid actor, GameCommand command, double now)
+    private bool ApplyMarket(Guid actor, GameCommand command, double now, out Guid? createdEntityId)
     {
+        createdEntityId = null;
         if (command.Kind is not (CommandKind.PostMarketOffer or CommandKind.AcceptMarketOffer or CommandKind.CancelMarketOffer or CommandKind.SwapMarket)) return false;
         if (command.Kind == CommandKind.CancelMarketOffer)
         {
@@ -67,7 +68,9 @@ public sealed partial class LogisticsWorld
             if (!city.Resources.Covers(goods)) throw new GameRuleException("resources", "Not enough resources.");
             var wagons = city.Depart(requested, 0); city.Pay(goods);
             city.ReservedTradeWagons += wagons.Sum(w => w.Count);
-            marketOffers.Add(new(Guid.NewGuid(), actor, city.Village.Id, command.OfferResource, command.OfferAmount, command.AskResource, command.AskAmount, wagons, now));
+            var offerId = Guid.NewGuid();
+            marketOffers.Add(new(offerId, actor, city.Village.Id, command.OfferResource, command.OfferAmount, command.AskResource, command.AskAmount, wagons, now));
+            createdEntityId = offerId;
             Note(actor, now, "Market offer posted. Goods and transport wagons are reserved."); return true;
         }
         var selected = marketOffers.Find(o => o.Id == command.DestinationId)

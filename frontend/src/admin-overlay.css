@@ -281,6 +281,77 @@
     border-color: rgba(231, 198, 115, 0.45);
 }
 
+.spectator-stance {
+    display: inline-block;
+    margin-inline-start: 4px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 10px;
+    font-weight: 700;
+    background: rgba(56, 189, 248, 0.2);
+    color: #bae6fd;
+}
+
+.spectator-playback {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 4px;
+    border-radius: 8px;
+    background: rgba(0, 0, 0, 0.28);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.spectator-speed-btn {
+    padding: 3px 7px;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: rgba(255, 255, 255, 0.06);
+    color: #e7e5d8;
+    font-size: 11px;
+    font-weight: 700;
+    cursor: pointer;
+}
+
+.spectator-speed-btn:hover {
+    background: rgba(231, 198, 115, 0.2);
+    border-color: rgba(231, 198, 115, 0.5);
+}
+
+.spectator-speed-btn.active {
+    background: rgba(231, 198, 115, 0.34);
+    border-color: #f7df9d;
+    color: #fff6d6;
+}
+
+.ai-arena-card {
+    border-color: rgba(56, 189, 248, 0.35) !important;
+}
+
+.ai-arena-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+    font-size: 13px;
+}
+
+.ai-arena-fair-toggle {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: #d6dccb;
+    margin: 6px 0 10px;
+    cursor: pointer;
+}
+
+.ai-arena-fair-toggle input {
+    width: auto !important;
+    margin: 0;
+}
+
 .hud-btn-admin {
     border-color: rgba(234, 179, 8, 0.45) !important;
     color: #fde68a !important;

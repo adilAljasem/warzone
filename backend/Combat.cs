@@ -1,5 +1,15 @@
 namespace Warzone;
 
+public sealed record ScoutedSiteIntel(
+    Guid SiteId,
+    string Kind,
+    Guid? OwnerId,
+    double ScoutedAt,
+    double ExpiresAt,
+    IReadOnlyDictionary<string, int> Forces,
+    int WallLevel,
+    int SettlementLevel);
+
 public sealed record BattleSnapshot(Guid Id, Position Position, Guid AttackerId, Guid DefenderId, Guid AttackerOwner,
     Guid DefenderOwner, string DefenderKind, double Elapsed, int Round, int AttackerTroops, int DefenderTroops,
     string Status, Guid? Winner, Guid[] AttackerArmyIds, Guid[] DefenderArmyIds);
@@ -56,7 +66,20 @@ public sealed partial class LogisticsWorld
     private readonly List<BattleState> battles = [];
     private readonly List<SiegeState> sieges = [];
     private readonly Dictionary<(Guid Viewer, Guid ArmyId), double> scoutedArmies = [];
-    private bool IsScoutedBy(Guid viewer, Guid armyId) => scoutedArmies.TryGetValue((viewer, armyId), out var until) && until > warTime;
+    private readonly Dictionary<(Guid Viewer, Guid SiteId), ScoutedSiteIntel> scoutedSites = [];
+    internal bool IsScoutedBy(Guid viewer, Guid entityId) =>
+        (scoutedArmies.TryGetValue((viewer, entityId), out var until) && until > warTime)
+        || (scoutedSites.TryGetValue((viewer, entityId), out var site) && site.ExpiresAt > warTime);
+    internal bool TryGetScoutedSite(Guid viewer, Guid siteId, out ScoutedSiteIntel? intel)
+    {
+        if (scoutedSites.TryGetValue((viewer, siteId), out var found) && found.ExpiresAt > warTime)
+        {
+            intel = found;
+            return true;
+        }
+        intel = null;
+        return false;
+    }
     private bool TryScoutExpiry(Guid viewer, Guid armyId, out double until)
     {
         if (scoutedArmies.TryGetValue((viewer, armyId), out until) && until > warTime) return true;
@@ -476,6 +499,30 @@ public sealed partial class LogisticsWorld
             if (attLoss > 0) KillScouts(scoutArmy, attLoss, defenderOwner ?? scoutArmy.OwnerId, true);
         }
         if (targetArmy is not null) scoutedArmies[(scoutArmy.OwnerId, targetArmy.Id)] = now + 60;
+        else if (targetCity is not null)
+        {
+            scoutedSites[(scoutArmy.OwnerId, targetCity.Village.Id)] = new ScoutedSiteIntel(
+                targetCity.Village.Id,
+                "Village",
+                targetCity.Village.OwnerId,
+                now,
+                now + 120,
+                new Dictionary<string, int>(report.DefenderSent),
+                targetCity.BuildingLevel(BuildingType.Wall),
+                targetCity.Village.Level);
+        }
+        else if (targetOasis is not null)
+        {
+            scoutedSites[(scoutArmy.OwnerId, targetOasis.Id)] = new ScoutedSiteIntel(
+                targetOasis.Id,
+                "Oasis",
+                targetOasis.OwnerId,
+                now,
+                now + 120,
+                new Dictionary<string, int>(report.DefenderSent),
+                targetOasis.WallLevel,
+                targetOasis.Level);
+        }
         scoutArmy.DefendingSiteId = null; scoutArmy.SupportedOwnerId = null; scoutArmy.TargetId = null;
         scoutArmy.Order = "Returning"; scoutArmy.Destination = villages[scoutArmy.HomeVillageId].Village.Position;
         var summary = report.DefenderSent.Count == 0 ? "No defending troops were found at the target."
@@ -636,8 +683,21 @@ public sealed partial class LogisticsWorld
         sieges.RemoveAll(x => x.Status != "Active" && now - x.Ended > 30);
         armies.RemoveAll(x => Count(x) == 0);
         if (scoutedArmies.Count > 0)
-            foreach (var key in scoutedArmies.Where(kv => kv.Value <= now).Select(kv => kv.Key).ToArray())
-                scoutedArmies.Remove(key);
+        {
+            List<(Guid Viewer, Guid ArmyId)>? expiredArmies = null;
+            foreach (var kv in scoutedArmies)
+                if (kv.Value <= now) (expiredArmies ??= []).Add(kv.Key);
+            if (expiredArmies is not null)
+                for (var i = 0; i < expiredArmies.Count; i++) scoutedArmies.Remove(expiredArmies[i]);
+        }
+        if (scoutedSites.Count > 0)
+        {
+            List<(Guid Viewer, Guid SiteId)>? expiredSites = null;
+            foreach (var kv in scoutedSites)
+                if (kv.Value.ExpiresAt <= now) (expiredSites ??= []).Add(kv.Key);
+            if (expiredSites is not null)
+                for (var i = 0; i < expiredSites.Count; i++) scoutedSites.Remove(expiredSites[i]);
+        }
         AdvancePolitics(seconds, now, duration);
     }
     private void AdvanceSiege(SiegeState siege, double now)
