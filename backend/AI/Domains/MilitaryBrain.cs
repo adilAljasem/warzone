@@ -87,6 +87,11 @@ internal sealed class MilitaryBrain
         ownArmies.Clear();
         availableArmies.Clear();
         var allArmies = world.Armies;
+        var castle = world.Castle;
+        var enemyHoldingCastle = castle.Active && castle.Controller is { } castleHolderId && !world.AreAllied(actorId, castleHolderId);
+        var enemyCastleCrisis = enemyHoldingCastle && castle.Progress >= 90.0;
+        var enemyCastleCritical = enemyHoldingCastle && castle.Progress >= 150.0;
+
         for (var i = 0; i < allArmies.Count; i++)
         {
             var a = allArmies[i];
@@ -104,7 +109,7 @@ internal sealed class MilitaryBrain
                     "HoldCastle");
                 continue;
             }
-            if (!microHandledArmies.Contains(a.Id) && IsAssignableArmy(a, actorId, world))
+            if (!microHandledArmies.Contains(a.Id) && IsAssignableArmy(a, actorId, world, enemyCastleCritical))
                 availableArmies.Add(a);
         }
 
@@ -117,21 +122,27 @@ internal sealed class MilitaryBrain
         PreCountCommittedTargets(ownArmies, blackboard);
 
         var primaryHome = ownVillages[0];
-        GenerateEmergencyDefenseTasks(actorId, world, cache, primaryHome);
-        GenerateAllySupportTasks(actorId, world, cache);
         GenerateCastleTasks(actorId, elapsed, world, cache, plan, primaryHome);
-        GenerateOasisTasks(actorId, elapsed, in persProfile, in diffProfile, world, cache, blackboard.Memory, plan, primaryHome);
 
-        if (elapsed >= world.ProtectionUntilSeconds)
+        if (!enemyCastleCritical)
+            GenerateEmergencyDefenseTasks(actorId, world, cache, primaryHome, suppressOasisDefense: enemyCastleCrisis);
+
+        if (!enemyCastleCrisis)
         {
-            GenerateCorridorInterceptionTasks(actorId, world, cache, plan);
-            GenerateFieldCombatTasks(actorId, world, cache, blackboard.Memory, plan, primaryHome);
-            GenerateVillageAttackTasks(actorId, in persProfile, in diffProfile, in tribeProfile, world, cache, blackboard.Memory, plan, primaryHome);
-            GenerateCorridorCampTasks(actorId, difficulty, world, cache, plan);
-        }
+            GenerateAllySupportTasks(actorId, world, cache);
+            GenerateOasisTasks(actorId, elapsed, in persProfile, in diffProfile, world, cache, blackboard.Memory, plan, primaryHome);
 
-        if (elapsed >= blackboard.NextScoutDispatchAt)
-            GenerateScoutingTasks(actorId, elapsed, in diffProfile, world, blackboard.Memory, primaryHome);
+            if (elapsed >= world.ProtectionUntilSeconds)
+            {
+                GenerateCorridorInterceptionTasks(actorId, world, cache, plan);
+                GenerateFieldCombatTasks(actorId, world, cache, blackboard.Memory, plan, primaryHome);
+                GenerateVillageAttackTasks(actorId, in persProfile, in diffProfile, in tribeProfile, world, cache, blackboard.Memory, plan, primaryHome);
+                GenerateCorridorCampTasks(actorId, difficulty, world, cache, plan);
+            }
+
+            if (elapsed >= blackboard.NextScoutDispatchAt)
+                GenerateScoutingTasks(actorId, elapsed, in diffProfile, world, blackboard.Memory, primaryHome);
+        }
 
         var assignedCountThisTurn = 0;
 
@@ -144,12 +155,14 @@ internal sealed class MilitaryBrain
         }
 
         // Phase B: Dispatch new armies from owned villages for high-value unserved tasks
-        // During CastleContest, consolidate into fewer, much stronger hammers (max 3-4 field armies) instead of scattering into 5 medium stacks
+        // During CastleContest, consolidate into strong hammers; during an enemy Crown Keep crisis, allow extra dispatches to stop the clock!
         var maxFieldArmies = elapsed < world.ProtectionUntilSeconds
             ? 3
-            : plan.Stance == StrategicStance.CastleContest
-                ? Math.Min(diffProfile.MaxFieldArmies, 3)
-                : diffProfile.MaxFieldArmies;
+            : enemyCastleCrisis
+                ? diffProfile.MaxFieldArmies + 1
+                : plan.Stance == StrategicStance.CastleContest
+                    ? Math.Min(diffProfile.MaxFieldArmies, 3)
+                    : diffProfile.MaxFieldArmies;
         var activeFieldCount = CountActiveFieldArmies(ownArmies);
         var maxDispatches = diffProfile.MaxDispatchesPerTurn;
         var dispatchesDone = 0;
@@ -204,16 +217,16 @@ internal sealed class MilitaryBrain
         return false;
     }
 
-    private static bool IsAssignableArmy(Army army, Guid actorId, IWorldReadContext world)
+    private static bool IsAssignableArmy(Army army, Guid actorId, IWorldReadContext world, bool enemyCastleCritical = false)
     {
         if (army.Routing || world.IsArmyEngaged(army)) return false;
         if (army.Order is "Returning" or "Merging" or "Battle" or "Sieging" or "Scouting") return false;
-        if (army.Order == "Camped") return false; // Leave active corridor camps doing their job unless micro/emergency intervenes
+        if (army.Order == "Camped" && !enemyCastleCritical) return false; // Break camp immediately if enemy is about to win Crown Keep!
         if (army.Order == "Guarding" && army.DefendingSiteId is { } siteId)
         {
-            if (world.IsSiteUnderThreat(siteId)) return false;
+            if (world.IsSiteUnderThreat(siteId) && !enemyCastleCritical) return false;
             // Keep lean oasis guards stationed (< 18); larger stacks are split by Micro into a 6-troop guard + regrouping force
-            if (army.SupportedOwnerId == actorId && CountFighters(army) < 18) return false;
+            if (army.SupportedOwnerId == actorId && CountFighters(army) < (enemyCastleCritical ? 14 : 18)) return false;
         }
         return CountFighters(army) > 0;
     }
@@ -263,7 +276,7 @@ internal sealed class MilitaryBrain
         }
     }
 
-    private void GenerateEmergencyDefenseTasks(Guid actorId, IWorldReadContext world, WorldIntelCache cache, VillageEconomy primaryHome)
+    private void GenerateEmergencyDefenseTasks(Guid actorId, IWorldReadContext world, WorldIntelCache cache, VillageEconomy primaryHome, bool suppressOasisDefense = false)
     {
         var shieldExpired = world.ElapsedSeconds >= world.ProtectionUntilSeconds;
 
@@ -314,8 +327,8 @@ internal sealed class MilitaryBrain
             }
         }
 
-        // 2. Owned oases under attack or burning
-        if (!shieldExpired) return;
+        // 2. Owned oases under attack or burning (suppressed during an enemy Crown Keep victory crisis)
+        if (!shieldExpired || suppressOasisDefense) return;
         var oases = world.Oases;
         for (var i = 0; i < oases.Count; i++)
         {
@@ -468,19 +481,35 @@ internal sealed class MilitaryBrain
             var castleNode = cache.ThreatMap.CastleNode;
             var castleThreat = castleNode is not null ? NodeThreatMap.EvaluateNodeThreat(castleNode, actorId, world) : default;
 
-            // Compute combined hostile force currently contesting Crown Keep
+            // Compute combined hostile force currently contesting Crown Keep AND coalition forces already converging against the holder
             var hostileProfile = ForceProfile.Empty;
+            var coalitionSupport = ForceProfile.Empty;
             Army? challenger = null;
             var bestChallengerDist = double.MaxValue;
             var allArmies = world.Armies;
             for (var i = 0; i < allArmies.Count; i++)
             {
                 var a = allArmies[i];
-                if (a.Routing || world.AreAllied(actorId, a.OwnerId)) continue;
+                if (a.Routing || a.Order == "Returning") continue;
                 var d = LogisticsWorld.Distance(a.Position, castle.Position);
+                if (world.AreAllied(actorId, a.OwnerId))
+                {
+                    if (a.OwnerId != actorId && (d <= 220.0 || (a.Order == "Capturing" && d <= 900.0)))
+                    {
+                        var ap = cache.GetArmyProfile(a.Id);
+                        coalitionSupport = ForceProfile.Combine(in coalitionSupport, in ap);
+                    }
+                    continue;
+                }
+                // Count third-party anti-holder forces already assaulting the enemy castle holder as indirect pressure
+                if (castle.Controller is { } cCtrl && !allyHolding && !world.AreAllied(cCtrl, a.OwnerId) && d <= 220.0)
+                {
+                    var thirdParty = cache.GetArmyProfile(a.Id);
+                    coalitionSupport = ForceProfile.Combine(in coalitionSupport, ForceProfile.Scale(in thirdParty, 0.75));
+                }
                 if (d <= 420.0)
                 {
-                    if (d <= 120.0)
+                    if (d <= 120.0 && (castle.Controller is null || allyHolding || world.AreAllied(castle.Controller.Value, a.OwnerId)))
                     {
                         var p = cache.GetArmyProfile(a.Id);
                         hostileProfile = CombatEstimator.Combine(in hostileProfile, in p);
@@ -495,24 +524,32 @@ internal sealed class MilitaryBrain
 
             if (!allyHolding || castle.Contested)
             {
-                var urgency = 0.84 + plan.CastleWeight * 0.14;
-                if (castle.Controller is not null && !allyHolding && castle.Progress >= 120.0)
-                    urgency = 0.99; // Enemy approaching victory — top priority!
+                var enemyHolds = castle.Controller is not null && !allyHolding;
+                var urgency = 0.86 + plan.CastleWeight * 0.14;
+                if (enemyHolds && castle.Progress >= 210.0)
+                    urgency = 1.70; // Imminent enemy match victory (<90s left) — ALL-IN stop the clock!
+                else if (enemyHolds && castle.Progress >= 150.0)
+                    urgency = 1.50; // Critical enemy Crown Keep lead — overrides every side battle!
+                else if (enemyHolds && castle.Progress >= 90.0)
+                    urgency = 1.25; // Enemy building dangerous Crown Keep timer!
 
+                var isCastleEmergency = enemyHolds && castle.Progress >= 90.0;
                 tasks.Add(new MilitaryTask(
                     MilitaryTaskKind.CastleContest,
                     castle.Id,
                     castle.Position,
-                    BasePriority: Math.Min(1.0, urgency),
+                    BasePriority: urgency,
                     ExpectedDefense: hostileProfile,
                     WallMultiplier: 1.0,
                     IsSiege: false,
                     PreferredPurpose: FormationPurpose.CastleAssault,
                     AttackObjective: AttackObjective.Raid,
                     OasisMode: OasisMode.Capture,
-                    MaxAssignedArmies: 4,
+                    MaxAssignedArmies: isCastleEmergency ? 8 : 4,
                     MissionTag: "Castle",
-                    IsEmergency: castle.Controller is not null && !allyHolding && castle.Progress >= 120.0));
+                    IsEmergency: isCastleEmergency,
+                    IgnoreDangerSuppression: isCastleEmergency,
+                    AlliedBattleSupport: coalitionSupport));
             }
             else if (challenger is not null)
             {
@@ -1109,12 +1146,14 @@ internal sealed class MilitaryBrain
                 ? ForceProfile.Combine(profile, task.AlliedBattleSupport)
                 : profile;
             var est = CombatEstimator.EstimateBattle(effectiveAttacker, task.ExpectedDefense, task.WallMultiplier, task.IsSiege);
-            var minConfidence = task.IsEmergency ? 0.30
+            var desperateCastleStop = task.Kind == MilitaryTaskKind.CastleContest && task.IsEmergency && task.BasePriority >= 1.45;
+            var minConfidence = desperateCastleStop ? (task.BasePriority >= 1.65 ? 0.0 : 0.10)
+                : task.IsEmergency ? 0.28
                 : task.AlliedBattleSupport.TotalFighters > 0 ? 0.36
                 : task.Kind == MilitaryTaskKind.CastleContest ? 0.42
                 : diffProfile.MinOffensiveWinConfidence;
             if (est.WinConfidence < minConfidence) return 0.0;
-            combatFactor = 0.45 + est.WinConfidence * 0.55;
+            combatFactor = desperateCastleStop ? (0.75 + est.WinConfidence * 0.25) : (0.45 + est.WinConfidence * 0.55);
         }
         else if (task.Kind is MilitaryTaskKind.RaidVillage or MilitaryTaskKind.SiegeVillage && profile.TotalFighters < 16)
         {
@@ -1234,8 +1273,10 @@ internal sealed class MilitaryBrain
                 var isFastWingTask = purpose is FormationPurpose.FastRaid or FormationPurpose.Intercept;
                 var dynamicFloor = postShield ? Math.Clamp((int)(largestEnemy * 0.50), 28, 58) : 14;
 
+                var desperateCastle = task.Kind == MilitaryTaskKind.CastleContest && task.IsEmergency && task.BasePriority >= 1.45;
                 minFighters = isNeutralOasis
                     ? (postShield ? 16 : 8)
+                    : desperateCastle ? 16
                     : task.Kind == MilitaryTaskKind.InterceptConvoy ? 14
                     : task.Kind is MilitaryTaskKind.CastleContest or MilitaryTaskKind.CastlePrepMove ? (postShield ? Math.Max(42, dynamicFloor) : 28)
                     : isWeakBrokenVillage ? 22
@@ -1273,8 +1314,9 @@ internal sealed class MilitaryBrain
                 continue;
 
             // Corridor Interceptor Awareness: check visible patrolling hostile armies along the path or near the target!
-            // Prevents sending 25 troops into a visible 60-cavalry hunter patrol that intercepts them halfway to an oasis!
-            if (task.Kind is not (MilitaryTaskKind.ScoutSite or MilitaryTaskKind.DefendHome))
+            // Skip during an existential Crown Keep emergency — stopping an enemy Crown Keep win overrides patrol risk.
+            var desperateCastleDispatch = task.Kind == MilitaryTaskKind.CastleContest && task.IsEmergency && task.BasePriority >= 1.45;
+            if (!desperateCastleDispatch && task.Kind is not (MilitaryTaskKind.ScoutSite or MilitaryTaskKind.DefendHome))
             {
                 var patrolThreat = EstimateVisibleCorridorInterceptor(actorId, village.Village.Position, task.Position, task.TargetId, world, cache);
                 if (patrolThreat.TotalFighters > 0)
@@ -1297,10 +1339,16 @@ internal sealed class MilitaryBrain
             }
             else if (task.Kind != MilitaryTaskKind.ScoutSite && task.ExpectedDefense.TotalFighters > 0)
             {
-                var est = CombatEstimator.EstimateBattle(planned.Profile, task.ExpectedDefense, task.WallMultiplier, task.IsSiege);
-                var cutoff = task.IsEmergency ? 0.35 : task.Kind == MilitaryTaskKind.CastleContest ? 0.45 : diffProfile.MinOffensiveWinConfidence;
+                var effectiveAttacker = task.AlliedBattleSupport.TotalFighters > 0
+                    ? ForceProfile.Combine(planned.Profile, task.AlliedBattleSupport)
+                    : planned.Profile;
+                var est = CombatEstimator.EstimateBattle(effectiveAttacker, task.ExpectedDefense, task.WallMultiplier, task.IsSiege);
+                var cutoff = desperateCastleDispatch ? (task.BasePriority >= 1.65 ? 0.0 : 0.10)
+                    : task.IsEmergency ? 0.30
+                    : task.Kind == MilitaryTaskKind.CastleContest ? 0.42
+                    : diffProfile.MinOffensiveWinConfidence;
                 if (est.WinConfidence < cutoff) continue;
-                combatFactor = 0.45 + est.WinConfidence * 0.55;
+                combatFactor = desperateCastleDispatch ? (0.75 + est.WinConfidence * 0.25) : (0.45 + est.WinConfidence * 0.55);
             }
 
             var distFactor = UtilityCurves.InverseLinear(dist, 150.0, 2800.0);

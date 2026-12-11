@@ -315,9 +315,11 @@ export class WorldMap {
     for(const player of players){const color=player.flagColor?parseColor(player.flagColor):null;if(color!==null)this.ownerColors.set(player.id,color);}
     if (world.warfare) players = world.warfare.settlements.filter(city=>!city.ruined).map(city => ({ id: city.ownerId, villageId: city.id, position: city.position, level: city.level, ruined: city.ruined, tribe: city.tribe, relocateTarget: city.relocateTarget ?? null, name: players.find(player => player.id === city.ownerId)?.name ?? "Settlement", flagColor: players.find(player => player.id === city.ownerId)?.flagColor }));
     const nowMs = performance.now();
+    let longSnapshotGap = false;
     if (!isPreview) {
       if (this.lastSnapshotAt > 0) {
         const gap = nowMs - this.lastSnapshotAt;
+        if (gap > 1800) longSnapshotGap = true;
         if (gap >= 550 && gap <= 2500) {
           this.snapshotIntervalMs = this.snapshotIntervalMs * 0.7 + gap * 0.3;
         }
@@ -339,7 +341,13 @@ export class WorldMap {
     }
     this.lobbyOpenSpots = lobbyOpenSpots;
     const landscapeSettlements = [...players.filter(p => !p.relocateTarget).flatMap(p => p.position ? [p.position] : []), ...lobbyClearings];
-    const terrainKey = `${world.regions?.length ?? 0}|` + players.map(p => p.relocateTarget ? 'relocating' : `${p.position?.x ?? 0},${p.position?.y ?? 0}`).join(';') + `|${lobbyClearings.length}|` + world.oases.map(c => `${c.position.x},${c.position.y}`).join(';');
+    // During a live match, lock terrainSignature to static biomes + oases so razing a village or Mongol relocation
+    // NEVER triggers a 2-second main-thread terrain rebuild mid-game!
+    const regionSig = (world.regions ?? []).map(r => `${r.id}:${r.kind}:${Math.round(r.center.x)},${Math.round(r.center.y)}`).join(';');
+    const oasisSig = world.oases.map(c => `${Math.round(c.position.x)},${Math.round(c.position.y)}`).join(';');
+    const terrainKey = isPreview
+      ? `preview|${regionSig}|${players.map(p => `${Math.round(p.position?.x ?? 0)},${Math.round(p.position?.y ?? 0)}`).join(';')}|${lobbyClearings.length}|${oasisSig}`
+      : `live|${regionSig}|${oasisSig}`;
     if(world.regions?.length && (terrainKey !== this.terrainSignature || (this.lastRegionsRef && this.lastRegionsRef.length !== world.regions.length))){
       this.terrainSignature=terrainKey; this.lastRegionsRef = world.regions; this.landscape?.destroy();
       this.landscape=drawLandscape(this.terrain,world.regions,landscapeSettlements,world.oases.map(c=>c.position));
@@ -519,6 +527,9 @@ export class WorldMap {
         const text = label(isArmy ? `${entity.soldiers} troops` : "Supply", 11); text.anchor.set(.5, 0); text.position.set(0, 26); root.addChild(text);
         root.scale.set(1.25);
         node = { root, from: position, to: position, dest: destPoint, at: nowMs, duration: interpDuration, label: text, kind, lastSoldiers: isArmy ? entity.soldiers : undefined, lastEscorts: !isArmy ? entity.escorts : undefined }; this.moving.set(entity.id, node); this.units.addChild(root);
+      }
+      if (longSnapshotGap) {
+        node.root.position.set(position.x, position.y);
       }
       node.from = { x: node.root.x, y: node.root.y }; node.to = position; node.dest = destPoint; node.at = nowMs; node.duration = interpDuration;
       const tribe=(isArmy ? entity.tribe : players.find(p=>p.id===entity.ownerId)?.tribe ?? 'Romans').toLowerCase();

@@ -569,6 +569,51 @@ public static class AiSprint4Checks
                     var skipAlreadyWon = MilitaryBrain.EvaluateBattleAssistViability(closeSpearHelp, travelDistance: 950.0, travelSpeed: 24.0, wonTask, in hardProfile, out _);
                     Check(!skipAlreadyWon, "MilitaryBrain skips late reinforcement when ally will already win before arrival");
                 }
+
+                // Test K: Existential Crown Keep Crisis (enemy at 180/300s) overrides allied side-battle / oasis distractions!
+                {
+                    var responder = team1[0];
+                    var allyUnderAttack = team1[1];
+                    var enemyHolder = team2[0];
+
+                    // Place enemy holder on Crown Keep at 180s progress (2 minutes from match victory!)
+                    readCtx.Castle.Active = true;
+                    readCtx.Castle.Controller = enemyHolder.Id;
+                    readCtx.Castle.Claimant = enemyHolder.Id;
+                    readCtx.Castle.Progress = 180.0;
+                    readCtx.Castle.Contested = false;
+
+                    var rPrefix = responder.Tribe.ToString().ToLowerInvariant();
+                    responder.Economy!.AddResources(new(4000, 4000, 4000, 4000));
+                    GiftTroops(responder.Economy, $"{rPrefix}-infantry", 55);
+                    GiftTroops(responder.Economy, $"{rPrefix}-wagon", 3);
+
+                    // Simultaneously put allyUnderAttack's village under siege by enemy2 so ReinforceAlly would compete!
+                    var e2 = team2[2];
+                    var e2Prefix = e2.Tribe.ToString().ToLowerInvariant();
+                    GiftTroops(e2.Economy!, $"{e2Prefix}-infantry", 40);
+                    var siegeAllyDisp = disp.DispatchArmy(e2.Id, e2.Economy!.Village.Id, new Dictionary<string, int> { [$"{e2Prefix}-infantry"] = 35 }, allyUnderAttack.Economy!.Village.Position, destinationId: allyUnderAttack.Economy.Village.Id);
+                    Check(siegeAllyDisp.Accepted, "Enemy dispatched against ally village during Crown Keep crisis test");
+
+                    // Dispatch a responder field army right next to allyUnderAttack so ReinforceAlly is much closer than Crown Keep
+                    var respDisp = disp.DispatchArmy(responder.Id, responder.Economy.Village.Id, new Dictionary<string, int> { [$"{rPrefix}-infantry"] = 45, [$"{rPrefix}-wagon"] = 1 }, allyUnderAttack.Economy.Village.Position);
+                    Check(respDisp.Accepted && respDisp.EntityId is not null, "Responder field army spawned near ally");
+                    var respArmy = readCtx.Armies.First(a => a.Id == respDisp.EntityId!.Value);
+                    respArmy.Relocate(new Position(allyUnderAttack.Economy.Village.Position.X + 40, allyUnderAttack.Economy.Village.Position.Y));
+                    respArmy.Order = "Idle";
+
+                    cache.Invalidate();
+                    cache.EnsureFresh(readCtx);
+                    var bbResp = new BotBlackboard(responder.Id);
+                    var respCtx = new BotTurnContext(arena, world, readCtx, arena, responder, BotDifficulty.Hard, arena.ElapsedSeconds, cache, bbResp);
+                    var crisisPlan = new StrategicDirector().Evaluate(in respCtx, cache, bbResp);
+                    Check(crisisPlan.Stance == StrategicStance.CastleContest && crisisPlan.CastleWeight >= 0.99,
+                        $"StrategicDirector enters top-priority CastleContest during enemy Crown Keep crisis (Stance={crisisPlan.Stance}, CastleW={crisisPlan.CastleWeight:0.00})");
+
+                    mil.Act(in respCtx, cache, bbResp, in crisisPlan, disp, new HashSet<Guid>());
+                    Check(bbResp.ArmyAssignments.TryGetValue(respArmy.Id, out var assignedCrisis) && assignedCrisis.Kind == MilitaryTaskKind.CastleContest,
+                        $"Responder army overrides nearby ally siege and sprints straight to contest Crown Keep (Assigned={assignedCrisis?.Kind})");
+                }
             }
         }
 

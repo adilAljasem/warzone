@@ -695,86 +695,104 @@ public sealed class GameServer(TimeProvider time, ILogger<GameServer> logger)
     public void MaintainAmbientRooms(bool forceImmediate = false)
     {
         if (!AmbientRoomsEnabled && !forceImmediate) return;
-        lock (gate) MaintainAmbientRoomsLocked(time.GetUtcNow(), forceImmediate);
+        MaintainAmbientRoomsNonBlocking(time.GetUtcNow(), forceImmediate);
     }
 
-    private void MaintainAmbientRoomsLocked(DateTimeOffset now, bool forceImmediate)
+    private void MaintainAmbientRoomsNonBlocking(DateTimeOffset now, bool forceImmediate)
     {
-        if (!forceImmediate && now < nextAmbientCheck) return;
-        nextAmbientCheck = now.AddSeconds(5);
+        List<(string Name, RoomSettings Settings)>? toCreate = null;
+        HashSet<string>? activePlayerNames = null;
 
-        if (ambientTargetCount is < 5 or > 15 || now >= nextAmbientTargetShift)
+        lock (gate)
         {
-            ambientTargetCount = Random.Shared.Next(5, 16); // Always 5..15 active games randomly
-            nextAmbientTargetShift = now.AddSeconds(120 + Random.Shared.Next(121));
-        }
+            if (!forceImmediate && now < nextAmbientCheck) return;
+            nextAmbientCheck = now.AddSeconds(5);
 
-        var visibleCount = 0;
-        var ambientUnwatched = new List<GameRoom>();
-        foreach (var room in rooms.Values)
-        {
-            lock (room.SyncRoot)
+            if (ambientTargetCount is < 5 or > 15 || now >= nextAmbientTargetShift)
             {
-                if (room.Status is RoomStatus.Lobby or RoomStatus.Running)
+                ambientTargetCount = Random.Shared.Next(5, 16); // Always 5..15 active games randomly
+                nextAmbientTargetShift = now.AddSeconds(120 + Random.Shared.Next(121));
+            }
+
+            var visibleCount = 0;
+            var ambientUnwatched = new List<GameRoom>();
+            foreach (var room in rooms.Values)
+            {
+                lock (room.SyncRoot)
                 {
-                    visibleCount++;
-                    if (room.IsAmbient && !room.ViewerIds.Any())
-                        ambientUnwatched.Add(room);
+                    if (room.Status is RoomStatus.Lobby or RoomStatus.Running)
+                    {
+                        visibleCount++;
+                        if (room.IsAmbient && !room.ViewerIds.Any())
+                            ambientUnwatched.Add(room);
+                    }
                 }
+            }
+
+            if (visibleCount < ambientTargetCount && rooms.Count < 90)
+            {
+                var needed = ambientTargetCount - visibleCount;
+                var toSpawn = forceImmediate || visibleCount < 5 ? needed : Math.Min(needed, 2);
+                var existingNames = rooms.Values.Select(r => r.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                activePlayerNames = CollectActivePlayerNamesLocked();
+                toCreate = new List<(string, RoomSettings)>(toSpawn);
+
+                for (var i = 0; i < toSpawn && rooms.Count + toCreate.Count < 90; i++)
+                {
+                    var capRoll = Random.Shared.Next(100);
+                    var capacity = capRoll < 65 ? 8 : capRoll < 88 ? 10 : 12;
+                    var durRoll = Random.Shared.Next(3);
+                    var duration = durRoll == 0 ? 30 : durRoll == 1 ? 45 : 60;
+                    var castleUnlock = duration == 30 ? 20 : duration == 45 ? 30 : 45;
+                    var speedRoll = Random.Shared.Next(100);
+                    var resourceSpeed = speedRoll < 70 ? 1.0 : speedRoll < 90 ? 2.0 : 3.0;
+
+                    var settings = new RoomSettings(
+                        Capacity: capacity,
+                        DurationMinutes: duration,
+                        ShieldMinutes: 5,
+                        ResourceSpeed: resourceSpeed,
+                        BotCount: capacity,
+                        BotDifficulty: BotDifficulty.Mixed,
+                        CastleUnlockMinutes: castleUnlock);
+                    var roomName = BotNames.PickRoomName(existingNames);
+                    toCreate.Add((roomName, settings));
+                }
+            }
+            else if (visibleCount > 15 && ambientUnwatched.Count > 0)
+            {
+                var excess = Math.Min(visibleCount - 15, ambientUnwatched.Count);
+                for (var i = 0; i < excess; i++)
+                    RemoveRoomLocked(ambientUnwatched[i]);
             }
         }
 
-        if (visibleCount < ambientTargetCount)
-        {
-            var needed = ambientTargetCount - visibleCount;
-            // On startup or whenever below the 5-game floor, fill immediately; otherwise add 1-2 per cycle organically.
-            var toSpawn = forceImmediate || visibleCount < 5 ? needed : Math.Min(needed, 2);
-            var existingNames = rooms.Values.Select(r => r.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var activePlayerNames = CollectActivePlayerNamesLocked();
+        // Construct ambient rooms OUTSIDE lock(gate) so terrain generation never stalls live player commands or snapshot delivery!
+        if (toCreate is null || toCreate.Count == 0) return;
+        var built = new List<GameRoom>(toCreate.Count);
+        foreach (var (roomName, settings) in toCreate)
+            built.Add(GameRoom.CreateAmbientMatch(roomName, settings, now, speedMultiplier: 1, reservedNames: activePlayerNames));
 
-            for (var i = 0; i < toSpawn; i++)
+        lock (gate)
+        {
+            foreach (var room in built)
             {
                 if (rooms.Count >= 90) break;
-                var capRoll = Random.Shared.Next(100);
-                var capacity = capRoll < 65 ? 8 : capRoll < 88 ? 10 : 12;
-                var durRoll = Random.Shared.Next(3);
-                var duration = durRoll == 0 ? 30 : durRoll == 1 ? 45 : 60;
-                var castleUnlock = duration == 30 ? 20 : duration == 45 ? 30 : 45;
-                var speedRoll = Random.Shared.Next(100);
-                var resourceSpeed = speedRoll < 70 ? 1.0 : speedRoll < 90 ? 2.0 : 3.0;
-
-                var settings = new RoomSettings(
-                    Capacity: capacity,
-                    DurationMinutes: duration,
-                    ShieldMinutes: 5,
-                    ResourceSpeed: resourceSpeed,
-                    BotCount: capacity,
-                    BotDifficulty: BotDifficulty.Mixed,
-                    CastleUnlockMinutes: castleUnlock);
-                var roomName = BotNames.PickRoomName(existingNames);
-                var room = GameRoom.CreateAmbientMatch(roomName, settings, now, speedMultiplier: 1, reservedNames: activePlayerNames);
                 rooms.Add(room.Id, room);
                 roomsDirty = true;
             }
-        }
-        else if (visibleCount > 15 && ambientUnwatched.Count > 0)
-        {
-            // Keep total ambient-backed active count capped naturally within 5..15 if target drifted down and excess unwatched ambient rooms exist.
-            var excess = Math.Min(visibleCount - 15, ambientUnwatched.Count);
-            for (var i = 0; i < excess; i++)
-                RemoveRoomLocked(ambientUnwatched[i]);
         }
     }
 
     public void Tick(double seconds)
     {
         var now = time.GetUtcNow();
+        if (AmbientRoomsEnabled)
+            MaintainAmbientRoomsNonBlocking(now, forceImmediate: false);
         GameRoom[] activeRooms;
         lock (gate)
         {
             ProcessMatchmakingLocked(now);
-            if (AmbientRoomsEnabled)
-                MaintainAmbientRoomsLocked(now, forceImmediate: false);
             activeRooms = [.. rooms.Values];
         }
         if (activeRooms.Length == 0) return;
@@ -947,9 +965,17 @@ public sealed class GameLoop(GameServer server, IHubContext<GameHub> hub, TimePr
     {
         try
         {
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-            timeout.CancelAfter(TimeSpan.FromSeconds(2));
-            await Task.WhenAll(deliveries.Select(x => SnapshotCodec.SendDeliveryAsync(hub.Clients, x, cancellationToken: timeout.Token)));
+            // Isolate each client delivery with a tight 1.2s timeout so one stalled socket cannot freeze snapshots for everyone else
+            await Task.WhenAll(deliveries.Select(async x =>
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                timeout.CancelAfter(TimeSpan.FromMilliseconds(1200));
+                try { await SnapshotCodec.SendDeliveryAsync(hub.Clients, x, cancellationToken: timeout.Token); }
+                catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+                {
+                    logger.LogDebug(ex, "Single snapshot delivery timed out; client will catch next snapshot.");
+                }
+            }));
             var finalRooms = deliveries
                 .Where(x => x.Snapshot.Status is RoomStatus.Finished or RoomStatus.Faulted)
                 .Select(x => x.Snapshot.Id)
@@ -985,10 +1011,12 @@ public sealed class GameLoop(GameServer server, IHubContext<GameHub> hub, TimePr
                 var elapsed = time.GetElapsedTime(previous, current).TotalSeconds;
                 previous = current;
                 accumulator += elapsed;
+                // Cap accumulated debt to 1.0s (4 steps) so an OS/GC hiccup never causes a multi-second fast-forward burst!
+                if (accumulator > 1.0) accumulator = 1.0;
                 // Retain debt (allowing slight Windows PeriodicTimer early wakeups) so ticks and 1s broadcasts stay in exact lockstep.
                 var tickStart = time.GetTimestamp();
                 var steps = 0;
-                for (; accumulator + timerJitterTolerance >= StepSeconds && steps < 20; steps++)
+                for (; accumulator + timerJitterTolerance >= StepSeconds && steps < 4; steps++)
                 {
                     server.Tick(StepSeconds);
                     accumulator -= StepSeconds;

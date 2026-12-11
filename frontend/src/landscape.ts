@@ -41,19 +41,18 @@ function roadRoute(a: Point, b: Point): Point[] {
     return [a, ...approach(a, near, sideA), far, ...approach(far, b, sideB), b];
 }
 
-export function drawLandscape(root: Container, regions: BiomeRegion[], settlements: Point[], oases: Point[] = []): Landscape {
-    root.removeChildren().forEach(c => c.destroy({ children: true }));
-    let seed = regions.reduce((s, r) => s + Math.floor(r.center.x + r.center.y), 43);
-    const random = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
-    const kindAt = (x: number, y: number) => biomeAt(regions, { x, y: y / .65 })?.kind;
-    const palette: Record<string, number> = { Woodland: 0x536e49, Highlands: 0x939183, Grassland: 0xa8b77c, Desert: 0xdac18b };
-    const WORLD_LEFT = -6966, WORLD_TOP = -4527, TERRAIN_SCALE = 4.5, TERRAIN_W = 4096, TERRAIN_H = 2662;
-    const WORLD_W = TERRAIN_W * TERRAIN_SCALE, WORLD_H = TERRAIN_H * TERRAIN_SCALE;
-    const ownedTextures: Texture[] = [];
-    const base = new TilingSprite({ texture: groundTexture(0), width: WORLD_W, height: WORLD_H });
-    base.position.set(WORLD_LEFT, WORLD_TOP); base.tileScale.set(.6); base.tint = 0xd6dfbc; root.addChild(base);
-    // Bake the feathered textures once within the universal 4096px GPU texture limit while
-    // expanding coverage across the wider surrounding horizon.
+// Cache the expensive 4096x2662 blurred biome canvas across landscape redraws (e.g. lobby slot changes)
+// so the browser main thread never suffers a 2-second CPU freeze re-baking identical biomes.
+let cachedBiomeKey = '';
+let cachedBiomeTexture: Texture | null = null;
+
+function buildOrReuseBiomeTexture(regions: BiomeRegion[], WORLD_LEFT: number, WORLD_TOP: number, WORLD_W: number, WORLD_H: number, TERRAIN_SCALE: number, TERRAIN_W: number, TERRAIN_H: number, palette: Record<string, number>): Texture {
+    const key = regions.map(r => `${r.id}:${r.kind}:${Math.round(r.center.x)},${Math.round(r.center.y)}`).join('|');
+    if (cachedBiomeTexture && !cachedBiomeTexture.destroyed && cachedBiomeKey === key)
+        return cachedBiomeTexture;
+    if (cachedBiomeTexture && !cachedBiomeTexture.destroyed)
+        cachedBiomeTexture.destroy(true);
+
     const terrainCanvas = document.createElement('canvas');
     terrainCanvas.width = TERRAIN_W; terrainCanvas.height = TERRAIN_H;
     const terrainContext = terrainCanvas.getContext('2d')!;
@@ -87,9 +86,26 @@ export function drawLandscape(root: Container, regions: BiomeRegion[], settlemen
         layerContext.globalCompositeOperation = 'destination-in'; layerContext.drawImage(maskCanvas, 0, 0);
         layerContext.globalCompositeOperation = 'source-over'; terrainContext.drawImage(layerCanvas, 0, 0);
     }
-    const terrainTexture = Texture.from(terrainCanvas); ownedTextures.push(terrainTexture);
-    const terrain = new Sprite(terrainTexture); terrain.position.set(WORLD_LEFT, WORLD_TOP); terrain.scale.set(TERRAIN_SCALE); root.addChild(terrain);
     layerCanvas.width = maskCanvas.width = 1;
+    cachedBiomeKey = key;
+    cachedBiomeTexture = Texture.from(terrainCanvas);
+    return cachedBiomeTexture;
+}
+
+export function drawLandscape(root: Container, regions: BiomeRegion[], settlements: Point[], oases: Point[] = []): Landscape {
+    root.removeChildren().forEach(c => c.destroy({ children: true }));
+    let seed = regions.reduce((s, r) => s + Math.floor(r.center.x + r.center.y), 43);
+    const random = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+    const kindAt = (x: number, y: number) => biomeAt(regions, { x, y: y / .65 })?.kind;
+    const palette: Record<string, number> = { Woodland: 0x536e49, Highlands: 0x939183, Grassland: 0xa8b77c, Desert: 0xdac18b };
+    const WORLD_LEFT = -6966, WORLD_TOP = -4527, TERRAIN_SCALE = 4.5, TERRAIN_W = 4096, TERRAIN_H = 2662;
+    const WORLD_W = TERRAIN_W * TERRAIN_SCALE, WORLD_H = TERRAIN_H * TERRAIN_SCALE;
+    const ownedTextures: Texture[] = [];
+    const base = new TilingSprite({ texture: groundTexture(0), width: WORLD_W, height: WORLD_H });
+    base.position.set(WORLD_LEFT, WORLD_TOP); base.tileScale.set(.6); base.tint = 0xd6dfbc; root.addChild(base);
+    // Reuse the baked 4096px GPU biome texture whenever regions are unchanged (eliminates 2s mid-game/lobby freeze).
+    const terrainTexture = buildOrReuseBiomeTexture(regions, WORLD_LEFT, WORLD_TOP, WORLD_W, WORLD_H, TERRAIN_SCALE, TERRAIN_W, TERRAIN_H, palette);
+    const terrain = new Sprite(terrainTexture); terrain.position.set(WORLD_LEFT, WORLD_TOP); terrain.scale.set(TERRAIN_SCALE); root.addChild(terrain);
 
     const ground = new Graphics(), details = new Graphics(); root.addChild(ground, details);
     // Low relief and ground cover establish biome identity without looking collectible.
