@@ -154,23 +154,34 @@ internal sealed class MilitaryBrain
                 assignedCountThisTurn++;
         }
 
-        // Phase B: Dispatch new armies from owned villages for high-value unserved tasks
-        // During CastleContest, consolidate into strong hammers; during an enemy Crown Keep crisis, allow extra dispatches to stop the clock!
-        var maxFieldArmies = elapsed < world.ProtectionUntilSeconds
+        // Phase B: Dispatch new armies from owned villages for high-value unserved tasks.
+        // Scale field army & dispatch capacity with conquered provinces so 2nd/3rd villages actively reinforce the war & Crown Keep!
+        var extraProvinceSlots = Math.Min(6, (ownVillages.Count - 1) * 2);
+        var baseFieldCap = elapsed < world.ProtectionUntilSeconds
             ? 3
             : enemyCastleCrisis
-                ? diffProfile.MaxFieldArmies + 1
+                ? diffProfile.MaxFieldArmies + 2
                 : plan.Stance == StrategicStance.CastleContest
-                    ? Math.Min(diffProfile.MaxFieldArmies, 3)
+                    ? Math.Min(diffProfile.MaxFieldArmies, 4)
                     : diffProfile.MaxFieldArmies;
+        var maxFieldArmies = Math.Min(12, baseFieldCap + extraProvinceSlots);
         var activeFieldCount = CountActiveFieldArmies(ownArmies);
-        var maxDispatches = diffProfile.MaxDispatchesPerTurn;
+        var maxDispatches = Math.Min(4, diffProfile.MaxDispatchesPerTurn + Math.Max(0, ownVillages.Count - 1));
+        var maxTotalArmies = Math.Min(15, 12 + Math.Max(0, ownVillages.Count - 1));
         var dispatchesDone = 0;
+
+        // Dispatch from the strongest garrisoned villages first so newly booming conquered provinces aren't starved behind village 0
+        if (ownVillages.Count > 1)
+        {
+            ownVillages.Sort((a, b) =>
+                cache.GetVillageGarrisonProfile(b.Village.Id).EffectiveCombatPower
+                    .CompareTo(cache.GetVillageGarrisonProfile(a.Village.Id).EffectiveCombatPower));
+        }
 
         for (var vIdx = 0; vIdx < ownVillages.Count && dispatchesDone < maxDispatches && activeFieldCount < maxFieldArmies; vIdx++)
         {
             var village = ownVillages[vIdx];
-            if (ownArmies.Count >= 12) break;
+            if (ownArmies.Count + dispatchesDone >= maxTotalArmies) break;
             if (TryDispatchForBestTask(village, actorId, elapsed, in diffProfile, personality, world, cache, blackboard, plan, dispatcher))
             {
                 dispatchesDone++;
@@ -929,6 +940,27 @@ internal sealed class MilitaryBrain
                 MaxAssignedArmies: siteEst.IsBrokenTarget ? 3 : 2,
                 MissionTag: tag,
                 IgnoreDangerSuppression: siteEst.IsBrokenTarget));
+
+            // Critical multi-village & post-conquest fix: when a Conquest/Raze task is generated (because ONE village has a Governor/Catapult),
+            // ALSO generate a companion RaidVillage task at slightly lower priority (-0.06) so field armies that just spent their Governor
+            // AND newly conquered 2nd/3rd villages (with 0 Governors) are NEVER locked out from attacking the remaining enemy!
+            if (objective is AttackObjective.Conquest or AttackObjective.Raze)
+            {
+                tasks.Add(new MilitaryTask(
+                    MilitaryTaskKind.RaidVillage,
+                    city.Village.Id,
+                    city.Village.Position,
+                    BasePriority: Math.Max(0.25, prio - 0.06),
+                    ExpectedDefense: siteEst.Profile,
+                    WallMultiplier: siteEst.WallMultiplier,
+                    IsSiege: true,
+                    PreferredPurpose: siteEst.WallMultiplier >= 1.20 ? FormationPurpose.Siege : FormationPurpose.FastRaid,
+                    AttackObjective: AttackObjective.Raid,
+                    OasisMode: OasisMode.Capture,
+                    MaxAssignedArmies: siteEst.IsBrokenTarget ? 3 : 2,
+                    MissionTag: "Raid",
+                    IgnoreDangerSuppression: siteEst.IsBrokenTarget));
+            }
         }
     }
 

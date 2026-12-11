@@ -51,14 +51,18 @@ internal sealed class BotBlackboard
     public double RegroupUntil { get; set; }
     public Dictionary<Guid, ArmyAssignment> ArmyAssignments { get; } = [];
 
-    // Economy & progression state
+    // Economy & progression state (per-village cooldowns/timers so conquered provinces never clobber each other)
     public BuildingType? LastUpgradedBuilding { get; set; }
     public double LastUpgradeAt { get; set; } = -1;
-    public double NextMarketSwapAt { get; set; }
-    public double NextOasisUpgradeAt { get; set; }
-    public double WheatDeficitSince { get; set; } = -1;
+    public Dictionary<Guid, double> VillageNextMarketSwapAt { get; } = [];
+    public Dictionary<Guid, double> VillageNextOasisUpgradeAt { get; } = [];
+    public Dictionary<Guid, double> VillageWheatDeficitSince { get; } = [];
     public BuildingType? ShortTermTechGoal { get; set; }
     public UnitRole? DesiredNextUnlockRole { get; set; }
+
+    public double GetNextMarketSwapAt(Guid villageId) => VillageNextMarketSwapAt.GetValueOrDefault(villageId, 0.0);
+    public double GetNextOasisUpgradeAt(Guid villageId) => VillageNextOasisUpgradeAt.GetValueOrDefault(villageId, 0.0);
+    public double GetWheatDeficitSince(Guid villageId) => VillageWheatDeficitSince.TryGetValue(villageId, out var t) ? t : -1.0;
 
     // Telemetry counters for testing and Arena comparison
     public int EconomyDecisionCount { get; set; }

@@ -1589,7 +1589,7 @@ function renderVictoryOverlay(snapshot: Snapshot | null) {
 
 function affordable(cost: Resources | null, multiplier = 1) { return !!cost && Object.entries(cost).every(([name, n]) => n * multiplier <= (state?.economy?.resources[name as keyof Resources] ?? 0)); }
 function render(snapshot: Snapshot | null) {
-    if (snapshot && snapshot.id === state?.id && snapshot.revision < state.revision) {
+    if (snapshot && snapshot.id === state?.id && snapshot.revision < state.revision && snapshot.elapsedSeconds <= state.elapsedSeconds) {
         debugOverlay.recordStaleDrop();
         return;
     } const previous = state; state = snapshot; if (snapshot && returnedToMenu) setReturnedToMenu(false); gameAudio.update(snapshot); mobileShell.setMatchActive(snapshot?.status === "Running"); clockReceived = performance.now(); el("welcome").hidden = !!snapshot || panel === "rooms" || panel === "online-players"; if (!snapshot) {
@@ -1691,7 +1691,7 @@ function render(snapshot: Snapshot | null) {
         try {
             map.setAlliances(snapshot.alliances ?? [], snapshot.you);
             syncMapSelections();
-            map.update(snapshot.world, snapshot.players, snapshot.you, snapshot.status === "Lobby" ? snapshot.settings.capacity : undefined);
+            map.update(snapshot.world, snapshot.players, snapshot.you, snapshot.status === "Lobby" ? snapshot.settings.capacity : undefined, snapshot.elapsedSeconds);
         } catch (err) {
             console.error("Map update error:", err);
         }

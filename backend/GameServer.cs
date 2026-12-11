@@ -94,6 +94,8 @@ public sealed class GameServer(TimeProvider time, ILogger<GameServer> logger)
     private int botRoomSeq;
     private bool roomsDirty;
     private int ambientTargetCount;
+    private int ambientSpawnInFlight;
+    private long tickSequence;
     private DateTimeOffset nextAmbientTargetShift = DateTimeOffset.MinValue;
     private DateTimeOffset nextAmbientCheck = DateTimeOffset.MinValue;
     public bool AmbientRoomsEnabled { get; set; }
@@ -767,25 +769,50 @@ public sealed class GameServer(TimeProvider time, ILogger<GameServer> logger)
             }
         }
 
-        // Construct ambient rooms OUTSIDE lock(gate) so terrain generation never stalls live player commands or snapshot delivery!
         if (toCreate is null || toCreate.Count == 0) return;
-        var built = new List<GameRoom>(toCreate.Count);
-        foreach (var (roomName, settings) in toCreate)
-            built.Add(GameRoom.CreateAmbientMatch(roomName, settings, now, speedMultiplier: 1, reservedNames: activePlayerNames));
 
-        lock (gate)
+        void BuildAndInsert()
         {
-            foreach (var room in built)
+            try
             {
-                if (rooms.Count >= 90) break;
-                rooms.Add(room.Id, room);
-                roomsDirty = true;
+                var built = new List<GameRoom>(toCreate.Count);
+                foreach (var (roomName, settings) in toCreate)
+                    built.Add(GameRoom.CreateAmbientMatch(roomName, settings, now, speedMultiplier: 1, reservedNames: activePlayerNames));
+
+                lock (gate)
+                {
+                    foreach (var room in built)
+                    {
+                        if (rooms.Count >= 90) break;
+                        rooms.Add(room.Id, room);
+                        roomsDirty = true;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Background ambient room creation failed.");
+            }
+            finally
+            {
+                Volatile.Write(ref ambientSpawnInFlight, 0);
             }
         }
+
+        if (forceImmediate)
+        {
+            BuildAndInsert();
+            return;
+        }
+
+        // Run ambient terrain generation on a background thread pool worker so GameLoop NEVER pauses live player rooms!
+        if (Interlocked.CompareExchange(ref ambientSpawnInFlight, 1, 0) != 0) return;
+        _ = Task.Run(BuildAndInsert);
     }
 
     public void Tick(double seconds)
     {
+        var tickIndex = Interlocked.Increment(ref tickSequence);
         var now = time.GetUtcNow();
         if (AmbientRoomsEnabled)
             MaintainAmbientRoomsNonBlocking(now, forceImmediate: false);
@@ -807,11 +834,22 @@ public sealed class GameServer(TimeProvider time, ILogger<GameServer> logger)
         }
         else
         {
+            // Stagger unwatched ambient rooms across odd/even ticks (advancing 2x step on their turn)
+            // so background filler rooms use half the CPU/GC and never stall live player matches.
+            var parity = (int)(tickIndex & 1);
             Parallel.ForEach(activeRooms, RoomParallelOptions, room =>
             {
-                var finished = 0;
-                ProcessRoomTick(room, seconds, now, onlineIds, toRemove, ref finished);
-                if (finished != 0) Volatile.Write(ref finishedTransition, 1);
+                if (room.IsAmbient && !room.ViewerIds.Any(onlineIds.Contains))
+                {
+                    if ((room.Id.GetHashCode() & 1) != parity) return;
+                    var finished = 0;
+                    ProcessRoomTick(room, Math.Min(1.0, seconds * 2.0), now, onlineIds, toRemove, ref finished);
+                    if (finished != 0) Volatile.Write(ref finishedTransition, 1);
+                    return;
+                }
+                var finishedLive = 0;
+                ProcessRoomTick(room, seconds, now, onlineIds, toRemove, ref finishedLive);
+                if (finishedLive != 0) Volatile.Write(ref finishedTransition, 1);
             });
         }
 
@@ -1032,8 +1070,8 @@ public sealed class GameLoop(GameServer server, IHubContext<GameHub> hub, TimePr
                         _ = hub.Clients.All.SendAsync("RoomsUpdated", updatedRooms, stoppingToken);
                 }
                 ticksSinceBroadcast += steps;
-                if (ticksSinceBroadcast < 4) continue;
-                ticksSinceBroadcast %= 4;
+                if (ticksSinceBroadcast < 2) continue;
+                ticksSinceBroadcast %= 2;
                 if (Interlocked.CompareExchange(ref broadcastInFlight, 1, 0) != 0) continue;
                 var broadcastStart = time.GetTimestamp();
                 var deliveries = server.Deliveries(markFinalBroadcastSent: false);

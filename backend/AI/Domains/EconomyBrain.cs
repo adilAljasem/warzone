@@ -101,14 +101,15 @@ internal sealed class EconomyBrain
         var effectiveWheatNet = homeWheatNet + oasisWheatIncome - fieldUpkeep;
         var wheatState = EvaluateWheatState(village, effectiveWheatNet, tribeProfile.WheatCautionMultiplier, out var runwayMinutes);
 
+        var vid = village.Village.Id;
         if (wheatState == WheatBudgetState.Crisis)
         {
-            if (blackboard.WheatDeficitSince < 0)
-                blackboard.WheatDeficitSince = elapsed;
+            if (blackboard.GetWheatDeficitSince(vid) < 0)
+                blackboard.VillageWheatDeficitSince[vid] = elapsed;
         }
         else
         {
-            blackboard.WheatDeficitSince = -1;
+            blackboard.VillageWheatDeficitSince[vid] = -1;
         }
 
         // 2. Emergency Wheat Rescue via 2:1 swap (only in genuine Crisis) before anything else
@@ -158,7 +159,7 @@ internal sealed class EconomyBrain
 
         // 6. Disciplined Market balancing: accept favorable open-market offers (< 2:1) first, then overflow 2:1 swap
         if (wheatState != WheatBudgetState.Crisis && !village.Besieged && !village.Relocating
-            && elapsed >= blackboard.NextMarketSwapAt && village.BuildingLevel(BuildingType.Market) >= 1)
+            && elapsed >= blackboard.GetNextMarketSwapAt(vid) && village.BuildingLevel(BuildingType.Market) >= 1)
         {
             TryOverflowMarketSwap(village, actorId, world, commands, elapsed, blackboard);
         }
@@ -167,14 +168,15 @@ internal sealed class EconomyBrain
         if (!village.Besieged && !village.Relocating)
         {
             ManageOwnedOasisLogistics(village, actorId, world, commands);
-            if (wheatState == WheatBudgetState.Healthy && elapsed >= blackboard.NextOasisUpgradeAt)
+            if (wheatState == WheatBudgetState.Healthy && elapsed >= blackboard.GetNextOasisUpgradeAt(vid))
                 TryUpgradeOwnedOasis(village, actorId, personality, difficulty, world, commands, cache, blackboard);
         }
 
         // 8. Last-resort sustained-starvation disband (only after >= 20s continuous real FoodShortage)
+        var deficitSince = blackboard.GetWheatDeficitSince(vid);
         if (wheatState == WheatBudgetState.Crisis && village.FoodShortage && !village.Besieged
             && effectiveWheatNet < -25.0 && garrisonFighters >= 100
-            && blackboard.WheatDeficitSince >= 0 && elapsed - blackboard.WheatDeficitSince >= 20.0)
+            && deficitSince >= 0 && elapsed - deficitSince >= 20.0)
         {
             TrySustainedStarvationTrim(village, actorId, effectiveWheatNet, garrisonFighters, commands, blackboard);
         }
@@ -879,7 +881,7 @@ internal sealed class EconomyBrain
         if (commands.Execute(actorId, new(Guid.NewGuid(), CommandKind.SwapMarket, village.Village.Id,
             OfferResource: bestType, AskResource: ResourceType.Wheat, AskAmount: gain)).Accepted)
         {
-            blackboard.NextMarketSwapAt = elapsed + 8.0;
+            blackboard.VillageNextMarketSwapAt[village.Village.Id] = elapsed + 8.0;
         }
     }
 
@@ -936,7 +938,7 @@ internal sealed class EconomyBrain
 
             if (commands.Execute(actorId, new(Guid.NewGuid(), CommandKind.AcceptMarketOffer, offer.Id, DestinationId: village.Village.Id)).Accepted)
             {
-                blackboard.NextMarketSwapAt = elapsed + 12.0;
+                blackboard.VillageNextMarketSwapAt[village.Village.Id] = elapsed + 12.0;
                 return;
             }
         }
@@ -952,7 +954,7 @@ internal sealed class EconomyBrain
         if (commands.Execute(actorId, new(Guid.NewGuid(), CommandKind.SwapMarket, village.Village.Id,
             OfferResource: src, AskResource: dst, AskAmount: gain)).Accepted)
         {
-            blackboard.NextMarketSwapAt = elapsed + 15.0;
+            blackboard.VillageNextMarketSwapAt[village.Village.Id] = elapsed + 15.0;
         }
     }
 
@@ -1071,7 +1073,7 @@ internal sealed class EconomyBrain
 
         var kind = bestIsWall ? CommandKind.UpgradeOasisWall : CommandKind.UpgradeOasisLevel;
         if (commands.Execute(actorId, new(Guid.NewGuid(), kind, bestOasis.Id)).Accepted)
-            blackboard.NextOasisUpgradeAt = world.ElapsedSeconds + 6.0;
+            blackboard.VillageNextOasisUpgradeAt[village.Village.Id] = world.ElapsedSeconds + 6.0;
     }
 
     private static void TrySustainedStarvationTrim(
@@ -1112,7 +1114,7 @@ internal sealed class EconomyBrain
         if (commands.Execute(actorId, new(Guid.NewGuid(), CommandKind.DisbandTroops, village.Village.Id, Formation: cutFormation)).Accepted)
         {
             blackboard.DisbandCount++;
-            blackboard.WheatDeficitSince = -1;
+            blackboard.VillageWheatDeficitSince[village.Village.Id] = -1;
         }
     }
 }

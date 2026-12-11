@@ -106,7 +106,8 @@ export class WorldMap {
   private terrainSignature = "";
   private lastRegionsRef: BiomeRegion[] | undefined;
   private lastSnapshotAt = 0;
-  private snapshotIntervalMs = 1000;
+  private lastWorldElapsed = -1;
+  private snapshotIntervalMs = 550;
   private scale = 1;
   private viewportCenterY = 650;
   private zoomFactor = 1;
@@ -294,7 +295,7 @@ export class WorldMap {
     flag.position.set(x, top); root.addChild(flag);
     return flag;
   }
-  update(world: WorldView | null, players: MapPlayer[], viewer: string, lobbyCapacity?: number) {
+  update(world: WorldView | null, players: MapPlayer[], viewer: string, lobbyCapacity?: number, worldElapsedSeconds?: number) {
     this.last = { world, players, viewer, lobbyCapacity };
     if (!this.ready) return;
     try {
@@ -304,7 +305,8 @@ export class WorldMap {
     this.isLobby = isLobbyPreview;
     if (!world) {
       this.lastSnapshotAt = 0;
-      this.snapshotIntervalMs = 1000;
+      this.lastWorldElapsed = -1;
+      this.snapshotIntervalMs = 550;
       if (isWelcomePreview) {
         players = Array.from({ length: 8 }, (_, i) => ({ id: `preview-${i}`, villageId: `v-${i}`, tribe: ["Romans","Germans","Greeks","Mongols","Persians"][i % 5], name: ["Your new beginning", "Willowbrook", "Golden Fields", "Rosewood", "Suncove", "Windfall", "Oakridge", "Bluehaven"][i]!, level: i === 0 ? 6 : 1,
           position: { x: 2250 + Math.cos(i * Math.PI / 4) * 1750, y: 2250 + Math.sin(i * Math.PI / 4) * 1750 } }));
@@ -315,16 +317,21 @@ export class WorldMap {
     for(const player of players){const color=player.flagColor?parseColor(player.flagColor):null;if(color!==null)this.ownerColors.set(player.id,color);}
     if (world.warfare) players = world.warfare.settlements.filter(city=>!city.ruined).map(city => ({ id: city.ownerId, villageId: city.id, position: city.position, level: city.level, ruined: city.ruined, tribe: city.tribe, relocateTarget: city.relocateTarget ?? null, name: players.find(player => player.id === city.ownerId)?.name ?? "Settlement", flagColor: players.find(player => player.id === city.ownerId)?.flagColor }));
     const nowMs = performance.now();
+    // Detect same-timestamp snapshots (e.g. immediate Resume after SendCommand) so clicking buttons
+    // NEVER zeroes out army movement velocity or freezes armies mid-stride while animations keep running!
+    const sameWorldTick = !isPreview && worldElapsedSeconds !== undefined && this.lastWorldElapsed >= 0
+      && Math.abs(worldElapsedSeconds - this.lastWorldElapsed) < 1e-6;
     let longSnapshotGap = false;
-    if (!isPreview) {
+    if (!isPreview && !sameWorldTick) {
       if (this.lastSnapshotAt > 0) {
         const gap = nowMs - this.lastSnapshotAt;
         if (gap > 1800) longSnapshotGap = true;
-        if (gap >= 550 && gap <= 2500) {
+        if (gap >= 300 && gap <= 2500) {
           this.snapshotIntervalMs = this.snapshotIntervalMs * 0.7 + gap * 0.3;
         }
       }
       this.lastSnapshotAt = nowMs;
+      if (worldElapsedSeconds !== undefined) this.lastWorldElapsed = worldElapsedSeconds;
     }
     const lobbyClearings: Point[] = [];
     const lobbyOpenSpots: { slot: number; position: Point }[] = [];
@@ -519,7 +526,7 @@ export class WorldMap {
       live.add(entity.id);
       const position = isArmy ? this.armyLayout.position(entity, world) : this.armyLayout.convoyPosition(entity.id, entity.position, world);
       let node = this.moving.get(entity.id);
-      const interpDuration = Math.max(950, Math.min(1450, this.snapshotIntervalMs));
+      const interpDuration = Math.max(480, Math.min(1250, this.snapshotIntervalMs));
       const destPoint = entity.destination ? project(entity.destination) : undefined;
       if (!node) {
         const root = new Container();
@@ -527,11 +534,14 @@ export class WorldMap {
         const text = label(isArmy ? `${entity.soldiers} troops` : "Supply", 11); text.anchor.set(.5, 0); text.position.set(0, 26); root.addChild(text);
         root.scale.set(1.25);
         node = { root, from: position, to: position, dest: destPoint, at: nowMs, duration: interpDuration, label: text, kind, lastSoldiers: isArmy ? entity.soldiers : undefined, lastEscorts: !isArmy ? entity.escorts : undefined }; this.moving.set(entity.id, node); this.units.addChild(root);
+      } else if (!sameWorldTick || Math.hypot(node.to.x - position.x, node.to.y - position.y) > 2) {
+        if (longSnapshotGap) {
+          node.root.position.set(position.x, position.y);
+        }
+        node.from = { x: node.root.x, y: node.root.y }; node.to = position; node.dest = destPoint; node.at = nowMs; node.duration = interpDuration;
+      } else {
+        node.dest = destPoint;
       }
-      if (longSnapshotGap) {
-        node.root.position.set(position.x, position.y);
-      }
-      node.from = { x: node.root.x, y: node.root.y }; node.to = position; node.dest = destPoint; node.at = nowMs; node.duration = interpDuration;
       const tribe=(isArmy ? entity.tribe : players.find(p=>p.id===entity.ownerId)?.tribe ?? 'Romans').toLowerCase();
       const formation=isArmy?armyFigures(entity.soldiers,tribe,entity.formation,entity.mapFigures):[];
       const wagonCount=armyFigureCount(entity.wagons),escortCount=!isArmy?armyFigureCount(entity.escorts):0;

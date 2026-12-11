@@ -613,6 +613,39 @@ public static class AiSprint4Checks
                     mil.Act(in respCtx, cache, bbResp, in crisisPlan, disp, new HashSet<Guid>());
                     Check(bbResp.ArmyAssignments.TryGetValue(respArmy.Id, out var assignedCrisis) && assignedCrisis.Kind == MilitaryTaskKind.CastleContest,
                         $"Responder army overrides nearby ally siege and sprints straight to contest Crown Keep (Assigned={assignedCrisis?.Kind})");
+
+                    // Test L: Multi-village post-conquest aggression (0-Governor field army & 0-Governor conquered 2nd village NEVER locked out by Village 1's Governor!)
+                    {
+                        var multiBot = team2[1];
+                        var conqueredProv = team2[3].Economy!;
+                        var lastEnemy = team1[2].Economy!;
+
+                        // Transfer a 2nd village to multiBot (simulating conquest!), clear Castle crisis so focus is village attack
+                        readCtx.Castle.Active = false;
+                        conqueredProv.ChangeOwner(multiBot.Id, null);
+                        conqueredProv.AddResources(new(5000, 5000, 5000, 8000));
+                        var v1Prefix = multiBot.Economy!.Village.Tribe.ToString().ToLowerInvariant();
+                        var v2Prefix = conqueredProv.Village.Tribe.ToString().ToLowerInvariant();
+
+                        // Village 1 has 1 Governor (triggering Conquest task), while conquered Village 2 has 0 Governors + 75 combat troops!
+                        GiftTroops(multiBot.Economy, $"{v1Prefix}-governor", 1);
+                        GiftTroops(conqueredProv, $"{v2Prefix}-infantry", 75);
+                        GiftTroops(conqueredProv, $"{v2Prefix}-wagon", 4);
+                        lastEnemy.ReplaceGarrison([]);
+                        lastEnemy.RaidedUntil = arena.ElapsedSeconds + 60.0; // Publicly visible smoke so Fair Fog-of-War sees vulnerable target
+
+                        cache.Invalidate();
+                        cache.EnsureFresh(readCtx);
+                        var bbMulti = new BotBlackboard(multiBot.Id);
+                        var multiCtx = new BotTurnContext(arena, world, readCtx, arena, multiBot, BotDifficulty.Hard, arena.ElapsedSeconds, cache, bbMulti);
+                        var pushPlan = new StrategicPlan(StrategicStance.AllInSiege, 0.35, 0.95, 0.05, 0.0, 0.95, null, arena.ElapsedSeconds);
+                        mil.Act(in multiCtx, cache, bbMulti, in pushPlan, disp, new HashSet<Guid>());
+
+                        var v2Armies = readCtx.Armies.Where(a => a.OwnerId == multiBot.Id && a.HomeVillageId == conqueredProv.Village.Id).ToArray();
+                        var dispatchedFromV2 = v2Armies.Any(a => a.Order == "Approaching");
+                        Check(dispatchedFromV2,
+                            $"Conquered 2nd village (0 Governors) actively dispatches attacks even when Village 1 holds a Governor (v2Armies={string.Join(",", v2Armies.Select(a => a.Order))})");
+                    }
                 }
             }
         }
