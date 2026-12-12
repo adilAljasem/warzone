@@ -181,7 +181,7 @@
         "attack": 100,
         "defenseInfantry": 10,
         "defenseCavalry": 5,
-        "speed": 6.75,
+        "speed": 8.75,
         "carryCapacity": 0,
         "wheatUpkeep": 2,
         "hitPoints": 100
@@ -229,7 +229,7 @@
         "attack": 5,
         "defenseInfantry": 20,
         "defenseCavalry": 20,
-        "speed": 13.5,
+        "speed": 14.5,
         "carryCapacity": 10,
         "wheatUpkeep": 3,
         "hitPoints": 100
@@ -277,7 +277,7 @@
         "attack": 80,
         "defenseInfantry": 40,
         "defenseCavalry": 30,
-        "speed": 15,
+        "speed": 16.5,
         "carryCapacity": 45,
         "wheatUpkeep": 1.5,
         "hitPoints": 100
@@ -290,7 +290,7 @@
       "displayName": "سلاح الفرسان",
       "trainingBuilding": "Stable",
       "requiredBuildingLevel": 6,
-      "trainingSeconds": 6,
+      "trainingSeconds": 11,
       "cost": {
         "wood": 30,
         "iron": 65,
@@ -314,7 +314,7 @@
       "displayName": "فرسان قيصر",
       "trainingBuilding": "Stable",
       "requiredBuildingLevel": 10,
-      "trainingSeconds": 10,
+      "trainingSeconds": 16,
       "cost": {
         "wood": 100,
         "iron": 140,
@@ -325,7 +325,7 @@
         "attack": 128,
         "defenseInfantry": 88,
         "defenseCavalry": 64,
-        "speed": 36,
+        "speed": 37,
         "carryCapacity": 60,
         "wheatUpkeep": 2,
         "hitPoints": 100
@@ -530,7 +530,7 @@
       "displayName": "مقاتل القيصر",
       "trainingBuilding": "Stable",
       "requiredBuildingLevel": 6,
-      "trainingSeconds": 6,
+      "trainingSeconds": 11,
       "cost": {
         "wood": 10,
         "iron": 0,
@@ -554,7 +554,7 @@
       "displayName": "فرسان الجرمان",
       "trainingBuilding": "Stable",
       "requiredBuildingLevel": 10,
-      "trainingSeconds": 10,
+      "trainingSeconds": 15,
       "cost": {
         "wood": 30,
         "iron": 60,
@@ -770,7 +770,7 @@
       "displayName": "رعد الإغريق",
       "trainingBuilding": "Stable",
       "requiredBuildingLevel": 6,
-      "trainingSeconds": 6,
+      "trainingSeconds": 12,
       "cost": {
         "wood": 30,
         "iron": 15,
@@ -794,7 +794,7 @@
       "displayName": "فرسان الهنود الحمر",
       "trainingBuilding": "Stable",
       "requiredBuildingLevel": 10,
-      "trainingSeconds": 10,
+      "trainingSeconds": 16,
       "cost": {
         "wood": 30,
         "iron": 50,
@@ -901,7 +901,7 @@
         "attack": 100,
         "defenseInfantry": 10,
         "defenseCavalry": 5,
-        "speed": 20,
+        "speed": 12,
         "carryCapacity": 0,
         "wheatUpkeep": 1,
         "hitPoints": 100
@@ -925,7 +925,7 @@
         "attack": 40,
         "defenseInfantry": 25,
         "defenseCavalry": 10,
-        "speed": 20,
+        "speed": 12,
         "carryCapacity": 0,
         "wheatUpkeep": 1,
         "hitPoints": 100
@@ -1010,7 +1010,7 @@
       "displayName": "مغير السهوب",
       "trainingBuilding": "Stable",
       "requiredBuildingLevel": 6,
-      "trainingSeconds": 6,
+      "trainingSeconds": 8,
       "cost": {
         "wood": 60,
         "iron": 10,
@@ -1034,7 +1034,7 @@
       "displayName": "فارس الخان الثقيل",
       "trainingBuilding": "Stable",
       "requiredBuildingLevel": 10,
-      "trainingSeconds": 10,
+      "trainingSeconds": 12,
       "cost": {
         "wood": 60,
         "iron": 40,
@@ -1069,7 +1069,7 @@
         "attack": 35,
         "defenseInfantry": 35,
         "defenseCavalry": 35,
-        "speed": 14.0,
+        "speed": 16.0,
         "carryCapacity": 40,
         "wheatUpkeep": 1,
         "hitPoints": 100
@@ -1082,7 +1082,7 @@
       "displayName": "فيل الحرب",
       "trainingBuilding": "Stable",
       "requiredBuildingLevel": 6,
-      "trainingSeconds": 7,
+      "trainingSeconds": 8,
       "cost": {
         "wood": 50,
         "iron": 150,
@@ -1141,7 +1141,7 @@
         "attack": 1,
         "defenseInfantry": 2,
         "defenseCavalry": 2,
-        "speed": 25,
+        "speed": 30,
         "carryCapacity": 5000,
         "wheatUpkeep": 1,
         "hitPoints": 25
@@ -1213,7 +1213,7 @@
         "attack": 5,
         "defenseInfantry": 20,
         "defenseCavalry": 20,
-        "speed": 13.5,
+        "speed": 14.5,
         "carryCapacity": 10,
         "wheatUpkeep": 3,
         "hitPoints": 100
@@ -1237,7 +1237,7 @@
         "attack": 18,
         "defenseInfantry": 38,
         "defenseCavalry": 75,
-        "speed": 14.5,
+        "speed": 16.5,
         "carryCapacity": 35,
         "wheatUpkeep": 1,
         "hitPoints": 100
@@ -1261,7 +1261,7 @@
         "attack": 75,
         "defenseInfantry": 56,
         "defenseCavalry": 30,
-        "speed": 14,
+        "speed": 16,
         "carryCapacity": 45,
         "wheatUpkeep": 1.5,
         "hitPoints": 100
@@ -1274,7 +1274,7 @@
       "displayName": "خيالة مدرعة",
       "trainingBuilding": "Stable",
       "requiredBuildingLevel": 10,
-      "trainingSeconds": 10,
+      "trainingSeconds": 15,
       "cost": {
         "wood": 20,
         "iron": 135,

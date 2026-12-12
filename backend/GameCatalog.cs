@@ -9,13 +9,13 @@ public static class GameCatalog
 {
     public static IReadOnlyDictionary<TribeType, TribeDefinition> Tribes { get; } = new[]
     {
-        new TribeDefinition(TribeType.Romans, "Romans", "/assets/tribes/romans.svg", new(BuildingCostMultiplier: .5)),
+        new TribeDefinition(TribeType.Romans, "Romans", "/assets/tribes/romans.svg", new(BuildingCostMultiplier: .5,TrainingTimeMultiplier: .9)),
         new TribeDefinition(TribeType.Germans, "Germans", "/assets/tribes/germans.svg",
-            new( TrainingTimeMultiplier: .7, LootMultiplier: 1.2)),
-        new TribeDefinition(TribeType.Greeks, "Greeks", "/assets/tribes/greeks.svg", new(WallMultiplier: 2, HealingMultiplier: 2)),
-        new TribeDefinition(TribeType.Mongols, "Mongols / Nomads", "/assets/tribes/mongols.svg", new(CanRelocate: true)),
+            new( TrainingTimeMultiplier: .8, LootMultiplier: 1.2)),
+        new TribeDefinition(TribeType.Greeks, "Greeks", "/assets/tribes/greeks.svg", new(WallMultiplier: 2, HealingMultiplier: 2,TrainingTimeMultiplier: .9)),
+        new TribeDefinition(TribeType.Mongols, "Mongols / Nomads", "/assets/tribes/mongols.svg", new(CanRelocate: true, TrainingTimeMultiplier: .8)),
         new TribeDefinition(TribeType.Persians, "Persians / Babylonians", "/assets/tribes/persians.svg",
-            new(TrainingTimeMultiplier: .5))
+            new(TrainingTimeMultiplier: .7))
     }.ToFrozenDictionary(x => x.Type);
 
     private sealed record JsonCost(long Wood, long Iron, long Stone, long Wheat);
@@ -112,9 +112,9 @@ public static class GameCatalog
             UnitRole.Governor => $"{person}<path d='M30 23 27 11l10 6 6-11 7 11 10-6-5 12Z' fill='#e7c163'/><path d='M65 75V29m-5 0h10' stroke='#d3b25d' stroke-width='4'/>",
             _ => $"{person}<path d='M68 77V19' stroke='#9b7844' stroke-width='3'/><path d='m63 20 5-13 5 13Z' fill='#d4e3df'/><path d='m22 43 12 5v17l-12 10-10-10V48Z' fill='#e6c16e'/>"
         };
-        if(unit.Role==UnitRole.Spearman)art+="<path d='M80 79V9m-5 6 5-13 5 13Z' fill='#dce9de' stroke='#af9468' stroke-width='2'/><rect x='12' y='42' width='24' height='31' rx='5' fill='#667e75' stroke='#d6c28b' stroke-width='3'/>";
-        if(unit.Role==UnitRole.LightCavalry)art+="<path d='m18 51 33 5 9-8' fill='none' stroke='#e1bd76' stroke-width='3'/><path d='m57 23 26-9' stroke='#d2ba81' stroke-width='2'/>";
-        if(unit.Role==UnitRole.HeavyCavalry)art+="<path d='m22 52 34-3 13-13 8 5-13 23H22Z' fill='#a0b2b5' stroke='#607b7e' stroke-width='2'/><path d='M28 53v10m8-11v11m9-12v12' stroke='#d7e1d3' stroke-width='2'/>";
+        if (unit.Role == UnitRole.Spearman) art += "<path d='M80 79V9m-5 6 5-13 5 13Z' fill='#dce9de' stroke='#af9468' stroke-width='2'/><rect x='12' y='42' width='24' height='31' rx='5' fill='#667e75' stroke='#d6c28b' stroke-width='3'/>";
+        if (unit.Role == UnitRole.LightCavalry) art += "<path d='m18 51 33 5 9-8' fill='none' stroke='#e1bd76' stroke-width='3'/><path d='m57 23 26-9' stroke='#d2ba81' stroke-width='2'/>";
+        if (unit.Role == UnitRole.HeavyCavalry) art += "<path d='m22 52 34-3 13-13 8 5-13 23H22Z' fill='#a0b2b5' stroke='#607b7e' stroke-width='2'/><path d='M28 53v10m8-11v11m9-12v12' stroke='#d7e1d3' stroke-width='2'/>";
         return $"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 96 96'><title>{System.Net.WebUtility.HtmlEncode(unit.DisplayName)}</title><ellipse cx='48' cy='82' rx='36' ry='8' fill='#6a8b55' opacity='.2'/>{art}</svg>";
     }
 
