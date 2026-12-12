@@ -530,7 +530,7 @@
       "displayName": "مقاتل القيصر",
       "trainingBuilding": "Stable",
       "requiredBuildingLevel": 6,
-      "trainingSeconds": 11,
+      "trainingSeconds": 8,
       "cost": {
         "wood": 10,
         "iron": 0,
@@ -554,7 +554,7 @@
       "displayName": "فرسان الجرمان",
       "trainingBuilding": "Stable",
       "requiredBuildingLevel": 10,
-      "trainingSeconds": 15,
+      "trainingSeconds": 12,
       "cost": {
         "wood": 30,
         "iron": 60,
@@ -770,7 +770,7 @@
       "displayName": "رعد الإغريق",
       "trainingBuilding": "Stable",
       "requiredBuildingLevel": 6,
-      "trainingSeconds": 12,
+      "trainingSeconds": 7,
       "cost": {
         "wood": 30,
         "iron": 15,
@@ -794,7 +794,7 @@
       "displayName": "فرسان الهنود الحمر",
       "trainingBuilding": "Stable",
       "requiredBuildingLevel": 10,
-      "trainingSeconds": 16,
+      "trainingSeconds": 11,
       "cost": {
         "wood": 30,
         "iron": 50,
@@ -1010,7 +1010,7 @@
       "displayName": "مغير السهوب",
       "trainingBuilding": "Stable",
       "requiredBuildingLevel": 6,
-      "trainingSeconds": 8,
+      "trainingSeconds": 4,
       "cost": {
         "wood": 60,
         "iron": 10,
@@ -1034,7 +1034,7 @@
       "displayName": "فارس الخان الثقيل",
       "trainingBuilding": "Stable",
       "requiredBuildingLevel": 10,
-      "trainingSeconds": 12,
+      "trainingSeconds": 8,
       "cost": {
         "wood": 60,
         "iron": 40,
@@ -1082,7 +1082,7 @@
       "displayName": "فيل الحرب",
       "trainingBuilding": "Stable",
       "requiredBuildingLevel": 6,
-      "trainingSeconds": 8,
+      "trainingSeconds": 9,
       "cost": {
         "wood": 50,
         "iron": 150,
@@ -1274,7 +1274,7 @@
       "displayName": "خيالة مدرعة",
       "trainingBuilding": "Stable",
       "requiredBuildingLevel": 10,
-      "trainingSeconds": 15,
+      "trainingSeconds": 13,
       "cost": {
         "wood": 20,
         "iron": 135,
