@@ -62,6 +62,9 @@ internal sealed class ArmyMicroController
         // 1. Mid-battle tactical retreat is ALWAYS evaluated immediately on every turn
         HandleMidBattleRetreats(actorId, in diffProfile, elapsed, world, blackboard, dispatcher);
 
+        // 1.2 Unblock armies stuck Returning/Merging outside a besieged, ruined, or lost village so they never freeze!
+        HandleUnblockStuckReturners(actorId, world, blackboard, dispatcher);
+
         // 1.5 Track active enemy traffic near Camped armies so stale camps can break camp cleanly
         TrackCampActivity(actorId, elapsed, world, cache, blackboard);
 
@@ -433,7 +436,8 @@ internal sealed class ArmyMicroController
         }
 
         // 2. Merge ONLY genuinely close or idle fragmented field armies — NEVER pull back large armies on active missions!
-        if (plan.Stance == StrategicStance.Defend) return;
+        // During Defend stance, still allow Idle field armies to consolidate into a stronger relief force!
+        var defendOnlyIdle = plan.Stance == StrategicStance.Defend;
 
         // Count ONLY free field combat armies (exclude Guarding oasis guards, Scouts, Returning, Camped, Engaged)
         var freeFieldCount = 0;
@@ -441,7 +445,7 @@ internal sealed class ArmyMicroController
         {
             var a = ownArmiesBuffer[i];
             if (a.Routing || world.IsArmyEngaged(a)) continue;
-            if (a.Order is not ("Idle" or "Marching")) continue;
+            if (defendOnlyIdle ? a.Order != "Idle" : a.Order is not ("Idle" or "Marching")) continue;
             var p = cache.GetArmyProfile(a.Id);
             if (p.TotalFighters > 0 && p.ScoutCount < p.TotalFighters)
                 freeFieldCount++;
@@ -449,7 +453,7 @@ internal sealed class ArmyMicroController
         if (freeFieldCount < 2) return;
 
         var isMajorPush = plan.Stance is StrategicStance.CastlePrep or StrategicStance.CastleContest or StrategicStance.AllInSiege;
-        var consolidateBelow = isMajorPush ? 70 : 48;
+        var consolidateBelow = defendOnlyIdle ? 90 : isMajorPush ? 70 : 48;
 
         Army? bestA = null;
         Army? bestB = null;
@@ -458,7 +462,8 @@ internal sealed class ArmyMicroController
         for (var i = 0; i < ownArmiesBuffer.Count; i++)
         {
             var a = ownArmiesBuffer[i];
-            if (handledArmies.Contains(a.Id) || a.Order is not ("Idle" or "Marching") || a.Routing || world.IsArmyEngaged(a)) continue;
+            if (handledArmies.Contains(a.Id) || a.Routing || world.IsArmyEngaged(a)) continue;
+            if (defendOnlyIdle ? a.Order != "Idle" : a.Order is not ("Idle" or "Marching")) continue;
             if (MilitaryBrain.IsLockedCastleHolder(a, actorId, world)) continue;
             var pa = cache.GetArmyProfile(a.Id);
             if (pa.TotalFighters <= 0 || pa.ScoutCount >= pa.TotalFighters) continue;
@@ -468,7 +473,8 @@ internal sealed class ArmyMicroController
             for (var j = i + 1; j < ownArmiesBuffer.Count; j++)
             {
                 var b = ownArmiesBuffer[j];
-                if (handledArmies.Contains(b.Id) || b.Order is not ("Idle" or "Marching") || b.Routing || world.IsArmyEngaged(b)) continue;
+                if (handledArmies.Contains(b.Id) || b.Routing || world.IsArmyEngaged(b)) continue;
+                if (defendOnlyIdle ? b.Order != "Idle" : b.Order is not ("Idle" or "Marching")) continue;
                 if (MilitaryBrain.IsLockedCastleHolder(b, actorId, world)) continue;
                 var pb = cache.GetArmyProfile(b.Id);
                 if (pb.TotalFighters <= 0 || pb.ScoutCount >= pb.TotalFighters) continue;
@@ -477,7 +483,9 @@ internal sealed class ArmyMicroController
 
                 var dist = LogisticsWorld.Distance(a.Position, b.Position);
                 var bothSmallIdle = a.Order == "Idle" && b.Order == "Idle" && pa.TotalFighters < 35 && pb.TotalFighters < 35;
-                var pairMaxRange = (aCommittedMarch || bCommittedMarch) ? 220.0 : bothSmallIdle ? 480.0 : 400.0;
+                var pairMaxRange = (aCommittedMarch || bCommittedMarch) ? 220.0
+                    : defendOnlyIdle ? 450.0
+                    : bothSmallIdle ? 480.0 : 400.0;
                 if (dist > pairMaxRange) continue;
 
                 // Preserve agile pure-Cavalry wings: do NOT merge a fast cavalry strike wing into slow foot/siege infantry!
@@ -844,6 +852,39 @@ internal sealed class ArmyMicroController
             }
         }
         return null;
+    }
+
+    private void HandleUnblockStuckReturners(
+        Guid actorId,
+        IWorldReadContext world,
+        BotBlackboard blackboard,
+        BotCommandDispatcher dispatcher)
+    {
+        for (var i = 0; i < ownArmiesBuffer.Count; i++)
+        {
+            var army = ownArmiesBuffer[i];
+            if (handledArmies.Contains(army.Id) || army.Routing || world.IsArmyEngaged(army)) continue;
+            if (CountFighters(army) <= 0) continue;
+
+            var stuckReturning = army.Order == "Returning"
+                && (!world.Villages.TryGetValue(army.HomeVillageId, out var home)
+                    || home.Ruined
+                    || home.Village.OwnerId != actorId
+                    || home.Besieged);
+
+            var stuckMergingToVillage = army.Order == "Merging"
+                && army.MergeVillageId is { } mergeVid
+                && (!world.Villages.TryGetValue(mergeVid, out var mergeVillage)
+                    || mergeVillage.Ruined
+                    || mergeVillage.Village.OwnerId != actorId
+                    || mergeVillage.Besieged);
+
+            if (!stuckReturning && !stuckMergingToVillage) continue;
+
+            // Convert blocked Returning/Merging army immediately back to Idle (do NOT add to handledArmies so MilitaryBrain commands it this turn!)
+            if (dispatcher.MoveArmy(actorId, army.Id, army.Position).Accepted)
+                blackboard.ArmyAssignments.Remove(army.Id);
+        }
     }
 
     private void TrackCampActivity(

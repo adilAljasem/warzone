@@ -346,7 +346,24 @@ internal sealed class MilitaryBrain
             for (var i = 0; i < staleAssignmentKeys.Count; i++)
                 blackboard.RecentKiteAvoidance.Remove(staleAssignmentKeys[i]);
         }
+
+        if (blackboard.ArmyIdleSince.Count > 0)
+        {
+            staleAssignmentKeys.Clear();
+            foreach (var id in blackboard.ArmyIdleSince.Keys)
+            {
+                var stillIdle = false;
+                for (var i = 0; i < currentOwned.Count; i++)
+                    if (currentOwned[i].Id == id && currentOwned[i].Order == "Idle") { stillIdle = true; break; }
+                if (!stillIdle) staleAssignmentKeys.Add(id);
+            }
+            for (var i = 0; i < staleAssignmentKeys.Count; i++)
+                blackboard.ArmyIdleSince.Remove(staleAssignmentKeys[i]);
+        }
     }
+
+    private static bool IsEmergencyKind(MilitaryTaskKind kind) =>
+        kind is MilitaryTaskKind.DefendHome or MilitaryTaskKind.DefendOasis or MilitaryTaskKind.ReinforceAlly or MilitaryTaskKind.CastleContest;
 
     private static void ReleaseStaleSoloBlockades(Guid actorId, double elapsed, IWorldReadContext world, List<Army> own, BotCommandDispatcher dispatcher)
     {
@@ -1272,6 +1289,27 @@ internal sealed class MilitaryBrain
         }
     }
 
+    private bool CanDraftIntoWave(Army army, MilitaryTask task, double elapsed, BotBlackboard blackboard)
+    {
+        if (assignedThisTurn.Contains(army.Id)) return false;
+        if (task.TargetId is { } tid && army.TargetId == tid) return false;
+
+        var hasAssign = blackboard.ArmyAssignments.TryGetValue(army.Id, out var assign);
+        var commitActive = hasAssign && elapsed < assign!.MinCommitUntil;
+
+        // Non-emergency waves MUST NEVER yank armies already executing an active mission (prevents 0.5s target thrashing!)
+        if (!task.IsEmergency)
+        {
+            if (army.Order is "Idle" or "Camped") return true;
+            if (army.Order == "Marching" && !commitActive) return true;
+            return false;
+        }
+
+        // Emergency waves may draft uncommitted/non-emergency armies, but NEVER yank an army already locked on another emergency!
+        if (commitActive && IsEmergencyKind(assign!.Kind)) return false;
+        return true;
+    }
+
     private int TryExecuteCoordinatedWave(
         Guid actorId,
         double elapsed,
@@ -1288,27 +1326,34 @@ internal sealed class MilitaryBrain
     {
         var difficulty = diffProfile.Difficulty;
         var reserveBase = personality == BotPersonality.Defensive ? 10 : 6;
+        var lastVillageBesieged = ownVillages.Count <= 1 && ownVillages[0].Besieged;
+        var allowNormalWave = elapsed >= blackboard.NextWaveLaunchAt;
 
         MilitaryTask? bestWaveTask = null;
         var bestWaveScore = 0.0;
         var bestHasSpecialistArmy = false;
 
-        // First pick the highest-priority target that NO single army or single village can beat solo,
-        // but our COMBINED multi-army + multi-village wave CAN defeat decisively!
+        // First pick the highest-priority target that NO single free army or single village can beat solo,
+        // but our COMBINED uncommitted multi-army + multi-village wave CAN defeat decisively!
         for (var t = 0; t < tasks.Count; t++)
         {
             var task = tasks[t];
             if (task.ExpectedDefense.TotalFighters <= 0) continue;
+            if (!task.IsEmergency && !allowNormalWave) continue;
             if (task.Kind is not (MilitaryTaskKind.SiegeVillage or MilitaryTaskKind.RaidVillage or MilitaryTaskKind.AttackArmy
                 or MilitaryTaskKind.DefendHome or MilitaryTaskKind.ReinforceAlly or MilitaryTaskKind.CastleContest))
                 continue;
+            if (task.TargetId is { } checkTid && reservedTargetCounts.GetValueOrDefault(checkTid) >= Math.Max(2, task.MaxAssignedArmies))
+                continue;
 
-            var minConf = task.IsEmergency ? 0.45
+            var desperateLastStand = lastVillageBesieged && task.Kind == MilitaryTaskKind.DefendHome;
+            var minConf = desperateLastStand ? 0.0
+                : task.IsEmergency ? 0.45
                 : task.Kind == MilitaryTaskKind.CastleContest ? 0.50
                 : diffProfile.MinOffensiveWinConfidence;
 
             // Skip if existing allied support alone already wins
-            if (task.AlliedBattleSupport.TotalFighters > 0
+            if (!desperateLastStand && task.AlliedBattleSupport.TotalFighters > 0
                 && CombatEstimator.EstimateBattle(task.AlliedBattleSupport, task.ExpectedDefense, task.WallMultiplier, task.IsSiege).WinConfidence >= minConf)
                 continue;
 
@@ -1323,13 +1368,13 @@ internal sealed class MilitaryBrain
             for (var i = 0; i < availableArmies.Count; i++)
             {
                 var army = availableArmies[i];
-                if (assignedThisTurn.Contains(army.Id)) continue;
+                if (!CanDraftIntoWave(army, task, elapsed, blackboard)) continue;
                 var p = cache.GetOrComputeArmyProfile(army, world);
-                if (p.TotalFighters < 15 || p.ScoutCount >= p.TotalFighters) continue;
+                if (p.TotalFighters < (desperateLastStand ? 10 : 15) || p.ScoutCount >= p.TotalFighters) continue;
                 if (LogisticsWorld.Distance(army.Position, task.Position) > 2200.0) continue;
 
                 var soloEff = taskSupport.TotalFighters > 0 ? CombatEstimator.Combine(in p, in taskSupport) : p;
-                if (CombatEstimator.EstimateBattle(soloEff, task.ExpectedDefense, task.WallMultiplier, task.IsSiege).WinConfidence >= minConf)
+                if (!desperateLastStand && CombatEstimator.EstimateBattle(soloEff, task.ExpectedDefense, task.WallMultiplier, task.IsSiege).WinConfidence >= minConf)
                 { soloCanWin = true; break; }
 
                 combined = CombatEstimator.Combine(in combined, in p);
@@ -1356,7 +1401,7 @@ internal sealed class MilitaryBrain
 
                 var scaled = ForceProfile.Scale(in gp, Math.Clamp(usable / (double)Math.Max(1, gp.TotalFighters), 0.0, 0.85));
                 var soloEff = taskSupport.TotalFighters > 0 ? CombatEstimator.Combine(in scaled, in taskSupport) : scaled;
-                if (CombatEstimator.EstimateBattle(soloEff, task.ExpectedDefense, task.WallMultiplier, task.IsSiege).WinConfidence >= minConf)
+                if (!desperateLastStand && CombatEstimator.EstimateBattle(soloEff, task.ExpectedDefense, task.WallMultiplier, task.IsSiege).WinConfidence >= minConf)
                 { soloCanWin = true; break; }
 
                 combined = CombatEstimator.Combine(in combined, in scaled);
@@ -1386,15 +1431,16 @@ internal sealed class MilitaryBrain
         waveArmyBuffer.Clear();
         waveVillageBuffer.Clear();
         var waveTask = bestWaveTask;
+        var waveLastStand = lastVillageBesieged && waveTask.Kind == MilitaryTaskKind.DefendHome;
         var waveNeedGov = waveTask.Kind == MilitaryTaskKind.SiegeVillage && waveTask.AttackObjective == AttackObjective.Conquest;
         var waveNeedCat = waveTask.Kind == MilitaryTaskKind.SiegeVillage && waveTask.AttackObjective == AttackObjective.Raze;
 
         for (var i = 0; i < availableArmies.Count; i++)
         {
             var army = availableArmies[i];
-            if (assignedThisTurn.Contains(army.Id)) continue;
+            if (!CanDraftIntoWave(army, waveTask, elapsed, blackboard)) continue;
             var p = cache.GetOrComputeArmyProfile(army, world);
-            if (p.TotalFighters < 15 || p.ScoutCount >= p.TotalFighters) continue;
+            if (p.TotalFighters < (waveLastStand ? 10 : 15) || p.ScoutCount >= p.TotalFighters) continue;
             if (LogisticsWorld.Distance(army.Position, waveTask.Position) > 2200.0) continue;
             waveArmyBuffer.Add(army);
         }
@@ -1432,7 +1478,10 @@ internal sealed class MilitaryBrain
         for (var i = 0; i < waveVillageBuffer.Count; i++)
             actualCombined = CombatEstimator.Combine(in actualCombined, waveVillageBuffer[i].Plan.Profile);
 
-        var requiredConf = waveTask.IsEmergency ? 0.45 : waveTask.Kind == MilitaryTaskKind.CastleContest ? 0.50 : diffProfile.MinOffensiveWinConfidence;
+        var requiredConf = waveLastStand ? 0.0
+            : waveTask.IsEmergency ? 0.45
+            : waveTask.Kind == MilitaryTaskKind.CastleContest ? 0.50
+            : diffProfile.MinOffensiveWinConfidence;
         if (CombatEstimator.EstimateBattle(actualCombined, waveTask.ExpectedDefense, waveTask.WallMultiplier, waveTask.IsSiege).WinConfidence < requiredConf)
             return 0;
 
@@ -1468,7 +1517,7 @@ internal sealed class MilitaryBrain
                     if (waveTask.TargetId is { } tid)
                         reservedTargetCounts[tid] = reservedTargetCounts.GetValueOrDefault(tid) + 1;
                     blackboard.ArmyAssignments[army.Id] = new ArmyAssignment(
-                        execTask.Kind, execTask.TargetId, execTask.Position, elapsed, elapsed + 12.0, bestWaveScore, "Wave");
+                        execTask.Kind, execTask.TargetId, execTask.Position, elapsed, elapsed + 15.0, bestWaveScore, "Wave");
                 }
             }
 
@@ -1495,11 +1544,14 @@ internal sealed class MilitaryBrain
                     if (res.EntityId is { } newId)
                     {
                         blackboard.ArmyAssignments[newId] = new ArmyAssignment(
-                            execTask.Kind, execTask.TargetId, execTask.Position, elapsed, elapsed + 12.0, bestWaveScore, "Wave");
+                            execTask.Kind, execTask.TargetId, execTask.Position, elapsed, elapsed + 15.0, bestWaveScore, "Wave");
                     }
                 }
             }
         }
+
+        if (launched >= 2)
+            blackboard.NextWaveLaunchAt = elapsed + 10.0;
 
         return launched;
     }
@@ -1529,9 +1581,17 @@ internal sealed class MilitaryBrain
             var distToNearest = DistanceToNearestOwnedVillage(army.Position, out _);
             var lootFullAway = distToNearest > 35.0 && (army.LootSpace <= 50.0 || army.Loot.Total >= 1500);
             var depleted = profile.TotalFighters < 22;
-            var idleNoTask = army.Order == "Idle";
 
-            if (!idleNoTask && !depleted && !lootFullAway && !staleCamp) continue;
+            // Give healthy, non-loot-full Idle armies a brief 4s grace window so nearby idle armies can merge/form waves before returning home
+            if (!depleted && !lootFullAway && !staleCamp)
+            {
+                if (!blackboard.ArmyIdleSince.TryGetValue(army.Id, out var idleSince))
+                {
+                    blackboard.ArmyIdleSince[army.Id] = elapsed;
+                    continue;
+                }
+                if (elapsed - idleSince < 4.0) continue;
+            }
 
             // Find nearest owned non-ruined, unbesieged, non-relocating village to merge troops & deposit loot
             VillageEconomy? nearestSafe = null;
@@ -1552,12 +1612,17 @@ internal sealed class MilitaryBrain
             {
                 blackboard.MergeOrdersCount++;
                 blackboard.CampQuietSince.Remove(army.Id);
+                blackboard.ArmyIdleSince.Remove(army.Id);
                 blackboard.ArmyAssignments[army.Id] = new ArmyAssignment(
                     MilitaryTaskKind.MergeRegroup, nearestSafe.Village.Id, nearestSafe.Village.Position, elapsed, elapsed + 8.0, 0.50, "Recycle");
             }
-            else if (dispatcher.RecallArmy(actorId, army.Id).Accepted)
+            else if (world.Villages.TryGetValue(army.HomeVillageId, out var homeVillage)
+                && !homeVillage.Ruined && !homeVillage.Besieged && homeVillage.Village.OwnerId == actorId
+                && dispatcher.RecallArmy(actorId, army.Id).Accepted)
             {
+                // NEVER call RecallArmy when home is Besieged — doing so triggers blockedReturn and freezes the army forever!
                 blackboard.CampQuietSince.Remove(army.Id);
+                blackboard.ArmyIdleSince.Remove(army.Id);
                 blackboard.ArmyAssignments.Remove(army.Id);
             }
         }
@@ -1576,6 +1641,7 @@ internal sealed class MilitaryBrain
     {
         var profile = cache.GetOrComputeArmyProfile(army, world);
         var isScoutArmy = profile.ScoutCount > 0 && profile.ScoutCount >= profile.TotalFighters;
+        var lastVillageBesieged = ownVillages.Count <= 1 && ownVillages[0].Besieged;
 
         var hasPrev = blackboard.ArmyAssignments.TryGetValue(army.Id, out var prev);
         var isStillExecutingOrder = army.Order is not ("Idle" or "Guarding" or "Camped");
@@ -1599,9 +1665,9 @@ internal sealed class MilitaryBrain
 
             // Respect reservation cap unless this army is ALREADY committed to this same TargetId (prevents self-deadlock on Kind transitions!)
             var sameTarget = hasPrev && prev!.Kind == task.Kind && prev.TargetId == task.TargetId;
-            var alreadyReservedThisTarget = isStillExecutingOrder && task.TargetId is { } checkTid
+            var sameTargetId = isStillExecutingOrder && task.TargetId is { } checkTid
                 && (army.TargetId == checkTid || (hasPrev && prev!.TargetId == checkTid));
-            if (!sameTarget && !alreadyReservedThisTarget && task.TargetId is { } tid
+            if (!sameTarget && !sameTargetId && task.TargetId is { } tid
                 && reservedTargetCounts.GetValueOrDefault(tid) >= task.MaxAssignedArmies)
                 continue;
 
@@ -1614,7 +1680,7 @@ internal sealed class MilitaryBrain
                 evalTask = task with { AlliedBattleSupport = withoutSelf };
             }
 
-            var score = ScoreArmyForTask(army, profile, evalTask, sameTarget, in diffProfile, elapsed, blackboard);
+            var score = ScoreArmyForTask(army, profile, evalTask, sameTarget || sameTargetId, in diffProfile, elapsed, blackboard, lastVillageBesieged);
             if (score > bestScore)
             {
                 bestScore = score;
@@ -1624,11 +1690,16 @@ internal sealed class MilitaryBrain
 
         if (bestTask is null || bestScore < 0.25) return false;
 
-        // Anti-Ping-Pong guard: if committed and target is unchanged or new task isn't decisively better, keep marching!
-        if (hasPrev && prev!.Kind == bestTask.Kind && prev.TargetId == bestTask.TargetId && isStillExecutingOrder)
+        // Anti-Ping-Pong guard: if still actively marching toward the exact same TargetId (and not upgrading CastlePrep -> CastleContest or Raid -> Siege), keep marching!
+        var isTargetUpgrade = hasPrev && prev!.TargetId == bestTask.TargetId && (
+            (prev.Kind == MilitaryTaskKind.CastlePrepMove && bestTask.Kind == MilitaryTaskKind.CastleContest)
+            || (prev.Kind == MilitaryTaskKind.RaidVillage && bestTask.Kind == MilitaryTaskKind.SiegeVillage));
+        if (isStillExecutingOrder && !isTargetUpgrade && bestTask.TargetId is { } curTid
+            && (army.TargetId == curTid || (hasPrev && prev!.TargetId == curTid)))
             return true;
 
-        if (lockedByCommit && !bestTask.IsEmergency && bestScore < prev!.Score + 0.25)
+        var prevIsEmergency = hasPrev && IsEmergencyKind(prev!.Kind);
+        if (lockedByCommit && (!bestTask.IsEmergency || prevIsEmergency) && bestScore < prev!.Score + 0.25)
             return true;
 
         if (!ExecuteArmyTask(army, bestTask, actorId, diffProfile.Difficulty, world, dispatcher))
@@ -1639,14 +1710,15 @@ internal sealed class MilitaryBrain
             && reservedTargetCounts.TryGetValue(oldTid, out var oldCount) && oldCount > 0)
             reservedTargetCounts[oldTid] = oldCount - 1;
 
-        // Reserve target and commit for 8-12 seconds
+        // Reserve target and commit for 10-15 seconds so armies follow through cleanly without 0.5s thrashing
         if (bestTask.TargetId is { } assignedTid && (!isStillExecutingOrder || army.TargetId != assignedTid))
             reservedTargetCounts[assignedTid] = reservedTargetCounts.GetValueOrDefault(assignedTid) + 1;
         if (bestTask.Kind == MilitaryTaskKind.ScoutSite)
             blackboard.NextScoutDispatchAt = elapsed + diffProfile.ScoutIntervalSeconds;
 
         blackboard.CampQuietSince.Remove(army.Id);
-        var commitDuration = bestTask.Kind is MilitaryTaskKind.InterceptConvoy or MilitaryTaskKind.AttackArmy ? 8.0 : 12.0;
+        blackboard.ArmyIdleSince.Remove(army.Id);
+        var commitDuration = bestTask.Kind is MilitaryTaskKind.InterceptConvoy or MilitaryTaskKind.AttackArmy ? 10.0 : 15.0;
         blackboard.ArmyAssignments[army.Id] = new ArmyAssignment(
             bestTask.Kind,
             bestTask.TargetId,
@@ -1658,7 +1730,7 @@ internal sealed class MilitaryBrain
         return true;
     }
 
-    private static double ScoreArmyForTask(Army army, ForceProfile profile, MilitaryTask task, bool isCurrentAssignment, in DifficultyProfile diffProfile, double elapsed, BotBlackboard blackboard)
+    private static double ScoreArmyForTask(Army army, ForceProfile profile, MilitaryTask task, bool isCurrentAssignment, in DifficultyProfile diffProfile, double elapsed, BotBlackboard blackboard, bool lastVillageBesieged = false)
     {
         if (task.Kind == MilitaryTaskKind.ScoutSite)
             return UtilityCurves.ApplyHysteresis(task.BasePriority, isCurrentAssignment, 0.20);
@@ -1706,13 +1778,15 @@ internal sealed class MilitaryBrain
                 : profile;
             var est = CombatEstimator.EstimateBattle(effectiveAttacker, task.ExpectedDefense, task.WallMultiplier, task.IsSiege);
             var desperateCastleStop = task.Kind == MilitaryTaskKind.CastleContest && task.IsEmergency && task.BasePriority >= 1.45;
-            var minConfidence = desperateCastleStop ? (task.BasePriority >= 1.65 ? 0.0 : 0.10)
+            var desperateLastStand = lastVillageBesieged && task.Kind == MilitaryTaskKind.DefendHome;
+            var minConfidence = desperateLastStand ? 0.0
+                : desperateCastleStop ? (task.BasePriority >= 1.65 ? 0.0 : 0.10)
                 : task.IsEmergency ? 0.28
                 : task.AlliedBattleSupport.TotalFighters > 0 ? 0.36
                 : task.Kind == MilitaryTaskKind.CastleContest ? 0.42
                 : diffProfile.MinOffensiveWinConfidence;
             if (est.WinConfidence < minConfidence) return 0.0;
-            combatFactor = desperateCastleStop ? (0.75 + est.WinConfidence * 0.25) : (0.45 + est.WinConfidence * 0.55);
+            combatFactor = (desperateCastleStop || desperateLastStand) ? (0.75 + est.WinConfidence * 0.25) : (0.45 + est.WinConfidence * 0.55);
         }
         else if (task.Kind is MilitaryTaskKind.RaidVillage or MilitaryTaskKind.SiegeVillage && profile.TotalFighters < 16)
         {

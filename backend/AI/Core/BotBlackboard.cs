@@ -48,9 +48,11 @@ internal sealed class BotBlackboard
     public double NextStrategicEvalAt { get; set; }
     public double NextMicroAt { get; set; }
     public double NextScoutDispatchAt { get; set; }
+    public double NextWaveLaunchAt { get; set; }
     public double RegroupUntil { get; set; }
     public Dictionary<Guid, ArmyAssignment> ArmyAssignments { get; } = [];
     public Dictionary<Guid, double> CampQuietSince { get; } = [];
+    public Dictionary<Guid, double> ArmyIdleSince { get; } = [];
     public Dictionary<Guid, (Position ThreatPos, double Until)> RecentKiteAvoidance { get; } = [];
 
     // Economy & progression state (per-village cooldowns/timers so conquered provinces never clobber each other)

@@ -420,6 +420,120 @@ internal static class AiCoreChecks
             Check(econTurns > 100 && milTurns > 100, $"All bots actively run Economy ({econTurns}) and Military ({milTurns}) brains");
         }
 
+        // 8. REGRESSION: Last Surviving Team Bot Besieged (Unblocks Returning Armies + Last-Stand Relief + Zero Freeze!)
+        {
+            var lastId = Guid.NewGuid();
+            var invaderId = Guid.NewGuid();
+            var lastCity = new VillageEconomy(lastId, TribeType.Romans, new(900, 900));
+            var invaderCity = new VillageEconomy(invaderId, TribeType.Germans, new(1500, 900));
+            var w = new LogisticsWorld([lastCity, invaderCity], terrainSeed: 88);
+            double now = 500;
+            void Step(int steps = 1) { for (var s = 0; s < steps; s++) { now += 0.25; w.AdvanceEconomies(0.25, now, 1); w.Advance(0.25, now, 300, 3600); } }
+            Step();
+
+            lastCity.AddResources(new(12000, 12000, 12000, 20000));
+            invaderCity.AddResources(new(12000, 12000, 12000, 20000));
+            lastCity.ReplaceGarrison([
+                new(BaseUnit.Create(GameCatalog.Units["romans-spearman"]), 120),
+                new(BaseUnit.Create(GameCatalog.Units["romans-swordsman"]), 60),
+                new(BaseUnit.Create(GameCatalog.Units["romans-wagon"]), 4)
+            ]);
+            GiftTroops(invaderCity, "germans-swordsman", 160);
+
+            // Spawn two external field armies for lastId: one Returning (as if from a fallen teammate) and one Idle
+            var returningId = w.ApplyWithResult(lastId, new(Guid.NewGuid(), CommandKind.DispatchArmy, lastCity.Village.Id,
+                Formation: new Dictionary<string, int> { ["romans-swordsman"] = 30 }, X: 760, Y: 900, Wagons: 0, Enabled: false), now, 300)!.Value;
+            var idleFieldId = w.ApplyWithResult(lastId, new(Guid.NewGuid(), CommandKind.DispatchArmy, lastCity.Village.Id,
+                Formation: new Dictionary<string, int> { ["romans-swordsman"] = 30 }, X: 740, Y: 960, Wagons: 0, Enabled: false), now, 300)!.Value;
+            for (var i = 0; i < 160 && w.ReadArmies.Any(a => a.OwnerId == lastId && a.Order != "Idle"); i++) Step();
+
+            // Invader besieges lastCity with 160 swordsmen, then returningId is routed/recalled toward the besieged home (simulating fallen ally site)!
+            w.Apply(invaderId, new(Guid.NewGuid(), CommandKind.DispatchArmy, invaderCity.Village.Id,
+                Formation: new Dictionary<string, int> { ["germans-swordsman"] = 160 },
+                DestinationId: lastCity.Village.Id, X: lastCity.Village.Position.X, Y: lastCity.Village.Position.Y,
+                Objective: AttackObjective.Blockade, Wagons: 0, Enabled: false), now, 300);
+            for (var i = 0; i < 600 && !lastCity.Besieged; i++) Step();
+            Check(lastCity.Besieged, "Invader established siege on last surviving bot's village");
+
+            w.Apply(lastId, new(Guid.NewGuid(), CommandKind.RecallArmy, returningId), now, 300);
+            Step(40); // Advance 10s so returningId walks up to the 65u besieged perimeter and hits blockedReturn!
+            Check(w.ReadArmies.Single(a => a.Id == returningId).Order == "Returning", "Returning army is blocked outside besieged home before BotAct");
+
+            var cmds = new RecordingCommands(w, () => now);
+            w.BotAct(lastId, cmds, BotPersonality.Defensive, BotDifficulty.Hard);
+
+            var retArmy = w.ReadArmies.Single(a => a.Id == returningId);
+            var idleArmy = w.ReadArmies.Single(a => a.Id == idleFieldId);
+            Check(retArmy.Order is "Attacking" or "Merging" && idleArmy.Order is "Attacking" or "Merging",
+                $"Last survivor unblocks Returning army and mobilizes field armies (ret={retArmy.Order}, idle={idleArmy.Order})");
+            Check(!cmds.Commands.Any(c => c.Kind == CommandKind.RecallArmy),
+                "RecycleIdleArmies NEVER calls RecallArmy into a besieged village");
+
+            // Advance until field merge finishes, then verify the rallied relief force actively attacks/battles the besieger!
+            for (var s = 0; s < 80 && w.ReadArmies.Any(a => a.OwnerId == lastId && a.Order == "Merging"); s++) Step();
+            w.BotAct(lastId, cmds, BotPersonality.Defensive, BotDifficulty.Hard);
+            var ownStates = string.Join(",", w.ReadArmies.Where(a => a.OwnerId == lastId).Select(a => $"{a.Order}:{a.TargetId}"));
+            var rallying = w.ReadArmies.Any(a => a.OwnerId == lastId && a.Order is "Attacking" or "Battle");
+            Check(rallying, $"Rallied field relief force actively charges/battles the besieger instead of freezing (besieged={lastCity.Besieged}, own={ownStates})");
+        }
+
+        // 9. REGRESSION: Anti-Thrashing (Zero 0.5s Target Flip-Flopping across 10 consecutive Hard bot turns!)
+        {
+            var botId = Guid.NewGuid();
+            var e1Id = Guid.NewGuid();
+            var e2Id = Guid.NewGuid();
+            var botV = new VillageEconomy(botId, TribeType.Romans, new(700, 900));
+            var e1V = new VillageEconomy(e1Id, TribeType.Germans, new(1500, 650));
+            var e2V = new VillageEconomy(e2Id, TribeType.Greeks, new(1500, 1150));
+            var w = new LogisticsWorld([botV, e1V, e2V], terrainSeed: 99);
+            double now = 500;
+            void Step(int steps = 1) { for (var s = 0; s < steps; s++) { now += 0.25; w.AdvanceEconomies(0.25, now, 1); w.Advance(0.25, now, 300, 3600); } }
+            Step();
+
+            botV.AddResources(new(12000, 12000, 12000, 20000));
+            e1V.AddResources(new(12000, 12000, 12000, 20000));
+            e2V.AddResources(new(12000, 12000, 12000, 20000));
+            botV.ReplaceGarrison([
+                new(BaseUnit.Create(GameCatalog.Units["romans-swordsman"]), 140),
+                new(BaseUnit.Create(GameCatalog.Units["romans-wagon"]), 6)
+            ]);
+            GiftTroops(e1V, "germans-swordsman", 45);
+            GiftTroops(e2V, "greeks-swordsman", 45);
+
+            // Spawn 2 strong enemy armies at equal distances so naive wave logic would ping-pong between them!
+            w.Apply(e1Id, new(Guid.NewGuid(), CommandKind.DispatchArmy, e1V.Village.Id,
+                Formation: new Dictionary<string, int> { ["germans-swordsman"] = 45 }, X: 1250, Y: 700, Wagons: 0, Enabled: false), now, 300);
+            w.Apply(e2Id, new(Guid.NewGuid(), CommandKind.DispatchArmy, e2V.Village.Id,
+                Formation: new Dictionary<string, int> { ["greeks-swordsman"] = 45 }, X: 1250, Y: 1100, Wagons: 0, Enabled: false), now, 300);
+
+            var a1Id = w.ApplyWithResult(botId, new(Guid.NewGuid(), CommandKind.DispatchArmy, botV.Village.Id,
+                Formation: new Dictionary<string, int> { ["romans-swordsman"] = 55 }, X: 820, Y: 620, Wagons: 0, Enabled: false), now, 300)!.Value;
+            var a2Id = w.ApplyWithResult(botId, new(Guid.NewGuid(), CommandKind.DispatchArmy, botV.Village.Id,
+                Formation: new Dictionary<string, int> { ["romans-swordsman"] = 55 }, X: 820, Y: 1180, Wagons: 0, Enabled: false), now, 300)!.Value;
+            for (var i = 0; i < 200 && w.ReadArmies.Any(a => a.Order != "Idle"); i++) Step();
+
+            var cmds = new RecordingCommands(w, () => now);
+            w.BotAct(botId, cmds, BotPersonality.Aggressive, BotDifficulty.Hard);
+            var initialTarget1 = w.ReadArmies.Single(a => a.Id == a1Id).TargetId;
+            var initialTarget2 = w.ReadArmies.Single(a => a.Id == a2Id).TargetId;
+            Check(initialTarget1 is not null && initialTarget2 is not null, "Both field armies commit to valid initial targets");
+
+            var targetSwitches = 0;
+            for (var tick = 0; tick < 10; tick++)
+            {
+                Step(2); // +0.5s (Hard bot action interval!)
+                w.BotAct(botId, cmds, BotPersonality.Aggressive, BotDifficulty.Hard);
+                var cur1 = w.ReadArmies.FirstOrDefault(a => a.Id == a1Id);
+                var cur2 = w.ReadArmies.FirstOrDefault(a => a.Id == a2Id);
+                if (cur1 is not null && cur1.TargetId != initialTarget1 && cur1.Order is not ("Battle" or "Idle"))
+                    targetSwitches++;
+                if (cur2 is not null && cur2.TargetId != initialTarget2 && cur2.Order is not ("Battle" or "Idle"))
+                    targetSwitches++;
+            }
+            Check(targetSwitches == 0,
+                $"Zero 0.5s target thrashing across 10 consecutive Hard bot turns (observed switches={targetSwitches})");
+        }
+
         return checks;
     }
 

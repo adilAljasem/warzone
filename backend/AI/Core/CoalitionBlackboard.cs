@@ -36,6 +36,7 @@ internal sealed class CoalitionBlackboard
     private readonly Dictionary<Guid, List<Army>> targetArmies = [];
     private readonly List<List<Army>> listPool = [];
     private readonly Dictionary<Guid, Guid> focusTargetByPlayer = [];
+    private readonly Dictionary<Guid, Guid> previousFocusByPlayer = [];
     private readonly Dictionary<Guid, CrownKeepRole> crownRoleByPlayer = [];
     private readonly List<Guid> playerIdsBuffer = [];
     private readonly HashSet<Guid> visitedPlayers = [];
@@ -46,6 +47,11 @@ internal sealed class CoalitionBlackboard
 
     public void Rebuild(IWorldReadContext world, WorldIntelCache cache)
     {
+        // Preserve previous focus targets for hysteresis so coalition focus never flickers every 0.5s
+        previousFocusByPlayer.Clear();
+        foreach (var kv in focusTargetByPlayer)
+            previousFocusByPlayer[kv.Key] = kv.Value;
+
         // Return pooled lists without allocating
         foreach (var list in targetArmies.Values)
             list.Clear();
@@ -287,6 +293,7 @@ internal sealed class CoalitionBlackboard
         if (coalitionCities == 0) return;
         var centroid = new Position(sumX / coalitionCities, sumY / coalitionCities);
 
+        Guid? prevFocus = previousFocusByPlayer.TryGetValue(anchorMember, out var pf) ? pf : null;
         Guid? bestEnemy = null;
         var bestScore = double.NegativeInfinity;
         foreach (var v in world.Villages.Values)
@@ -297,7 +304,8 @@ internal sealed class CoalitionBlackboard
 
             var dist = LogisticsWorld.Distance(centroid, v.Village.Position);
             var rankScore = scoreByPlayer.GetValueOrDefault(enemyId, 0L);
-            var score = rankScore * 0.0015 + v.Village.Level * 0.15 + UtilityCurves.InverseLinear(dist, 400.0, 3400.0) * 1.4;
+            var stickiness = prevFocus == enemyId ? 0.35 : 0.0;
+            var score = rankScore * 0.0015 + v.Village.Level * 0.15 + UtilityCurves.InverseLinear(dist, 400.0, 3400.0) * 1.4 + stickiness;
             if (score > bestScore)
             {
                 bestScore = score;
