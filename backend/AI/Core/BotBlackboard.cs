@@ -50,17 +50,23 @@ internal sealed class BotBlackboard
     public double NextScoutDispatchAt { get; set; }
     public double RegroupUntil { get; set; }
     public Dictionary<Guid, ArmyAssignment> ArmyAssignments { get; } = [];
+    public Dictionary<Guid, double> CampQuietSince { get; } = [];
+    public Dictionary<Guid, (Position ThreatPos, double Until)> RecentKiteAvoidance { get; } = [];
 
     // Economy & progression state (per-village cooldowns/timers so conquered provinces never clobber each other)
     public BuildingType? LastUpgradedBuilding { get; set; }
     public double LastUpgradeAt { get; set; } = -1;
     public Dictionary<Guid, double> VillageNextMarketSwapAt { get; } = [];
+    public Dictionary<Guid, double> VillageNextMarketPostAt { get; } = [];
+    public Dictionary<Guid, double> VillageNextShipmentAt { get; } = [];
     public Dictionary<Guid, double> VillageNextOasisUpgradeAt { get; } = [];
     public Dictionary<Guid, double> VillageWheatDeficitSince { get; } = [];
     public BuildingType? ShortTermTechGoal { get; set; }
     public UnitRole? DesiredNextUnlockRole { get; set; }
 
     public double GetNextMarketSwapAt(Guid villageId) => VillageNextMarketSwapAt.GetValueOrDefault(villageId, 0.0);
+    public double GetNextMarketPostAt(Guid villageId) => VillageNextMarketPostAt.GetValueOrDefault(villageId, 0.0);
+    public double GetNextShipmentAt(Guid villageId) => VillageNextShipmentAt.GetValueOrDefault(villageId, 0.0);
     public double GetNextOasisUpgradeAt(Guid villageId) => VillageNextOasisUpgradeAt.GetValueOrDefault(villageId, 0.0);
     public double GetWheatDeficitSince(Guid villageId) => VillageWheatDeficitSince.TryGetValue(villageId, out var t) ? t : -1.0;
 

@@ -41,7 +41,9 @@ internal sealed class EnemyModelMemory
     private readonly List<DangerZone> dangerZones = [];
     private double lastUpdateAt = -1;
     private double lastObservedLossAt = -1;
-    public int LargestObservedEnemyArmy { get; private set; }
+    private double largestObservedEnemyArmy;
+    private double lastLargestObservedAt = -1;
+    public int LargestObservedEnemyArmy => (int)Math.Round(largestObservedEnemyArmy);
     public double LastObservedLossAt => lastObservedLossAt;
 
     public IReadOnlyList<DangerZone> DangerZones => dangerZones;
@@ -148,7 +150,7 @@ internal sealed class EnemyModelMemory
         var dt = lastUpdateAt >= 0 ? Math.Max(0.0, elapsed - lastUpdateAt) : 0.0;
         lastUpdateAt = elapsed;
 
-        // 1. Decay grudges & prune expired danger zones
+        // 1. Decay grudges & LargestObservedEnemyArmy, and prune expired or live-observed-clear danger zones
         if (dt > 0)
         {
             var decay = dt * 0.18;
@@ -157,11 +159,21 @@ internal sealed class EnemyModelMemory
                 if (mem.GrudgeScore > 0)
                     mem.GrudgeScore = Math.Max(0.0, mem.GrudgeScore - decay);
             }
+
+            if (largestObservedEnemyArmy > 0.0 && lastLargestObservedAt >= 0 && elapsed - lastLargestObservedAt >= 30.0)
+            {
+                largestObservedEnemyArmy *= Math.Exp(-dt / 180.0);
+                if (largestObservedEnemyArmy < 1.0) largestObservedEnemyArmy = 0.0;
+            }
         }
         for (var i = dangerZones.Count - 1; i >= 0; i--)
         {
-            if (dangerZones[i].ExpiresAt <= elapsed)
+            var dz = dangerZones[i];
+            if (dz.ExpiresAt <= elapsed
+                || BotPerceptionView.IsLocationObservedClear(actorId, dz.Position, 240.0, world))
+            {
                 dangerZones.RemoveAt(i);
+            }
         }
 
         // 2. Process combat & scout reports involving this bot OR allied commanders (shared alliance intel!)
@@ -216,16 +228,31 @@ internal sealed class EnemyModelMemory
                 }
             }
 
-            // Record a DangerZone if WE (or our forces) lost the engagement
+            // Record a DangerZone if WE (or our forces) lost the engagement.
+            // Never trigger global RegroupUntil/lastObservedLossAt from convoy Interceptions or tiny (<15 fighter) skirmishes.
             if ((weAttacked || weDefended) && r.Kind is "Battle" or "Siege" or "Interception" or "OasisSiege" or "Occupation"
                 && r.Winner is { } winner && winner != actorId && !world.AreAllied(actorId, winner))
             {
                 var enemyUnits = weAttacked ? r.DefenderSent : r.AttackerSent;
+                var ourUnits = weAttacked ? r.AttackerSent : r.DefenderSent;
                 var enemyProf = CombatEstimator.FromUnitCounts(enemyUnits, 2);
-                if (enemyProf.TotalFighters > LargestObservedEnemyArmy)
-                    LargestObservedEnemyArmy = enemyProf.TotalFighters;
-                lastObservedLossAt = elapsed;
-                RecordDangerZone(r.Position, Math.Max(400.0, enemyProf.EffectiveCombatPower), elapsed);
+                var ourProf = CombatEstimator.FromUnitCounts(ourUnits, 1);
+
+                if (enemyProf.TotalFighters >= largestObservedEnemyArmy)
+                {
+                    largestObservedEnemyArmy = enemyProf.TotalFighters;
+                    lastLargestObservedAt = elapsed;
+                }
+
+                if (r.Kind != "Interception" && ourProf.TotalFighters >= 15)
+                {
+                    lastObservedLossAt = elapsed;
+                    RecordDangerZone(r.Position, Math.Max(400.0, enemyProf.EffectiveCombatPower), elapsed);
+                }
+                else if (r.Kind != "Interception" && enemyProf.TotalFighters >= 15)
+                {
+                    RecordDangerZone(r.Position, Math.Max(400.0, enemyProf.EffectiveCombatPower), elapsed, durationSeconds: 60.0);
+                }
             }
         }
 
@@ -240,8 +267,11 @@ internal sealed class EnemyModelMemory
 
             var prof = cache.GetArmyProfile(a.Id);
             if (prof.TotalFighters < 6 || prof.ScoutCount >= prof.TotalFighters) continue;
-            if (prof.TotalFighters > LargestObservedEnemyArmy)
-                LargestObservedEnemyArmy = prof.TotalFighters;
+            if (prof.TotalFighters >= largestObservedEnemyArmy)
+            {
+                largestObservedEnemyArmy = prof.TotalFighters;
+                lastLargestObservedAt = elapsed;
+            }
 
             var mem = GetOrCreate(a.OwnerId, elapsed);
             if (elapsed - mem.LastUpdatedAt >= 6.0 || mem.CombatSamples == 0)

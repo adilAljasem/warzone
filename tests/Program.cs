@@ -33,28 +33,10 @@ CommandResult Command(GameRoom room, CommandKind kind, Guid target, int quantity
 void Advance(GameRoom room, int seconds) { for (var i = 0; i < seconds * 4; i++) room.Advance(.25); }
 
 GameCatalog.Validate();
-if (args.Contains("--ai-sprint4"))
+if (args.Contains("--ai"))
 {
-    checks += AiSprint4Checks.Run();
-    Console.WriteLine($"Passed {checks} AI Sprint 4 perception, memory, diplomacy & final switchover checks.");
-    return;
-}
-if (args.Contains("--ai-sprint3"))
-{
-    checks += AiMilitaryAndMicroChecks.Run();
-    Console.WriteLine($"Passed {checks} AI Sprint 3 military, micro & arena checks.");
-    return;
-}
-if (args.Contains("--ai-sprint2"))
-{
-    checks += AiEconomyAndIntelChecks.Run();
-    Console.WriteLine($"Passed {checks} AI Sprint 2 economy & intel checks.");
-    return;
-}
-if (args.Contains("--ai-foundation"))
-{
-    checks += AiFoundationChecks.Run();
-    Console.WriteLine($"Passed {checks} AI foundation checks.");
+    checks += AiCoreChecks.Run();
+    Console.WriteLine($"Passed {checks} consolidated AI core & regression checks.");
     return;
 }
 if (args.Contains("--living"))
@@ -383,9 +365,7 @@ checks += TribalCostChecks.Run();
 checks += AdminSpectatorChecks.Run();
 checks += LivingWorldChecks.Run();
 checks += BugFixChecks.Run();
-checks += AiFoundationChecks.Run();
-checks += AiEconomyAndIntelChecks.Run();
-checks += AiMilitaryAndMicroChecks.Run();
+checks += AiCoreChecks.Run();
 Console.WriteLine($"Passed {checks} deterministic game checks.");
 
 sealed class ManualTime : TimeProvider

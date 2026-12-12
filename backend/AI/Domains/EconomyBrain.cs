@@ -96,20 +96,23 @@ internal sealed class EconomyBrain
 
         // 1. Wheat Budget Guard: true net wheat across home + owned oasis wheat income - deployed armies/convoys
         var homeWheatNet = village.NetWheatPerMinute(resourceSpeed);
-        var oasisWheatIncome = EstimateOwnedOasisWheatPerMin(village, actorId, world, resourceSpeed);
+        var oasisWheatIncome = EstimateOwnedOasisWheatPerMin(village, actorId, world);
         var fieldUpkeep = cache.GetVillageFieldUpkeep(village.Village.Id);
         var effectiveWheatNet = homeWheatNet + oasisWheatIncome - fieldUpkeep;
         var wheatState = EvaluateWheatState(village, effectiveWheatNet, tribeProfile.WheatCautionMultiplier, out var runwayMinutes);
+        var dispatcher = new BotCommandDispatcher(commands);
 
         var vid = village.Village.Id;
         if (wheatState == WheatBudgetState.Crisis)
         {
             if (blackboard.GetWheatDeficitSince(vid) < 0)
                 blackboard.VillageWheatDeficitSince[vid] = elapsed;
+            CancelOwnMarketOffers(village, actorId, world, dispatcher, cancelAll: true);
         }
         else
         {
             blackboard.VillageWheatDeficitSince[vid] = -1;
+            CancelOwnMarketOffers(village, actorId, world, dispatcher, cancelAll: false);
         }
 
         // 2. Emergency Wheat Rescue via 2:1 swap (only in genuine Crisis) before anything else
@@ -126,11 +129,12 @@ internal sealed class EconomyBrain
         // 3. AutoQueue balancing (combat lanes + Counter-Composition + Tribe identity)
         ManageAutoQueue(village, actorId, in persProfile, in diffProfile, in tribeProfile, in counterHint, wheatState, effectiveWheatNet, commands);
 
-        // 3.5. Conquest Governor Priority: once MainHall >= 5, train up to 2-3 Governors BEFORE 4 building passes drain all resources!
-        // Trains in MainHall lane (does not block Barracks/Stable) so bots genuinely execute Conquest instead of defaulting to Raze.
+        // 3.5. Conquest Governor Priority: once MainHall >= 5, train up to 2-3 Governors BEFORE building passes drain all resources,
+        // ONLY when the village already has a real defensive garrison (>= 25 fighters) and logistics (>= 2 wagons) regardless of stage!
+        var totalWagonsNow = GetRoleAvailable(village, UnitRole.Wagon) + village.ReservedTradeWagons;
         if (wheatState != WheatBudgetState.Crisis && village.BuildingLevel(BuildingType.MainHall) >= 5
             && !village.HasJobInLane("MainHall")
-            && (garrisonFighters >= 14 || stage != MatchStage.Foundation))
+            && garrisonFighters >= 25 && totalWagonsNow >= 2)
         {
             var maxGovs = difficulty == BotDifficulty.Hard || persProfile.Archetype == BotArchetype.Conqueror ? 3 : 2;
             if (GetRoleAvailable(village, UnitRole.Governor) < maxGovs
@@ -157,11 +161,18 @@ internal sealed class EconomyBrain
         // 5. Specialist & support unit training (Wagons, Scouts, Siege, Governor) + surplus combat batch
         ManageSpecialistAndBatchTraining(village, actorId, in persProfile, in diffProfile, in tribeProfile, in counterHint, stage, in plan, wheatState, effectiveWheatNet, garrisonFighters, world, commands, cache);
 
-        // 6. Disciplined Market balancing: accept favorable open-market offers (< 2:1) first, then overflow 2:1 swap
+        // 5.5. Inter-village bootstrap & allied resource shipments (BEFORE market swaps so surplus fuels sister/allied villages)
+        if (wheatState != WheatBudgetState.Crisis && !village.Besieged && !village.Relocating
+            && elapsed >= blackboard.GetNextShipmentAt(vid))
+        {
+            TryInterVillageAndAlliedShipments(village, actorId, wheatState, world, dispatcher, cache, blackboard);
+        }
+
+        // 6. Disciplined Cooperative Market: accept favorable safe offers, post fair 1:1-1.25:1 offers, then overflow 2:1 swap
         if (wheatState != WheatBudgetState.Crisis && !village.Besieged && !village.Relocating
             && elapsed >= blackboard.GetNextMarketSwapAt(vid) && village.BuildingLevel(BuildingType.Market) >= 1)
         {
-            TryOverflowMarketSwap(village, actorId, world, commands, elapsed, blackboard);
+            TryOverflowMarketSwap(village, actorId, world, dispatcher, commands, elapsed, blackboard);
         }
 
         // 7. Smart Oasis logistics (pause convoys on camped corridors, trigger collection when safe & full) + upgrades
@@ -182,7 +193,7 @@ internal sealed class EconomyBrain
         }
     }
 
-    private static double EstimateOwnedOasisWheatPerMin(VillageEconomy village, Guid actorId, IWorldReadContext world, double resourceSpeed)
+    internal static double EstimateOwnedOasisWheatPerMin(VillageEconomy village, Guid actorId, IWorldReadContext world)
     {
         var income = 0.0;
         var oases = world.Oases;
@@ -192,8 +203,9 @@ internal sealed class EconomyBrain
             var o = oases[i];
             if (o.OwnerId != actorId || o.VillageId != village.Village.Id || o.BurnedUntil > elapsed || !o.AutoTransport)
                 continue;
-            // Conservative 70% delivery factor accounting for convoy travel time
-            income += o.ProductionPerMinute.Wheat * (1.0 + o.Level * 0.25) * resourceSpeed * 0.70;
+            // ProductionPerMinute.Wheat already includes resourceSpeed and oasis level multiplier in Oases.cs!
+            // Apply conservative 70% delivery factor accounting for convoy travel time.
+            income += o.ProductionPerMinute.Wheat * 0.70;
         }
         return income;
     }
@@ -236,13 +248,20 @@ internal sealed class EconomyBrain
 
     private static int GetRoleAvailable(VillageEconomy village, UnitRole role)
     {
-        var training = village.Training;
-        for (var i = 0; i < training.Count; i++)
+        var total = 0;
+        foreach (var kv in village.RawGarrison)
         {
-            if (training[i].Unit.Role == role)
-                return village.RawGarrison.GetValueOrDefault(training[i].Unit.UnitId);
+            if (kv.Value <= 0) continue;
+            if (GameCatalog.Units.TryGetValue(kv.Key, out var def) && def.Role == role)
+                total += kv.Value;
         }
-        return 0;
+        return total;
+    }
+
+    private static int GetNativeWagonAvailable(VillageEconomy village)
+    {
+        var wagonTraining = FindTrainingByRole(village, UnitRole.Wagon);
+        return wagonTraining is not null ? village.RawGarrison.GetValueOrDefault(wagonTraining.Unit.UnitId) : 0;
     }
 
     private static UnitTraining? FindTrainingByRole(VillageEconomy village, UnitRole role)
@@ -287,6 +306,7 @@ internal sealed class EconomyBrain
 
         Span<(Building Item, double Score)> candidates = new (Building, double)[buildings.Count];
         var candidateCount = 0;
+        Building? damagedCoreRepair = null;
 
         for (var i = 0; i < buildings.Count; i++)
         {
@@ -294,19 +314,33 @@ internal sealed class EconomyBrain
             if (!village.CanUpgrade(b)) continue;
             if (village.GetEffectiveUpgradeCost(b) is not { } cost) continue;
 
-            // Preserve wheat floor unless urgently expanding an overflowing Warehouse
+            // Deterministic top priority: immediately repair any damaged core building at Level 0
+            if (b.Level == 0 && b.Type is BuildingType.MainHall or BuildingType.Warehouse or BuildingType.Barracks or BuildingType.Stable)
+            {
+                if (damagedCoreRepair is null || b.Type == BuildingType.MainHall)
+                    damagedCoreRepair = b;
+            }
+
+            // Preserve wheat floor unless urgently expanding an overflowing Warehouse or repairing a destroyed core building
             var isUrgentWarehouse = b.Type == BuildingType.Warehouse && maxFillRatio >= 0.80;
-            if (!isUrgentWarehouse && res.Wheat < cost.Wheat + wheatReserve) continue;
+            if (!isUrgentWarehouse && b.Level > 0 && res.Wheat < cost.Wheat + wheatReserve) continue;
 
             var score = ScoreBuilding(b, village, mainHallLevel, maxFillRatio, anyMilitaryCapped, in persProfile, in diffProfile, in tribeProfile, in counterHint, stage, in plan, threat, blackboard);
             if (score > 0.01)
                 candidates[candidateCount++] = (b, score);
         }
 
-        if (candidateCount == 0) return false;
+        if (candidateCount == 0 && damagedCoreRepair is null) return false;
 
-        if (!UtilityCurves.TrySelectWeightedTopK(candidates[..candidateCount], diffProfile.BuildingTopK, blackboard.Rng, out var chosen, out _, closenessRatio: diffProfile.TopKClosenessRatio))
+        Building chosen;
+        if (damagedCoreRepair is not null)
+        {
+            chosen = damagedCoreRepair;
+        }
+        else if (!UtilityCurves.TrySelectWeightedTopK(candidates[..candidateCount], diffProfile.BuildingTopK, blackboard.Rng, out chosen!, out _, closenessRatio: diffProfile.TopKClosenessRatio))
+        {
             return false;
+        }
 
         if (!commands.Execute(actorId, new(Guid.NewGuid(), CommandKind.Upgrade, chosen.QueueId)).Accepted)
             return false;
@@ -334,6 +368,15 @@ internal sealed class EconomyBrain
     {
         var level = b.Level;
         var isHard = diffProfile.Difficulty == BotDifficulty.Hard;
+
+        // Top priority: repair any damaged core building at Level 0 (e.g., conquered province after partial demolition)
+        if (level == 0)
+        {
+            if (b.Type is BuildingType.MainHall or BuildingType.Warehouse or BuildingType.Barracks or BuildingType.Stable)
+                return 0.99;
+            return 0.78;
+        }
+
         double score;
 
         switch (b.Type)
@@ -775,10 +818,10 @@ internal sealed class EconomyBrain
 
         if (wheatState == WheatBudgetState.Tight) return;
 
-        // 3. Governor for conquest (priority ahead of Catapults so bots prefer conquering rich provinces over razing them)
+        // 3. Governor for conquest: strictly require a defensive garrison (>= 25) and logistics (>= 2 wagons) regardless of match stage
         var maxGovernors = isHard || persProfile.Archetype == BotArchetype.Conqueror ? 3 : 2;
         if (maxGovernors > 0 && village.BuildingLevel(BuildingType.MainHall) >= 5
-            && (garrisonFighters >= 14 || stage != MatchStage.Foundation)
+            && garrisonFighters >= 25 && totalWagons >= 2
             && GetRoleAvailable(village, UnitRole.Governor) < maxGovernors)
         {
             TryTrainRole(UnitRole.Governor, 1);
@@ -885,18 +928,194 @@ internal sealed class EconomyBrain
         }
     }
 
+    private static void CancelOwnMarketOffers(
+        VillageEconomy village,
+        Guid actorId,
+        IWorldReadContext world,
+        BotCommandDispatcher dispatcher,
+        bool cancelAll)
+    {
+        var offers = world.MarketOffers;
+        var elapsed = world.ElapsedSeconds;
+        var vid = village.Village.Id;
+        for (var i = 0; i < offers.Count; i++)
+        {
+            var offer = offers[i];
+            if (offer.OwnerId != actorId || offer.VillageId != vid) continue;
+            if (cancelAll || elapsed - offer.CreatedAt >= 90.0)
+            {
+                dispatcher.CancelMarketOffer(actorId, offer.Id);
+                return;
+            }
+        }
+    }
+
+    private static bool IsCorridorCamped(Guid actorId, Position a, Position b, IWorldReadContext world)
+    {
+        var armies = world.Armies;
+        for (var i = 0; i < armies.Count; i++)
+        {
+            var enemy = armies[i];
+            if (enemy.Routing || enemy.CampRadius is null || world.AreAllied(actorId, enemy.OwnerId)) continue;
+            if (PointToSegmentDistance(enemy.Position, a, b) <= enemy.CampRadius.Value + 55.0)
+                return true;
+        }
+        return false;
+    }
+
+    private static bool HasActiveShipmentBetween(Guid sourceVillageId, Guid destVillageId, IWorldReadContext world)
+    {
+        var convoys = world.Convoys;
+        for (var i = 0; i < convoys.Count; i++)
+        {
+            var c = convoys[i];
+            if (c.Kind == ConvoyKind.Shipment && !c.Returning
+                && c.SourceVillageId == sourceVillageId && c.TargetVillageId == destVillageId)
+                return true;
+        }
+        return false;
+    }
+
+    private static int CountOwnActiveTradeConvoys(Guid actorId, IWorldReadContext world)
+    {
+        var count = 0;
+        var convoys = world.Convoys;
+        for (var i = 0; i < convoys.Count; i++)
+            if (convoys[i].Kind == ConvoyKind.Trade && convoys[i].OwnerId == actorId) count++;
+        return count;
+    }
+
+    private static bool IsOpposingTeam(Guid actorId, Guid otherId, IWorldReadContext world)
+    {
+        if (world.AreAllied(actorId, otherId)) return false;
+        if (world.Players.TryGetValue(actorId, out var me) && world.Players.TryGetValue(otherId, out var other))
+        {
+            if (me.Team > 0 || other.Team > 0)
+                return me.Team != other.Team;
+        }
+        return false;
+    }
+
+    private static void TryInterVillageAndAlliedShipments(
+        VillageEconomy source,
+        Guid actorId,
+        WheatBudgetState wheatState,
+        IWorldReadContext world,
+        BotCommandDispatcher dispatcher,
+        WorldIntelCache cache,
+        BotBlackboard blackboard)
+    {
+        var nativeWagons = GetNativeWagonAvailable(source);
+        if (nativeWagons < 2) return;
+
+        var wagonTraining = FindTrainingByRole(source, UnitRole.Wagon);
+        if (wagonTraining is null) return;
+        var wagonStats = wagonTraining.Unit.Stats;
+        var provisionsPerWagon = Math.Ceiling(wagonStats.WheatUpkeep / 60.0 * (2.0 * Math.Sqrt(2.0) * (LogisticsWorld.MapMaximum - LogisticsWorld.MapMinimum) / Math.Max(1.0, wagonStats.Speed) + 60.0));
+        var netCarryPerWagon = Math.Max(100.0, wagonStats.CarryCapacity - provisionsPerWagon);
+
+        var res = source.Resources;
+        var cap = Math.Max(1.0, source.Capacity);
+        var maxFill = Math.Max(Math.Max(res.Wood, res.Iron), Math.Max(res.Stone, res.Wheat)) / cap;
+        if (maxFill <= 0.65) return;
+
+        // 1. Priority: Bootstrap own newly conquered or resource-starved sister village
+        VillageEconomy? target = null;
+        var isOwnTarget = false;
+        var bestNeedScore = 0.0;
+
+        foreach (var v in world.Villages.Values)
+        {
+            if (v == source || v.Ruined || v.Besieged || v.Relocating || v.Village.OwnerId != actorId) continue;
+            if (HasActiveShipmentBetween(source.Village.Id, v.Village.Id, world)) continue;
+            if (IsCorridorCamped(actorId, source.Village.Position, v.Village.Position, world)) continue;
+
+            var dCap = Math.Max(1.0, v.Capacity);
+            var minFill = Math.Min(Math.Min(v.Resources.Wood, v.Resources.Iron), Math.Min(v.Resources.Stone, v.Resources.Wheat)) / dCap;
+            var avgFill = v.Resources.Total / (4.0 * dCap);
+            var lowGarrison = CountGarrisonFighters(v) < 25;
+            var wheatDeficit = v.FoodShortage || v.Resources.Wheat < Math.Max(400L, (long)(dCap * 0.22));
+            if (minFill >= 0.25 && avgFill >= 0.30 && !wheatDeficit && !(lowGarrison && avgFill < 0.45)) continue;
+
+            var needScore = (wheatDeficit ? 1.0 : 0.0) + (1.0 - avgFill) + (lowGarrison ? 0.5 : 0.0);
+            if (needScore > bestNeedScore)
+            {
+                bestNeedScore = needScore;
+                target = v;
+                isOwnTarget = true;
+            }
+        }
+
+        // 2. Secondary: Send economic aid to a struggling ally (bot or human ally) when we have strong surplus
+        if (target is null && maxFill > 0.70 && wheatState == WheatBudgetState.Healthy)
+        {
+            var allyCand = cache.Coalition.FindAlliedAidTarget(actorId, source, world);
+            var minWagonsForAlly = allyCand is { IsWheatCrisis: true } ? 2 : 3;
+            if (allyCand is { } cand
+                && nativeWagons >= minWagonsForAlly
+                && !HasActiveShipmentBetween(source.Village.Id, cand.TargetVillage.Village.Id, world)
+                && !IsCorridorCamped(actorId, source.Village.Position, cand.TargetVillage.Village.Position, world))
+            {
+                target = cand.TargetVillage;
+                isOwnTarget = false;
+            }
+        }
+
+        if (target is null) return;
+
+        // Reserve at least 1 wagon at home (2 when aiding an ally) and keep sender's own floors safe
+        var usableWagons = Math.Max(1, Math.Min(isOwnTarget ? 2 : 1, nativeWagons - (isOwnTarget ? 1 : 2)));
+        var maxCargo = (long)Math.Floor(usableWagons * netCarryPerWagon * 0.92);
+        var keepFloor = (long)(cap * (isOwnTarget ? 0.40 : 0.50));
+        var keepWheat = Math.Max((long)(cap * 0.45), 600L) + 250L;
+        var destCap = target.Capacity;
+
+        long PickAmount(long srcHave, long srcKeep, long dstHave, long dstCap)
+        {
+            var surplus = Math.Max(0L, srcHave - srcKeep);
+            var room = Math.Max(0L, (long)(dstCap * 0.75) - dstHave);
+            return Math.Min((long)(surplus * 0.55), room);
+        }
+
+        var sendWood = PickAmount(res.Wood, keepFloor, target.Resources.Wood, destCap);
+        var sendIron = PickAmount(res.Iron, keepFloor, target.Resources.Iron, destCap);
+        var sendStone = PickAmount(res.Stone, keepFloor, target.Resources.Stone, destCap);
+        var sendWheat = PickAmount(res.Wheat, keepWheat, target.Resources.Wheat, destCap);
+
+        var total = sendWood + sendIron + sendStone + sendWheat;
+        if (total > maxCargo && total > 0)
+        {
+            var scale = maxCargo / (double)total;
+            sendWood = (long)(sendWood * scale);
+            sendIron = (long)(sendIron * scale);
+            sendStone = (long)(sendStone * scale);
+            sendWheat = (long)(sendWheat * scale);
+            total = sendWood + sendIron + sendStone + sendWheat;
+        }
+
+        if (total < 350) return;
+
+        var shipment = new Resources(sendWood, sendIron, sendStone, sendWheat);
+        if (dispatcher.SendResources(actorId, source.Village.Id, target.Village.Id, shipment).Accepted)
+        {
+            blackboard.VillageNextShipmentAt[source.Village.Id] = world.ElapsedSeconds + (isOwnTarget ? 18.0 : 30.0);
+        }
+    }
+
     private static void TryOverflowMarketSwap(
         VillageEconomy village,
         Guid actorId,
         IWorldReadContext world,
+        BotCommandDispatcher dispatcher,
         IGameCommands commands,
         double elapsed,
         BotBlackboard blackboard)
     {
         var res = village.Resources;
         var cap = village.Capacity;
+        var postThreshold = (long)(cap * 0.75);
         var overflowThreshold = (long)(cap * 0.90);
-        var bottleneckThreshold = (long)(cap * 0.35);
+        var bottleneckThreshold = (long)(cap * 0.42);
 
         ResourceType? overType = null;
         var overVal = 0L;
@@ -905,7 +1124,7 @@ internal sealed class EconomyBrain
 
         void Check(ResourceType t, long v)
         {
-            if (v >= overflowThreshold && v > overVal) { overType = t; overVal = v; }
+            if (v >= postThreshold && v > overVal) { overType = t; overVal = v; }
             if (v <= bottleneckThreshold && v < lowVal) { lowType = t; lowVal = v; }
         }
 
@@ -916,32 +1135,84 @@ internal sealed class EconomyBrain
 
         if (overType is not { } src || lowType is not { } dst || src == dst) return;
 
-        // First check open MarketOffers for a better-than-2:1 trade from a non-hostile/favorable seller
-        var offers = world.MarketOffers;
-        for (var i = 0; i < offers.Count; i++)
-        {
-            var offer = offers[i];
-            if (offer.OwnerId == actorId) continue;
-            if (offer.OfferResource != dst || offer.AskResource != src) continue;
-            if (offer.AskAmount <= 0 || offer.OfferAmount <= 0) continue;
-            // Only accept if exchange ratio is meaningfully better than the 2:1 NPC swap (<= 1.65:1)
-            if (offer.AskAmount > offer.OfferAmount * 1.65) continue;
-            if (src == ResourceType.Wheat && res.Wheat - offer.AskAmount < Math.Max(600L, cap / 3)) continue;
-            var haveSrc = src switch
-            {
-                ResourceType.Wood => res.Wood,
-                ResourceType.Iron => res.Iron,
-                ResourceType.Stone => res.Stone,
-                _ => res.Wheat
-            };
-            if (haveSrc < offer.AskAmount + 200) continue;
+        var nativeWagons = GetNativeWagonAvailable(village);
+        var activeTrades = CountOwnActiveTradeConvoys(actorId, world);
 
-            if (commands.Execute(actorId, new(Guid.NewGuid(), CommandKind.AcceptMarketOffer, offer.Id, DestinationId: village.Village.Id)).Accepted)
+        // 1. First check open MarketOffers for a favorable safe trade (prefer allies, NEVER trade with opposing team!)
+        if (nativeWagons >= 1 && activeTrades < 3)
+        {
+            var offers = world.MarketOffers;
+            MarketOffer? bestOffer = null;
+            var bestOfferScore = double.NegativeInfinity;
+
+            for (var i = 0; i < offers.Count; i++)
+            {
+                var offer = offers[i];
+                if (offer.OwnerId == actorId) continue;
+                if (IsOpposingTeam(actorId, offer.OwnerId, world)) continue;
+                if (offer.OfferResource != dst || offer.AskResource != src) continue;
+                if (offer.AskAmount <= 0 || offer.OfferAmount <= 0) continue;
+                var ratio = offer.AskAmount / (double)offer.OfferAmount;
+                if (ratio > 1.65) continue;
+                if (src == ResourceType.Wheat && res.Wheat - offer.AskAmount < Math.Max(600L, cap / 3)) continue;
+
+                var haveSrc = src switch
+                {
+                    ResourceType.Wood => res.Wood,
+                    ResourceType.Iron => res.Iron,
+                    ResourceType.Stone => res.Stone,
+                    _ => res.Wheat
+                };
+                if (haveSrc < offer.AskAmount + 200) continue;
+
+                var isAllied = world.AreAllied(actorId, offer.OwnerId);
+                var offerScore = (2.0 - ratio) + (isAllied ? 0.50 : 0.0);
+                if (offerScore > bestOfferScore)
+                {
+                    bestOfferScore = offerScore;
+                    bestOffer = offer;
+                }
+            }
+
+            if (bestOffer is not null
+                && dispatcher.AcceptMarketOffer(actorId, village.Village.Id, bestOffer.Id).Accepted)
             {
                 blackboard.VillageNextMarketSwapAt[village.Village.Id] = elapsed + 12.0;
                 return;
             }
         }
+
+        // 2. Post a fair open market offer (1:1 to 1.25:1) when storage is filling up (>= 75%) instead of burning 2:1 immediately
+        if (elapsed >= blackboard.GetNextMarketPostAt(village.Village.Id)
+            && nativeWagons >= 3 && activeTrades < 3)
+        {
+            var ownOffersHere = 0;
+            for (var i = 0; i < world.MarketOffers.Count; i++)
+                if (world.MarketOffers[i].VillageId == village.Village.Id) ownOffersHere++;
+
+            var maxLocalOffers = Math.Min(2, village.BuildingLevel(BuildingType.Market));
+            if (ownOffersHere < maxLocalOffers)
+            {
+                var spareForPost = overVal - (long)(cap * 0.50);
+                if (src == ResourceType.Wheat)
+                    spareForPost = Math.Min(spareForPost, res.Wheat - Math.Max(700L, cap / 2));
+
+                var offerAmt = Math.Clamp(spareForPost, 0L, 2200L);
+                if (offerAmt >= 1200L)
+                {
+                    var askAmt = Math.Max(1000L, (long)Math.Round(offerAmt * 0.90)); // ~1.11:1 fair ratio (inside 1:1..1.25:1)
+                    if (dispatcher.PostMarketOffer(actorId, village.Village.Id, src, offerAmt, dst, askAmt).Accepted)
+                    {
+                        blackboard.VillageNextMarketPostAt[village.Village.Id] = elapsed + 28.0;
+                        blackboard.VillageNextMarketSwapAt[village.Village.Id] = elapsed + 10.0;
+                        return;
+                    }
+                }
+            }
+        }
+
+        // 3. Fallback 2:1 instant swap ONLY when truly overflowing (>= 90% capacity)
+        if (overVal < overflowThreshold || lowVal > (long)(cap * 0.35)) return;
 
         var spare = overVal - (long)(cap * 0.65);
         var room = (long)(cap * 0.65) - lowVal;
@@ -1089,24 +1360,27 @@ internal sealed class EconomyBrain
         var remainingUpkeep = upkeepToCut;
         var maxAllowedCut = Math.Max(10, garrisonFighters - 60);
 
-        // Trim highest-upkeep/lowest-utility surplus stacks first (never wagons)
+        // Trim highest-upkeep/lowest-utility surplus stacks first across ALL tribes in RawGarrison (never wagons)
         ReadOnlySpan<UnitRole> trimOrder = [UnitRole.Ram, UnitRole.Catapult, UnitRole.Infantry, UnitRole.LightCavalry, UnitRole.Cavalry, UnitRole.Spearman, UnitRole.Swordsman, UnitRole.HeavyCavalry];
         for (var i = 0; i < trimOrder.Length && remainingUpkeep > 0 && maxAllowedCut > 0; i++)
         {
-            var t = FindTrainingByRole(village, trimOrder[i]);
-            if (t is null) continue;
-            var avail = village.RawGarrison.GetValueOrDefault(t.Unit.UnitId);
-            if (trimOrder[i] is UnitRole.Ram or UnitRole.Catapult) avail = Math.Max(0, avail - 2);
-            if (avail <= 0) continue;
-
-            var unitUpkeep = Math.Max(0.5, t.Unit.Stats.WheatUpkeep);
-            var wanted = (int)Math.Ceiling(remainingUpkeep / unitUpkeep);
-            var count = Math.Min(avail, Math.Min(wanted, maxAllowedCut));
-            if (count > 0)
+            var role = trimOrder[i];
+            foreach (var kv in village.RawGarrison)
             {
-                cutFormation[t.Unit.UnitId] = count;
-                remainingUpkeep -= count * unitUpkeep;
-                maxAllowedCut -= count;
+                if (remainingUpkeep <= 0 || maxAllowedCut <= 0) break;
+                if (kv.Value <= 0 || !GameCatalog.Units.TryGetValue(kv.Key, out var def) || def.Role != role) continue;
+                var avail = role is UnitRole.Ram or UnitRole.Catapult ? Math.Max(0, kv.Value - 2) : kv.Value;
+                if (avail <= 0) continue;
+
+                var unitUpkeep = Math.Max(0.5, def.Stats.WheatUpkeep);
+                var wanted = (int)Math.Ceiling(remainingUpkeep / unitUpkeep);
+                var count = Math.Min(avail, Math.Min(wanted, maxAllowedCut));
+                if (count > 0)
+                {
+                    cutFormation[kv.Key] = count;
+                    remainingUpkeep -= count * unitUpkeep;
+                    maxAllowedCut -= count;
+                }
             }
         }
 

@@ -206,12 +206,46 @@ internal readonly struct BotCommandDispatcher(IGameCommands commands)
             Kind: CommandKind.CollectOasis,
             TargetId: oasisId));
 
-    public CommandResult AcceptMarketOffer(Guid actorId, Guid offerId, Guid? destinationVillageId = null) =>
+    public CommandResult PostMarketOffer(
+        Guid actorId,
+        Guid villageId,
+        ResourceType offerResource,
+        long offerAmount,
+        ResourceType askResource,
+        long askAmount) =>
+        commands.Execute(actorId, new GameCommand(
+            RequestId: Guid.NewGuid(),
+            Kind: CommandKind.PostMarketOffer,
+            TargetId: villageId,
+            OfferResource: offerResource,
+            OfferAmount: offerAmount,
+            AskResource: askResource,
+            AskAmount: askAmount));
+
+    public CommandResult CancelMarketOffer(Guid actorId, Guid offerId) =>
+        commands.Execute(actorId, new GameCommand(
+            RequestId: Guid.NewGuid(),
+            Kind: CommandKind.CancelMarketOffer,
+            TargetId: offerId));
+
+    public CommandResult AcceptMarketOffer(Guid actorId, Guid buyerVillageId, Guid offerId) =>
         commands.Execute(actorId, new GameCommand(
             RequestId: Guid.NewGuid(),
             Kind: CommandKind.AcceptMarketOffer,
-            TargetId: offerId,
-            DestinationId: destinationVillageId));
+            TargetId: buyerVillageId,
+            DestinationId: offerId));
+
+    public CommandResult SendResources(
+        Guid actorId,
+        Guid sourceVillageId,
+        Guid destinationVillageId,
+        Resources shipment) =>
+        commands.Execute(actorId, new GameCommand(
+            RequestId: Guid.NewGuid(),
+            Kind: CommandKind.SendResources,
+            TargetId: sourceVillageId,
+            DestinationId: destinationVillageId,
+            Shipment: shipment));
 
     public CommandResult DispatchAndAttack(
         Guid actorId,

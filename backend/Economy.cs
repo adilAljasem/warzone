@@ -50,7 +50,9 @@ public abstract class UpgradeableTarget : IUpgradable
     public Guid QueueId { get; } = Guid.NewGuid();
     public int Level { get; private set; } = 1;
     public int MaxLevel => upgrades.Count + 1;
-    public UpgradeStep? NextUpgrade => Level > 0 && Level < MaxLevel ? upgrades[Level - 1] : null;
+    public UpgradeStep? NextUpgrade => Level == 0 && upgrades.Count > 0
+        ? new UpgradeStep(1, upgrades[0].Cost.Fraction(0.5))
+        : Level > 0 && Level < MaxLevel ? upgrades[Level - 1] : null;
 
     protected UpgradeableTarget(IEnumerable<UpgradeStep> upgrades)
     {
@@ -280,6 +282,7 @@ public sealed class VillageEconomy
     private Resources TrainingCost(UnitTraining target, int count) => Scale(target.Unit.TrainingCost, bonuses.TrainingCostMultiplier * count);
     private Resources? EffectiveUpgradeCost(UpgradeableTarget target)
     {
+        if (Ruined) return null;
         if (target.NextUpgrade is not { } step) return null;
         var multiplier = (target is Building ? bonuses.BuildingCostMultiplier : 1.0) * BotBuildCostMultiplier;
         return multiplier < 1.0 ? Scale(step.Cost, multiplier) : step.Cost;

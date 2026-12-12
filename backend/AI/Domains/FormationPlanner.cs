@@ -172,14 +172,77 @@ internal static class FormationPlanner
         return advanceMap;
     }
 
+    /// <summary>
+    /// Computes a security detachment to Reinforce/Guard a newly conquered village while keeping
+    /// the main conquering army free to continue offensive operations (both sides keep carry > 0).
+    /// </summary>
+    public static Dictionary<string, int>? PlanDetachForVillageGuard(Army army, int desiredGuardFighters)
+    {
+        var totalFighters = 0;
+        for (var i = 0; i < army.Troops.Count; i++)
+        {
+            var role = army.Troops[i].Unit.Definition.Role;
+            if (role is not (UnitRole.Wagon or UnitRole.Governor))
+                totalFighters += army.Troops[i].Count;
+        }
+        if (totalFighters < desiredGuardFighters + 18) return null;
+
+        var guardRemaining = desiredGuardFighters;
+        var guardMap = new Dictionary<string, int>();
+
+        // Prefer assigning defensive foot/infantry to hold the new village while keeping faster/heavy assault units moving
+        for (var pass = 0; pass < 2 && guardRemaining > 0; pass++)
+        {
+            for (var i = 0; i < army.Troops.Count && guardRemaining > 0; i++)
+            {
+                var stack = army.Troops[i];
+                var role = stack.Unit.Definition.Role;
+                if (role is UnitRole.Wagon or UnitRole.Governor or UnitRole.Catapult or UnitRole.Ram or UnitRole.Scout) continue;
+
+                var isDefensiveRole = role is UnitRole.Spearman or UnitRole.Infantry;
+                if ((pass == 0 && !isDefensiveRole) || (pass == 1 && isDefensiveRole)) continue;
+
+                var already = guardMap.GetValueOrDefault(stack.Unit.UnitId);
+                var avail = stack.Count - already;
+                if (avail <= 0) continue;
+
+                var take = Math.Min(avail, guardRemaining);
+                guardMap[stack.Unit.UnitId] = already + take;
+                guardRemaining -= take;
+            }
+        }
+
+        if (guardMap.Count == 0) return null;
+
+        var guardCarry = 0.0;
+        var remCarry = 0.0;
+        for (var i = 0; i < army.Troops.Count; i++)
+        {
+            var stack = army.Troops[i];
+            var taken = guardMap.GetValueOrDefault(stack.Unit.UnitId);
+            var rem = stack.Count - taken;
+            guardCarry += taken * (double)stack.Unit.CarryCapacity;
+            remCarry += rem * (double)stack.Unit.CarryCapacity;
+        }
+
+        if (guardCarry <= 0 || remCarry <= 0) return null;
+        return guardMap;
+    }
+
     private static PlannedFormation? PlanScoutFormation(VillageEconomy home, Position destination, int desiredCount)
     {
-        var scoutId = TryUnitId(home, UnitRole.Scout);
-        if (scoutId is null) return null;
-        var count = Math.Min(desiredCount, home.RawGarrison.GetValueOrDefault(scoutId));
-        if (count <= 0) return null;
+        var form = new Dictionary<string, int>();
+        var remaining = desiredCount;
+        foreach (var kv in home.RawGarrison)
+        {
+            if (remaining <= 0) break;
+            if (kv.Value <= 0 || !GameCatalog.Units.TryGetValue(kv.Key, out var def) || def.Role != UnitRole.Scout) continue;
+            var take = Math.Min(remaining, kv.Value);
+            form[kv.Key] = take;
+            remaining -= take;
+        }
+        if (form.Count == 0) return null;
 
-        var form = new Dictionary<string, int> { [scoutId] = count };
         return FinalizeWithSupply(home, destination, form, FormationPurpose.Scout, home.BuildingLevel(BuildingType.Smithy));
     }
 
@@ -196,14 +259,19 @@ internal static class FormationPlanner
 
         for (var i = 0; i < roleOrder.Length && remaining > 0; i++)
         {
-            var id = TryUnitId(home, roleOrder[i]);
-            if (id is null) continue;
-            var avail = home.RawGarrison.GetValueOrDefault(id);
-            var take = Math.Min(remaining, avail);
-            if (take > 0)
+            var targetRole = roleOrder[i];
+            foreach (var kv in home.RawGarrison)
             {
-                form[id] = take;
-                remaining -= take;
+                if (remaining <= 0) break;
+                if (kv.Value <= 0 || !GameCatalog.Units.TryGetValue(kv.Key, out var def) || def.Role != targetRole) continue;
+                var already = form.GetValueOrDefault(kv.Key);
+                var avail = kv.Value - already;
+                var take = Math.Min(remaining, avail);
+                if (take > 0)
+                {
+                    form[kv.Key] = already + take;
+                    remaining -= take;
+                }
             }
         }
 
@@ -212,33 +280,35 @@ internal static class FormationPlanner
         if (includeSiege)
         {
             var maxEngines = difficulty == BotDifficulty.Hard ? 8 : 3;
-            var ramId = TryUnitId(home, UnitRole.Ram);
-            if (ramId is not null)
-            {
-                var rams = Math.Min(maxEngines, home.RawGarrison.GetValueOrDefault(ramId));
-                if (rams > 0) form[ramId] = rams;
-            }
-            var catId = TryUnitId(home, UnitRole.Catapult);
-            if (catId is not null)
-            {
-                var cats = Math.Min(maxEngines, home.RawGarrison.GetValueOrDefault(catId));
-                if (cats > 0) form[catId] = cats;
-            }
+            TakeRoleAcrossTribes(home, form, UnitRole.Ram, maxEngines);
+            TakeRoleAcrossTribes(home, form, UnitRole.Catapult, maxEngines);
         }
 
         if (includeGovernor)
         {
             // Bring up to 3 Governors (max persuasion cap in CityObjectives.cs: 5 * Math.Min(3, govs) = -15 loyalty/round = 35s conquest!)
             // and never drag slow 6.75-speed Catapults into a Conquest army that wants to capture the village intact.
-            var govId = TryUnitId(home, UnitRole.Governor);
-            if (govId is not null)
-            {
-                var govs = Math.Min(3, home.RawGarrison.GetValueOrDefault(govId));
-                if (govs > 0) form[govId] = govs;
-            }
+            TakeRoleAcrossTribes(home, form, UnitRole.Governor, 3);
         }
 
         return form;
+    }
+
+    private static void TakeRoleAcrossTribes(VillageEconomy home, Dictionary<string, int> form, UnitRole role, int maxCount)
+    {
+        var remaining = maxCount;
+        foreach (var kv in home.RawGarrison)
+        {
+            if (remaining <= 0) break;
+            if (kv.Value <= 0 || !GameCatalog.Units.TryGetValue(kv.Key, out var def) || def.Role != role) continue;
+            var already = form.GetValueOrDefault(kv.Key);
+            var take = Math.Min(remaining, kv.Value - already);
+            if (take > 0)
+            {
+                form[kv.Key] = already + take;
+                remaining -= take;
+            }
+        }
     }
 
     private static PlannedFormation? FinalizeWithSupply(
@@ -248,8 +318,7 @@ internal static class FormationPlanner
         FormationPurpose purpose,
         int smithyLevel)
     {
-        var wagonId = TryUnitId(home, UnitRole.Wagon);
-        var availWagons = wagonId is not null ? home.RawGarrison.GetValueOrDefault(wagonId) : 0;
+        var availWagons = GetRoleAvailable(home, UnitRole.Wagon);
 
         ComputeLogistics(home.Village.Position, destination, formation, out var tripSeconds, out var requiredWheat, out var carry);
 
@@ -257,24 +326,47 @@ internal static class FormationPlanner
         var isSpeedCritical = purpose is FormationPurpose.FastRaid or FormationPurpose.Intercept or FormationPurpose.Scout;
         var shouldProactivelyAddWagon = !isSpeedCritical && availWagons > 0 && (tripSeconds > 35.0 || purpose is FormationPurpose.Siege or FormationPurpose.Conquest or FormationPurpose.Raze or FormationPurpose.CastleAssault);
 
-        if (wagonId is not null && availWagons > 0)
+        if (availWagons > 0)
         {
             var totalUnits = 0;
             foreach (var v in formation.Values) totalUnits += v;
             // Reserve 2 wagons at home for automatic loot-pickup, field resupply, and oasis convoys whenever possible
             var spareWagonsForField = availWagons > 2 ? availWagons - 2 : 0;
             var maxWagons = Math.Min(availWagons, Math.Clamp((totalUnits + 49) / 50, 4, 40));
+            var wagonsAdded = 0;
+
+            bool TryAddWagons(int countToAdd)
+            {
+                var addedAny = false;
+                var rem = countToAdd;
+                foreach (var kv in home.RawGarrison)
+                {
+                    if (rem <= 0) break;
+                    if (kv.Value <= 0 || !GameCatalog.Units.TryGetValue(kv.Key, out var def) || def.Role != UnitRole.Wagon) continue;
+                    var already = formation.GetValueOrDefault(kv.Key);
+                    var take = Math.Min(rem, kv.Value - already);
+                    if (take > 0)
+                    {
+                        formation[kv.Key] = already + take;
+                        rem -= take;
+                        wagonsAdded += take;
+                        addedAny = true;
+                    }
+                }
+                return addedAny;
+            }
 
             if (shouldProactivelyAddWagon && spareWagonsForField > 0)
             {
-                formation[wagonId] = Math.Clamp((totalUnits + 24) / 25, 1, Math.Min(3, Math.Min(spareWagonsForField, maxWagons)));
-                ComputeLogistics(home.Village.Position, destination, formation, out tripSeconds, out requiredWheat, out carry);
+                var proactiveCount = Math.Clamp((totalUnits + 24) / 25, 1, Math.Min(3, Math.Min(spareWagonsForField, maxWagons)));
+                if (TryAddWagons(proactiveCount))
+                    ComputeLogistics(home.Village.Position, destination, formation, out tripSeconds, out requiredWheat, out carry);
             }
 
-            while (requiredWheat > carry && formation.GetValueOrDefault(wagonId) < maxWagons)
+            while (requiredWheat > carry && wagonsAdded < maxWagons)
             {
                 if (purpose == FormationPurpose.Scout) break;
-                formation[wagonId] = formation.GetValueOrDefault(wagonId) + 1;
+                if (!TryAddWagons(1)) break;
                 ComputeLogistics(home.Village.Position, destination, formation, out tripSeconds, out requiredWheat, out carry);
             }
         }
@@ -321,17 +413,15 @@ internal static class FormationPlanner
         return sum;
     }
 
-    private static int GetRoleAvailable(VillageEconomy home, UnitRole role)
+    public static int GetRoleAvailable(VillageEconomy home, UnitRole role)
     {
-        var id = TryUnitId(home, role);
-        return id is not null ? home.RawGarrison.GetValueOrDefault(id) : 0;
-    }
-
-    private static string? TryUnitId(VillageEconomy home, UnitRole role)
-    {
-        var trainings = home.Training;
-        for (var i = 0; i < trainings.Count; i++)
-            if (trainings[i].Unit.Role == role) return trainings[i].Unit.UnitId;
-        return null;
+        var total = 0;
+        foreach (var kv in home.RawGarrison)
+        {
+            if (kv.Value <= 0) continue;
+            if (GameCatalog.Units.TryGetValue(kv.Key, out var def) && def.Role == role)
+                total += kv.Value;
+        }
+        return total;
     }
 }

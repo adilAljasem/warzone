@@ -1,12 +1,13 @@
 using Warzone;
 using Warzone.AI.Adapters;
+using Warzone.AI.Core;
 
 namespace Warzone.AI.Spatial;
 
 /// <summary>
 /// Shared per-room intelligence cache refreshed at most once every 0.5 seconds regardless
 /// of how many bots act in the same room. Precomputes ForceProfiles, per-village field wheat
-/// upkeep, army/oasis counts, and the spatial NodeThreatMap using reusable buffers.
+/// upkeep, army/oasis counts, the spatial NodeThreatMap, and CoalitionBlackboard using reusable buffers.
 /// </summary>
 internal sealed class WorldIntelCache
 {
@@ -22,6 +23,7 @@ internal sealed class WorldIntelCache
     private bool initialized;
 
     public NodeThreatMap ThreatMap { get; } = new();
+    public CoalitionBlackboard Coalition { get; } = new();
     public double LastUpdatedAt => lastUpdatedAt;
     public int RefreshCount { get; private set; }
 
@@ -42,6 +44,18 @@ internal sealed class WorldIntelCache
 
     public ForceProfile GetArmyProfile(Guid armyId) =>
         armyProfiles.TryGetValue(armyId, out var profile) ? profile : ForceProfile.Empty;
+
+    public ForceProfile GetOrComputeArmyProfile(Army army, IWorldReadContext world)
+    {
+        if (armyProfiles.TryGetValue(army.Id, out var profile))
+            return profile;
+        var smithyLevel = world.Villages.TryGetValue(army.HomeVillageId, out var home)
+            ? home.BuildingLevel(BuildingType.Smithy)
+            : 1;
+        profile = CombatEstimator.FromArmy(army, smithyLevel);
+        armyProfiles[army.Id] = profile;
+        return profile;
+    }
 
     public ForceProfile GetVillageGarrisonProfile(Guid villageId) =>
         villageGarrisonProfiles.TryGetValue(villageId, out var profile) ? profile : ForceProfile.Empty;
@@ -120,6 +134,9 @@ internal sealed class WorldIntelCache
 
         // 5. Spatial nodes and active corridors
         ThreatMap.Rebuild(world, this);
+
+        // 6. Coalition blackboard (allied battle support, shared focus target, Crown Keep roles)
+        Coalition.Rebuild(world, this);
 
         lastUpdatedAt = world.ElapsedSeconds;
         initialized = true;

@@ -20,6 +20,59 @@ internal readonly record struct SiteDefenseEstimate(
 /// </summary>
 internal static class BotPerceptionView
 {
+    /// <summary>
+    /// Fair live-vision check: returns true only when an owned or allied village/non-retreating army
+    /// directly observes the area and zero visible non-hidden hostile forces are present nearby.
+    /// Never reads enemy RawGarrison or hidden Guarding armies.
+    /// </summary>
+    public static bool IsLocationObservedClear(
+        Guid actorId,
+        Position position,
+        double checkRadius,
+        IWorldReadContext world)
+    {
+        var hasFriendlyVision = false;
+        foreach (var v in world.Villages.Values)
+        {
+            if (v.Ruined) continue;
+            if ((v.Village.OwnerId == actorId || world.AreAllied(actorId, v.Village.OwnerId))
+                && LogisticsWorld.Distance(v.Village.Position, position) <= 320.0)
+            {
+                hasFriendlyVision = true;
+                break;
+            }
+        }
+
+        var armies = world.Armies;
+        if (!hasFriendlyVision)
+        {
+            for (var i = 0; i < armies.Count; i++)
+            {
+                var a = armies[i];
+                if (a.Routing || a.Order == "Returning") continue;
+                if ((a.OwnerId == actorId || world.AreAllied(actorId, a.OwnerId))
+                    && LogisticsWorld.Distance(a.Position, position) <= 240.0)
+                {
+                    hasFriendlyVision = true;
+                    break;
+                }
+            }
+        }
+
+        if (!hasFriendlyVision) return false;
+
+        for (var i = 0; i < armies.Count; i++)
+        {
+            var enemy = armies[i];
+            if (enemy.Routing || enemy.OwnerId == actorId || world.AreAllied(actorId, enemy.OwnerId)) continue;
+            if (enemy.Order == "Guarding" && enemy.DefendingSiteId is not null) continue; // Fair Fog-of-War: never peek hidden guards
+            if (LogisticsWorld.Distance(enemy.Position, position) <= checkRadius)
+                return false;
+        }
+
+        return true;
+    }
+
     public static bool TryGetSharedScoutedSite(Guid actorId, Guid siteId, IWorldReadContext world, out ScoutedSiteIntel? bestIntel)
     {
         bestIntel = null;
@@ -151,8 +204,10 @@ internal static class BotPerceptionView
         var mountedShare = memory.GetEnemy(oasis.OwnerId.Value)?.ObservedMountedRatio ?? 0.25;
         var estProfile = SynthesizeTribeForce(ownerTribe, estGuards, mountedShare, 2);
 
-        // If we previously fought & lost at this oasis, respect the observed enemy force power so we don't trickle small squads again!
-        var observedDangerPower = memory.GetObservedDangerPower(oasis.Position);
+        // If we previously fought & lost at this oasis, respect the observed enemy force power
+        // UNLESS our/allied forces currently have direct live vision of the oasis with no visible hostiles.
+        var observedClear = IsLocationObservedClear(actorId, oasis.Position, 220.0, world);
+        var observedDangerPower = observedClear ? 0.0 : memory.GetObservedDangerPower(oasis.Position);
         if (observedDangerPower > estProfile.EffectiveCombatPower && estProfile.EffectiveCombatPower > 1.0)
         {
             var scale = Math.Clamp(observedDangerPower / estProfile.EffectiveCombatPower, 1.0, 5.0);
