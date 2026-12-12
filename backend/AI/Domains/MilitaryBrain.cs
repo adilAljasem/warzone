@@ -136,20 +136,4 @@ internal sealed class MilitaryBrain
 
         blackboard.MilitaryDecisionCount++;
     }
-
-    // Backwards-compatible internal forwarding helpers for tests & callers
-    internal static bool IsLockedCastleHolder(Army army, Guid actorId, IWorldReadContext world) =>
-        MilitaryHelpers.IsLockedCastleHolder(army, actorId, world);
-
-    internal static ForceProfile EstimateVisibleCorridorInterceptor(
-        Guid actorId, Position origin, Position target, Guid? targetEntityId, IWorldReadContext world, WorldIntelCache cache) =>
-        MilitaryHelpers.EstimateVisibleCorridorInterceptor(actorId, origin, target, targetEntityId, world, cache);
-
-    internal static bool EvaluateBattleAssistViability(
-        in ForceProfile reinforcingForce, double travelDistance, double travelSpeed, MilitaryTask task, in DifficultyProfile diffProfile, out double winConfidence) =>
-        MilitaryHelpers.EvaluateBattleAssistViability(in reinforcingForce, travelDistance, travelSpeed, task, in diffProfile, out winConfidence);
-
-    internal static bool CanCatchMovingTarget(
-        Position pursuerPos, double pursuerSpeed, Position targetPos, Position targetDest, double targetSpeed) =>
-        MilitaryHelpers.CanCatchMovingTarget(pursuerPos, pursuerSpeed, targetPos, targetDest, targetSpeed);
 }

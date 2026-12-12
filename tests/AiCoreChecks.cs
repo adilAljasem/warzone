@@ -686,7 +686,8 @@ internal static class AiCoreChecks
                 var commentPos = line.IndexOf("//", StringComparison.Ordinal);
                 var code = commentPos >= 0 ? line[..commentPos] : line;
 
-                // Gate 1: Single Command Authority — ONLY ArmyCommandGate.cs may emit army commands!
+                // Gate 1: Single Command Authority — ONLY ArmyCommandGate.cs may emit army commands,
+                // and NO file in Domains/ may ever access IGameCommands, context.Commands, or raw CommandKind directly!
                 if (!fileName.Equals("ArmyCommandGate.cs", StringComparison.OrdinalIgnoreCase))
                 {
                     for (var k = 0; k < forbiddenArmyKinds.Length; k++)
@@ -694,6 +695,18 @@ internal static class AiCoreChecks
                         if (code.Contains(forbiddenArmyKinds[k], StringComparison.Ordinal))
                             commandBypassViolations.Add($"{relPath}:{lineIdx + 1} bypasses ArmyCommandGate ({forbiddenArmyKinds[k]})");
                     }
+                }
+                if (relPath.StartsWith("Domains/", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (code.Contains("IGameCommands", StringComparison.Ordinal)
+                        || code.Contains("context.Commands", StringComparison.Ordinal)
+                        || code.Contains("CommandKind.", StringComparison.Ordinal))
+                        commandBypassViolations.Add($"{relPath}:{lineIdx + 1} accesses raw commands directly in Domains/");
+                }
+                if (fileName.Equals("BotCommandDispatcher.cs", StringComparison.OrdinalIgnoreCase)
+                    && code.Contains("public CommandResult Execute(", StringComparison.Ordinal))
+                {
+                    commandBypassViolations.Add($"{relPath}:{lineIdx + 1} exposes raw Execute(GameCommand) escape hatch");
                 }
 
                 // Gate 2: Zero Snapshot() and zero System.Linq in hot AI code

@@ -124,7 +124,7 @@ internal sealed class BotOrchestrator
 
             var diff = player.EffectiveDifficulty(room.Settings.BotDifficulty);
             var blackboard = GetOrCreateBlackboard(player.Id);
-            var turn = new BotTurnContext(room, world, readContext, room, player, diff, elapsedSeconds, IntelCache, blackboard);
+            var turn = new BotTurnContext(readContext, room, player, diff, elapsedSeconds, IntelCache, blackboard);
             agent.Act(in turn);
             player.NextBotAction = elapsedSeconds + ActionInterval(diff);
         }

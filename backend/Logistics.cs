@@ -580,7 +580,7 @@ public sealed partial class LogisticsWorld
         }
         var readContext = new Warzone.AI.Adapters.StandaloneWorldReadContext(this, resourceSpeed, difficulty, players);
         standaloneIntelCache.EnsureFresh(readContext);
-        var turn = new Warzone.AI.Core.BotTurnContext(null, this, readContext, commands, players[actor], difficulty, warTime, standaloneIntelCache, board);
+        var turn = new Warzone.AI.Core.BotTurnContext(readContext, commands, players[actor], difficulty, warTime, standaloneIntelCache, board);
         standaloneAgent.Act(in turn);
     }
 

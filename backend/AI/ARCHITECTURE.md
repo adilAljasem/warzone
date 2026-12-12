@@ -4,9 +4,10 @@ Any future change or new module added to `backend/AI/` **MUST** preserve the 4 p
 
 ---
 
-## Rule 1: Single Command Authority (`ArmyCommandGate`)
+## Rule 1: Single Command Authority (`ArmyCommandGate` + Typed `BotCommandDispatcher`)
 - **ALL** army movement, combat, dispatch, siege, capture, oasis, intercept, camp, scout, detach, merge, and recall commands **MUST** go exclusively through `Warzone.AI.Core.ArmyCommandGate`.
-- `BotCommandDispatcher` is restricted strictly to non-army economy and diplomacy commands (`Upgrade`, `Train`, `Market`, `SendResources`, `Alliance`).
+- `BotCommandDispatcher` is restricted strictly to typed non-army economy and diplomacy methods (`Upgrade`, `Train`, `SetAutoQueue`, `SwapMarket`, `DisbandTroops`, `SetOasisTransport`, `CollectOasis`, `UpgradeOasis`, `PostMarketOffer`, `CancelMarketOffer`, `AcceptMarketOffer`, `SendResources`, `RespondAlliance`, `ProposeAlliance`, `BreakAlliance`) and exposes **NO** raw `Execute(GameCommand)` escape hatch.
+- **NO** file in `backend/AI/Domains/` may reference `IGameCommands`, `context.Commands`, or `CommandKind.*` directly, and `BotTurnContext` intentionally excludes raw `LogisticsWorld` and `GameRoom` references.
 - **Never** emit raw `CommandKind.DispatchArmy`, `AttackArmy`, `BeginSiege`, `CaptureCastle`, `CaptureOasis`, `BurnOasis`, `BesiegeOasis`, `InterceptConvoy`, `Reinforce`, `CampArmy`, `MoveArmy`, `RecallArmy`, `Scout`, or `MergeArmies` outside `ArmyCommandGate.cs`.
 - `ArmyCommandGate` centrally guarantees:
   1. Unified per-turn army ownership (`IsHandled` / `IsVillageDispatched`) so no two modules issue conflicting orders in the same turn.

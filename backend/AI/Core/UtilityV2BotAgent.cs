@@ -42,7 +42,7 @@ internal sealed class UtilityV2BotAgent : IBotAgent
 
         // 3. Utility EconomyBrain steered by StrategicPlan, Counter-Composition, and Profiles (Zero-Allocation)
         var counterHint = blackboard.Memory.GetCounterHint(player.Id, context.ReadContext);
-        economyBrain.Act(in context, cache, blackboard, in plan, in diffProfile, in persProfile, in counterHint);
+        economyBrain.Act(in context, cache, blackboard, in plan, in diffProfile, in persProfile, in counterHint, dispatcher);
 
         // 4. Geopolitical Utility DiplomacyBrain (fair coalitions, grudge rejection, realistic pauses, endgame betrayal)
         diplomacyBrain.Act(in context, blackboard, in persProfile, in diffProfile, dispatcher);

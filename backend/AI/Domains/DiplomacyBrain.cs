@@ -132,7 +132,7 @@ internal sealed class DiplomacyBrain
                 accept = score >= 0.50;
             }
 
-            if (dispatcher.Execute(actorId, new(Guid.NewGuid(), CommandKind.RespondAlliance, req.Id, Enabled: accept)).Accepted)
+            if (dispatcher.RespondAlliance(actorId, req.Id, accept).Accepted)
                 blackboard.DiplomacyActionsCount++;
         }
     }
@@ -204,7 +204,7 @@ internal sealed class DiplomacyBrain
 
         if (bestCandidate is { } targetId && bestScore >= 0.45)
         {
-            if (dispatcher.Execute(actorId, new(Guid.NewGuid(), CommandKind.ProposeAlliance, targetId)).Accepted)
+            if (dispatcher.ProposeAlliance(actorId, targetId).Accepted)
                 blackboard.DiplomacyActionsCount++;
         }
     }
@@ -255,7 +255,7 @@ internal sealed class DiplomacyBrain
             var betrayUtility = personality.BetrayalWillingness + (isCastleWinnerThreat ? 0.35 : 0.18);
             if (betrayUtility >= 0.72)
             {
-                if (dispatcher.Execute(actorId, new(Guid.NewGuid(), CommandKind.BreakAlliance, other.Id)).Accepted)
+                if (dispatcher.BreakAlliance(actorId, other.Id).Accepted)
                 {
                     blackboard.BetrayalsCount++;
                     blackboard.DiplomacyActionsCount++;

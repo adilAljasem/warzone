@@ -28,17 +28,6 @@ internal enum WheatBudgetState
 /// </summary>
 internal sealed class EconomyBrain
 {
-    public void Act(in BotTurnContext context, WorldIntelCache cache, BotBlackboard blackboard) =>
-        Act(in context, cache, blackboard, blackboard.CurrentPlan);
-
-    public void Act(in BotTurnContext context, WorldIntelCache cache, BotBlackboard blackboard, in StrategicPlan plan)
-    {
-        var diff = DifficultyProfile.For(context.Difficulty);
-        var pers = BotPersonalityProfile.Resolve(context.Player.Id, context.Player.Personality ?? BotPersonality.Economic);
-        var counter = blackboard.Memory.GetCounterHint(context.Player.Id, context.ReadContext);
-        Act(in context, cache, blackboard, in plan, in diff, in pers, in counter);
-    }
-
     public void Act(
         in BotTurnContext context,
         WorldIntelCache cache,
@@ -46,10 +35,10 @@ internal sealed class EconomyBrain
         in StrategicPlan plan,
         in DifficultyProfile diffProfile,
         in BotPersonalityProfile persProfile,
-        in CounterCompositionHint counterHint)
+        in CounterCompositionHint counterHint,
+        BotCommandDispatcher dispatcher)
     {
         var world = context.ReadContext;
-        var commands = context.Commands;
         var actorId = context.Player.Id;
         var stage = ResolveMatchStage(world);
 
@@ -57,7 +46,7 @@ internal sealed class EconomyBrain
         {
             if (village.Ruined || village.Village.OwnerId != actorId) continue;
             var tribeProfile = TribeStrategyProfile.For(village.Village.Tribe);
-            ManageVillage(village, actorId, in persProfile, in diffProfile, in tribeProfile, in counterHint, stage, in plan, world, commands, cache, blackboard);
+            ManageVillage(village, actorId, in persProfile, in diffProfile, in tribeProfile, in counterHint, stage, in plan, world, dispatcher, cache, blackboard);
         }
 
         blackboard.EconomyDecisionCount++;
@@ -84,7 +73,7 @@ internal sealed class EconomyBrain
         MatchStage stage,
         in StrategicPlan plan,
         IWorldReadContext world,
-        IGameCommands commands,
+        BotCommandDispatcher dispatcher,
         WorldIntelCache cache,
         BotBlackboard blackboard)
     {
@@ -100,7 +89,6 @@ internal sealed class EconomyBrain
         var fieldUpkeep = cache.GetVillageFieldUpkeep(village.Village.Id);
         var effectiveWheatNet = homeWheatNet + oasisWheatIncome - fieldUpkeep;
         var wheatState = EvaluateWheatState(village, effectiveWheatNet, tribeProfile.WheatCautionMultiplier, out var runwayMinutes);
-        var dispatcher = new BotCommandDispatcher(commands);
 
         var vid = village.Village.Id;
         if (wheatState == WheatBudgetState.Crisis)
@@ -120,14 +108,14 @@ internal sealed class EconomyBrain
             && village.BuildingLevel(BuildingType.Market) >= 1
             && (village.Resources.Wheat < 400 || runwayMinutes < 1.2))
         {
-            TryEmergencyWheatSwap(village, actorId, commands, elapsed, blackboard);
+            TryEmergencyWheatSwap(village, actorId, dispatcher, elapsed, blackboard);
             homeWheatNet = village.NetWheatPerMinute(resourceSpeed);
             effectiveWheatNet = homeWheatNet + oasisWheatIncome - fieldUpkeep;
             wheatState = EvaluateWheatState(village, effectiveWheatNet, tribeProfile.WheatCautionMultiplier, out runwayMinutes);
         }
 
         // 3. AutoQueue balancing (combat lanes + Counter-Composition + Tribe identity)
-        ManageAutoQueue(village, actorId, in persProfile, in diffProfile, in tribeProfile, in counterHint, wheatState, effectiveWheatNet, commands);
+        ManageAutoQueue(village, actorId, in persProfile, in diffProfile, in tribeProfile, in counterHint, wheatState, effectiveWheatNet, dispatcher);
 
         // 3.5. Conquest Governor Priority: once MainHall >= 5, train up to 2-3 Governors BEFORE building passes drain all resources,
         // ONLY when the village already has a real defensive garrison (>= 25 fighters) and logistics (>= 2 wagons) regardless of stage!
@@ -143,7 +131,7 @@ internal sealed class EconomyBrain
             {
                 var govCost = village.GetTrainingCost(govTraining, 1);
                 if (village.Resources.Covers(govCost) && village.Resources.Wheat >= govCost.Wheat + 150)
-                    commands.Execute(actorId, new(Guid.NewGuid(), CommandKind.Train, govTraining.QueueId, Quantity: 1));
+                    dispatcher.Train(actorId, govTraining.QueueId, 1);
             }
         }
 
@@ -152,14 +140,14 @@ internal sealed class EconomyBrain
         var threat = EvaluateHomeThreat(village, actorId, world, cache);
         for (var pass = 0; pass < maxUpgradePasses; pass++)
         {
-            var upgraded = TryBestBuildingUpgrade(village, actorId, in persProfile, in diffProfile, in tribeProfile, in counterHint, stage, in plan, wheatState, garrisonFighters, threat, commands, blackboard, elapsed);
+            var upgraded = TryBestBuildingUpgrade(village, actorId, in persProfile, in diffProfile, in tribeProfile, in counterHint, stage, in plan, wheatState, garrisonFighters, threat, dispatcher, blackboard, elapsed);
             if (!upgraded)
-                upgraded = TryBestUnitTierUpgrade(village, actorId, in persProfile, in diffProfile, in tribeProfile, in counterHint, wheatState, garrisonFighters, commands);
+                upgraded = TryBestUnitTierUpgrade(village, actorId, in persProfile, in diffProfile, in tribeProfile, in counterHint, wheatState, garrisonFighters, dispatcher);
             if (!upgraded) break;
         }
 
         // 5. Specialist & support unit training (Wagons, Scouts, Siege, Governor) + surplus combat batch
-        ManageSpecialistAndBatchTraining(village, actorId, in persProfile, in diffProfile, in tribeProfile, in counterHint, stage, in plan, wheatState, effectiveWheatNet, garrisonFighters, world, commands, cache);
+        ManageSpecialistAndBatchTraining(village, actorId, in persProfile, in diffProfile, in tribeProfile, in counterHint, stage, in plan, wheatState, effectiveWheatNet, garrisonFighters, world, dispatcher, cache);
 
         // 5.5. Inter-village bootstrap & allied resource shipments (BEFORE market swaps so surplus fuels sister/allied villages)
         if (wheatState != WheatBudgetState.Crisis && !village.Besieged && !village.Relocating
@@ -172,15 +160,15 @@ internal sealed class EconomyBrain
         if (wheatState != WheatBudgetState.Crisis && !village.Besieged && !village.Relocating
             && elapsed >= blackboard.GetNextMarketSwapAt(vid) && village.BuildingLevel(BuildingType.Market) >= 1)
         {
-            TryOverflowMarketSwap(village, actorId, world, dispatcher, commands, elapsed, blackboard);
+            TryOverflowMarketSwap(village, actorId, world, dispatcher, elapsed, blackboard);
         }
 
         // 7. Smart Oasis logistics (pause convoys on camped corridors, trigger collection when safe & full) + upgrades
         if (!village.Besieged && !village.Relocating)
         {
-            ManageOwnedOasisLogistics(village, actorId, world, commands);
+            ManageOwnedOasisLogistics(village, actorId, world, dispatcher);
             if (wheatState == WheatBudgetState.Healthy && elapsed >= blackboard.GetNextOasisUpgradeAt(vid))
-                TryUpgradeOwnedOasis(village, actorId, personality, difficulty, world, commands, cache, blackboard);
+                TryUpgradeOwnedOasis(village, actorId, personality, difficulty, world, dispatcher, cache, blackboard);
         }
 
         // 8. Last-resort sustained-starvation disband (only after >= 20s continuous real FoodShortage)
@@ -189,7 +177,7 @@ internal sealed class EconomyBrain
             && effectiveWheatNet < -25.0 && garrisonFighters >= 100
             && deficitSince >= 0 && elapsed - deficitSince >= 20.0)
         {
-            TrySustainedStarvationTrim(village, actorId, effectiveWheatNet, garrisonFighters, commands, blackboard);
+            TrySustainedStarvationTrim(village, actorId, effectiveWheatNet, garrisonFighters, dispatcher, blackboard);
         }
     }
 
@@ -284,7 +272,7 @@ internal sealed class EconomyBrain
         WheatBudgetState wheatState,
         int garrisonFighters,
         NodeThreatSummary threat,
-        IGameCommands commands,
+        BotCommandDispatcher dispatcher,
         BotBlackboard blackboard,
         double elapsed)
     {
@@ -342,7 +330,7 @@ internal sealed class EconomyBrain
             return false;
         }
 
-        if (!commands.Execute(actorId, new(Guid.NewGuid(), CommandKind.Upgrade, chosen.QueueId)).Accepted)
+        if (!dispatcher.Upgrade(actorId, chosen.QueueId).Accepted)
             return false;
 
         blackboard.LastUpgradedBuilding = chosen.Type;
@@ -484,7 +472,7 @@ internal sealed class EconomyBrain
         in CounterCompositionHint counterHint,
         WheatBudgetState wheatState,
         int garrisonFighters,
-        IGameCommands commands)
+        BotCommandDispatcher dispatcher)
     {
         if (wheatState == WheatBudgetState.Crisis) return false;
 
@@ -520,7 +508,7 @@ internal sealed class EconomyBrain
         }
 
         if (best is null) return false;
-        return commands.Execute(actorId, new(Guid.NewGuid(), CommandKind.Upgrade, best.QueueId)).Accepted;
+        return dispatcher.Upgrade(actorId, best.QueueId).Accepted;
     }
 
     private static long ComputeWheatUpgradeReserve(VillageEconomy village, WheatBudgetState wheatState, int garrisonFighters)
@@ -539,7 +527,7 @@ internal sealed class EconomyBrain
         in CounterCompositionHint counterHint,
         WheatBudgetState wheatState,
         double effectiveWheatNet,
-        IGameCommands commands)
+        BotCommandDispatcher dispatcher)
     {
         var difficulty = diffProfile.Difficulty;
         var trainings = village.Training;
@@ -560,7 +548,7 @@ internal sealed class EconomyBrain
                 if (s < weakestScore) { weakestScore = s; weakest = t; }
             }
             if (weakest is not null)
-                commands.Execute(actorId, new(Guid.NewGuid(), CommandKind.SetAutoQueue, weakest.QueueId, Enabled: false));
+                dispatcher.SetAutoQueue(actorId, weakest.QueueId, false);
             return;
         }
 
@@ -570,7 +558,7 @@ internal sealed class EconomyBrain
             var t = trainings[i];
             if (t.AutoQueueEnabled && CombatRoleUtility(t.Unit.Role, in persProfile, in diffProfile, in tribeProfile, in counterHint) <= 0.0)
             {
-                if (commands.Execute(actorId, new(Guid.NewGuid(), CommandKind.SetAutoQueue, t.QueueId, Enabled: false)).Accepted)
+                if (dispatcher.SetAutoQueue(actorId, t.QueueId, false).Accepted)
                     activeSlots--;
             }
         }
@@ -592,7 +580,7 @@ internal sealed class EconomyBrain
                 if (s < minScore) { minScore = s; toDrop = t; }
             }
             if (toDrop is not null)
-                commands.Execute(actorId, new(Guid.NewGuid(), CommandKind.SetAutoQueue, toDrop.QueueId, Enabled: false));
+                dispatcher.SetAutoQueue(actorId, toDrop.QueueId, false);
             return;
         }
 
@@ -673,7 +661,7 @@ internal sealed class EconomyBrain
 
             if (activeSlots < village.AutoSlots)
             {
-                if (commands.Execute(actorId, new(Guid.NewGuid(), CommandKind.SetAutoQueue, trainings[missingIdx].QueueId, Enabled: true)).Accepted)
+                if (dispatcher.SetAutoQueue(actorId, trainings[missingIdx].QueueId, true).Accepted)
                     activeSlots++;
                 else break;
             }
@@ -688,7 +676,7 @@ internal sealed class EconomyBrain
                     if (s < lowestVal) { lowestVal = s; obsoleteIdx = i; }
                 }
                 if (obsoleteIdx < 0) break;
-                if (commands.Execute(actorId, new(Guid.NewGuid(), CommandKind.SetAutoQueue, trainings[obsoleteIdx].QueueId, Enabled: false)).Accepted)
+                if (dispatcher.SetAutoQueue(actorId, trainings[obsoleteIdx].QueueId, false).Accepted)
                     activeSlots--;
                 else break;
             }
@@ -761,7 +749,7 @@ internal sealed class EconomyBrain
         double effectiveWheatNet,
         int garrisonFighters,
         IWorldReadContext world,
-        IGameCommands commands,
+        BotCommandDispatcher dispatcher,
         WorldIntelCache cache)
     {
         var difficulty = diffProfile.Difficulty;
@@ -801,7 +789,7 @@ internal sealed class EconomyBrain
                 if (village.Resources.Wheat < cost.Wheat + reserve) return false;
             }
 
-            return commands.Execute(actorId, new(Guid.NewGuid(), CommandKind.Train, training.QueueId, Quantity: qty)).Accepted;
+            return dispatcher.Train(actorId, training.QueueId, qty).Accepted;
         }
 
         // 1. Supply Wagons (essential for logistics & oases, allowed even when wheat is tight)
@@ -850,8 +838,8 @@ internal sealed class EconomyBrain
             var batchPasses = isHard || plan.MilitaryWeight >= 0.85 ? 2 : 1;
             for (var p = 0; p < batchPasses; p++)
             {
-                TryTrainBestInFacility(village, actorId, BuildingType.Barracks, in persProfile, in diffProfile, in tribeProfile, in counterHint, effectiveWheatNet, hasAbundantWheatStock, saveReserve, commands);
-                TryTrainBestInFacility(village, actorId, BuildingType.Stable, in persProfile, in diffProfile, in tribeProfile, in counterHint, effectiveWheatNet, hasAbundantWheatStock, saveReserve, commands);
+                TryTrainBestInFacility(village, actorId, BuildingType.Barracks, in persProfile, in diffProfile, in tribeProfile, in counterHint, effectiveWheatNet, hasAbundantWheatStock, saveReserve, dispatcher);
+                TryTrainBestInFacility(village, actorId, BuildingType.Stable, in persProfile, in diffProfile, in tribeProfile, in counterHint, effectiveWheatNet, hasAbundantWheatStock, saveReserve, dispatcher);
             }
         }
     }
@@ -867,7 +855,7 @@ internal sealed class EconomyBrain
         double effectiveWheatNet,
         bool hasAbundantWheatStock,
         long materialReserve,
-        IGameCommands commands)
+        BotCommandDispatcher dispatcher)
     {
         var lane = facility.ToString();
         if (village.JobCountInLane(lane) >= 3) return;
@@ -894,13 +882,13 @@ internal sealed class EconomyBrain
             || res.Stone < cost.Stone + materialReserve || res.Wheat < cost.Wheat + (long)(120L * tribeProfile.WheatCautionMultiplier))
             return;
 
-        commands.Execute(actorId, new(Guid.NewGuid(), CommandKind.Train, best.QueueId, Quantity: qty));
+        dispatcher.Train(actorId, best.QueueId, qty);
     }
 
     private static void TryEmergencyWheatSwap(
         VillageEconomy village,
         Guid actorId,
-        IGameCommands commands,
+        BotCommandDispatcher dispatcher,
         double elapsed,
         BotBlackboard blackboard)
     {
@@ -921,8 +909,7 @@ internal sealed class EconomyBrain
         var gain = Math.Min(targetGain, (bestVal - keep) / 2);
         if (gain < 30) return;
 
-        if (commands.Execute(actorId, new(Guid.NewGuid(), CommandKind.SwapMarket, village.Village.Id,
-            OfferResource: bestType, AskResource: ResourceType.Wheat, AskAmount: gain)).Accepted)
+        if (dispatcher.SwapMarket(actorId, village.Village.Id, bestType, ResourceType.Wheat, gain).Accepted)
         {
             blackboard.VillageNextMarketSwapAt[village.Village.Id] = elapsed + 8.0;
         }
@@ -1107,7 +1094,6 @@ internal sealed class EconomyBrain
         Guid actorId,
         IWorldReadContext world,
         BotCommandDispatcher dispatcher,
-        IGameCommands commands,
         double elapsed,
         BotBlackboard blackboard)
     {
@@ -1222,8 +1208,7 @@ internal sealed class EconomyBrain
         // Never drain wheat below a comfortable floor via overflow swap
         if (src == ResourceType.Wheat && res.Wheat - gain * 2 < Math.Max(600L, cap / 3)) return;
 
-        if (commands.Execute(actorId, new(Guid.NewGuid(), CommandKind.SwapMarket, village.Village.Id,
-            OfferResource: src, AskResource: dst, AskAmount: gain)).Accepted)
+        if (dispatcher.SwapMarket(actorId, village.Village.Id, src, dst, gain).Accepted)
         {
             blackboard.VillageNextMarketSwapAt[village.Village.Id] = elapsed + 15.0;
         }
@@ -1233,7 +1218,7 @@ internal sealed class EconomyBrain
         VillageEconomy village,
         Guid actorId,
         IWorldReadContext world,
-        IGameCommands commands)
+        BotCommandDispatcher dispatcher)
     {
         var oases = world.Oases;
         var allArmies = world.Armies;
@@ -1261,19 +1246,19 @@ internal sealed class EconomyBrain
 
             if (corridorAmbushed && oasis.AutoTransport)
             {
-                commands.Execute(actorId, new(Guid.NewGuid(), CommandKind.SetOasisTransport, oasis.Id, Enabled: false));
+                dispatcher.SetOasisTransport(actorId, oasis.Id, false);
                 continue;
             }
             if (!corridorAmbushed && !oasis.AutoTransport)
             {
-                commands.Execute(actorId, new(Guid.NewGuid(), CommandKind.SetOasisTransport, oasis.Id, Enabled: true));
+                dispatcher.SetOasisTransport(actorId, oasis.Id, true);
             }
 
             // Trigger immediate collection if oasis stockpile is high, corridor is safe, and home has spare wagons
             if (!corridorAmbushed && !world.IsSiteUnderThreat(oasis.Id)
                 && oasis.Stock.Total >= 3500 && spareWagons >= 2)
             {
-                if (commands.Execute(actorId, new(Guid.NewGuid(), CommandKind.CollectOasis, oasis.Id)).Accepted)
+                if (dispatcher.CollectOasis(actorId, oasis.Id).Accepted)
                     spareWagons--;
             }
         }
@@ -1296,7 +1281,7 @@ internal sealed class EconomyBrain
         BotPersonality personality,
         BotDifficulty difficulty,
         IWorldReadContext world,
-        IGameCommands commands,
+        BotCommandDispatcher dispatcher,
         WorldIntelCache cache,
         BotBlackboard blackboard)
     {
@@ -1342,8 +1327,7 @@ internal sealed class EconomyBrain
 
         if (bestOasis is null || bestScore < 0.20) return;
 
-        var kind = bestIsWall ? CommandKind.UpgradeOasisWall : CommandKind.UpgradeOasisLevel;
-        if (commands.Execute(actorId, new(Guid.NewGuid(), kind, bestOasis.Id)).Accepted)
+        if (dispatcher.UpgradeOasis(actorId, bestOasis.Id, bestIsWall).Accepted)
             blackboard.VillageNextOasisUpgradeAt[village.Village.Id] = world.ElapsedSeconds + 6.0;
     }
 
@@ -1352,7 +1336,7 @@ internal sealed class EconomyBrain
         Guid actorId,
         double effectiveWheatNet,
         int garrisonFighters,
-        IGameCommands commands,
+        BotCommandDispatcher dispatcher,
         BotBlackboard blackboard)
     {
         var upkeepToCut = Math.Max(30.0, -effectiveWheatNet + 40.0);
@@ -1385,7 +1369,7 @@ internal sealed class EconomyBrain
         }
 
         if (cutFormation.Count == 0) return;
-        if (commands.Execute(actorId, new(Guid.NewGuid(), CommandKind.DisbandTroops, village.Village.Id, Formation: cutFormation)).Accepted)
+        if (dispatcher.DisbandTroops(actorId, village.Village.Id, cutFormation).Accepted)
         {
             blackboard.DisbandCount++;
             blackboard.VillageWheatDeficitSince[village.Village.Id] = -1;
