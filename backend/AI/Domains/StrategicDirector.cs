@@ -59,7 +59,7 @@ internal sealed class StrategicDirector
         var enemyCastleCrisis = world.Castle.Active
             && world.Castle.Controller is { } cHolder
             && !world.AreAllied(actorId, cHolder)
-            && world.Castle.Progress >= 90.0;
+            && world.Castle.Progress >= 60.0;
         var castleStateChanged = (world.Castle.Active && blackboard.CurrentPlan.Stance != StrategicStance.CastleContest && (!homeEmergency || enemyCastleCrisis))
             || (!world.Castle.Active && world.CastleUnlockSeconds - elapsed <= CastlePrepLeadSeconds
                 && world.CastleUnlockSeconds - elapsed > 0
@@ -150,10 +150,10 @@ internal sealed class StrategicDirector
             if (p.CatapultCount > 0 || p.GovernorCount > 0) hasSiegeReady = true;
         }
 
-        // 0. Existential Crown Keep Crisis: if an ENEMY holds Crown Keep >= 150s (halfway to winning the entire match!),
-        // stopping them overrides EVERYTHING — even homeland skirmishes, because losing Crown Keep loses the whole game!
+        // 0. Existential Crown Keep Crisis: if an ENEMY holds Crown Keep >= 120s (leaving <180s to cross the map!),
+        // stopping them overrides non-existential skirmishes so outer villages arrive BEFORE the 300s clock finishes!
         var enemyHoldingCastle = castle.Active && castle.Controller is { } castleHolder && !world.AreAllied(actorId, castleHolder);
-        if (enemyHoldingCastle && castle.Progress >= 150.0)
+        if (enemyHoldingCastle && castle.Progress >= 120.0)
         {
             return new StrategicPlan(
                 StrategicStance.CastleContest,
@@ -161,7 +161,7 @@ internal sealed class StrategicDirector
                 MilitaryWeight: 1.0,
                 OasisWeight: 0.02,
                 CastleWeight: 1.0,
-                SiegeWeight: 0.05,
+                SiegeWeight: 0.65,
                 TechGoal: BuildingType.Barracks,
                 EvaluatedAt: elapsed);
         }

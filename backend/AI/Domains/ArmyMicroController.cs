@@ -7,39 +7,22 @@ using Warzone.AI.Spatial;
 namespace Warzone.AI.Domains;
 
 /// <summary>
-/// Fast per-army tactical micro-controller (0.5s-1s cadence):
-/// 1. Mid-battle tactical retreat (RecallArmy) when defeat is imminent to save 80% survivors + 60% wounded.
-/// 2. Fast cavalry wing kiting away from superior anti-cavalry Spearman clusters.
-/// 3. Smart Detach: leaving a small guard on a safe oasis while freeing the main force.
-/// 4. Merging fragmented friendly small armies before engaging stronger targets.
+/// Fast per-army tactical micro-controller (0.5s-1s cadence).
+/// All army commands are routed exclusively through ArmyCommandGate.
 /// </summary>
 internal sealed class ArmyMicroController
 {
-    private readonly HashSet<Guid> handledArmies = [];
     private readonly List<Army> ownArmiesBuffer = [];
 
-    public IReadOnlySet<Guid> Act(
-        in BotTurnContext context,
-        WorldIntelCache cache,
-        BotBlackboard blackboard,
-        in StrategicPlan plan,
-        BotCommandDispatcher dispatcher)
-    {
-        var diff = DifficultyProfile.For(context.Difficulty);
-        var tribe = TribeStrategyProfile.For(context.Player.Tribe);
-        return Act(in context, cache, blackboard, in plan, in diff, in tribe, dispatcher);
-    }
-
-    public IReadOnlySet<Guid> Act(
+    public void Act(
         in BotTurnContext context,
         WorldIntelCache cache,
         BotBlackboard blackboard,
         in StrategicPlan plan,
         in DifficultyProfile diffProfile,
         in TribeStrategyProfile tribeProfile,
-        BotCommandDispatcher dispatcher)
+        ArmyCommandGate gate)
     {
-        handledArmies.Clear();
         ownArmiesBuffer.Clear();
 
         var world = context.ReadContext;
@@ -49,7 +32,7 @@ internal sealed class ArmyMicroController
 
         // 0. Mongol Nomad Relocation (even if no field armies are deployed yet)
         if (tribeProfile.CanRelocate && diffProfile.EnableNomadRelocation && elapsed >= blackboard.NextMicroAt)
-            HandleNomadRelocation(actorId, elapsed, world, cache, blackboard, in plan, dispatcher);
+            HandleNomadRelocation(actorId, elapsed, world, cache, in plan, gate);
 
         var allArmies = world.Armies;
         for (var i = 0; i < allArmies.Count; i++)
@@ -57,46 +40,44 @@ internal sealed class ArmyMicroController
             if (allArmies[i].OwnerId == actorId)
                 ownArmiesBuffer.Add(allArmies[i]);
         }
-        if (ownArmiesBuffer.Count == 0) return handledArmies;
+        if (ownArmiesBuffer.Count == 0) return;
 
         // 1. Mid-battle tactical retreat is ALWAYS evaluated immediately on every turn
-        HandleMidBattleRetreats(actorId, in diffProfile, elapsed, world, blackboard, dispatcher);
+        HandleMidBattleRetreats(actorId, in diffProfile, elapsed, world, gate);
 
         // 1.2 Unblock armies stuck Returning/Merging outside a besieged, ruined, or lost village so they never freeze!
-        HandleUnblockStuckReturners(actorId, world, blackboard, dispatcher);
+        HandleUnblockStuckReturners(actorId, world, gate);
 
         // 1.5 Track active enemy traffic near Camped armies so stale camps can break camp cleanly
         TrackCampActivity(actorId, elapsed, world, cache, blackboard);
 
         // Rate-limit non-combat micro slightly on Easy/Normal (0.5s on Hard, 1.0s on Normal/Easy)
         if (elapsed < blackboard.NextMicroAt)
-            return handledArmies;
+            return;
         blackboard.NextMicroAt = elapsed + (difficulty == BotDifficulty.Hard ? 0.5 : 1.0);
 
         // 1.8 Secure freshly conquered undefended villages (merge/reinforce guard) & absorb excess home guards once recovered
-        HandleConqueredProvinceBootstrap(actorId, elapsed, world, cache, blackboard, dispatcher);
+        HandleConqueredProvinceBootstrap(actorId, world, cache, gate);
 
         // 2. Fast-wing kiting away from superior counter forces (Spearmen / stronger clusters)
         if (diffProfile.EnableKiting && elapsed >= world.ProtectionUntilSeconds)
-            HandleFastWingKiting(actorId, elapsed, world, cache, blackboard, dispatcher);
+            HandleFastWingKiting(actorId, world, cache, gate);
 
         // 3. Smart Detach: free excess fighters from unthreatened oasis guards when army is needed
         if (diffProfile.EnableSmartDetach && plan.MilitaryWeight >= 0.55 && ownArmiesBuffer.Count < 10)
-            HandleSmartOasisDetach(actorId, elapsed, world, cache, blackboard, dispatcher);
+            HandleSmartOasisDetach(actorId, world, cache, gate);
 
         // 4. Merge fragmented small friendly armies / duplicate site guards
-        HandleFriendlyMerges(actorId, difficulty, elapsed, world, cache, blackboard, plan, dispatcher);
+        HandleFriendlyMerges(actorId, elapsed, world, cache, blackboard, in plan, gate);
 
         // 5. Keep field supply & automatic loot-collection convoys running smoothly (zero escort deadlocks)
-        HandleFieldSupplyAndLoot(actorId, world, cache, dispatcher);
+        HandleFieldSupplyAndLoot(actorId, world, cache, gate);
 
         // 6. Abort hopeless convoy chases if target convoy outruns us and cannot be caught before arrival
-        HandleHopelessConvoyChases(actorId, world, cache, blackboard, dispatcher);
+        HandleHopelessConvoyChases(world, cache, gate);
 
         // 7. Abort in-flight battle reinforcements if the battle will end before we arrive (avoid empty marches / late feeds)
-        HandleLateBattleReinforcements(actorId, elapsed, in diffProfile, world, cache, blackboard, dispatcher);
-
-        return handledArmies;
+        HandleLateBattleReinforcements(actorId, elapsed, in diffProfile, world, cache, blackboard, gate);
     }
 
     private void HandleMidBattleRetreats(
@@ -104,8 +85,7 @@ internal sealed class ArmyMicroController
         in DifficultyProfile diffProfile,
         double elapsed,
         IWorldReadContext world,
-        BotBlackboard blackboard,
-        BotCommandDispatcher dispatcher)
+        ArmyCommandGate gate)
     {
         var battles = world.Battles;
         if (battles.Count == 0) return;
@@ -167,9 +147,9 @@ internal sealed class ArmyMicroController
                 var member = ourSide[i];
                 if (member.Withdrawn || member.Convoy is not null) continue;
                 var army = member.Army;
-                if (army.OwnerId != actorId || army.Routing) continue;
+                if (army.OwnerId != actorId || army.Routing || gate.IsHandled(army.Id)) continue;
 
-                var remainingFighters = CountFighters(army);
+                var remainingFighters = MilitaryHelpers.CountFighters(army);
                 if (remainingFighters < 18) continue;
 
                 // Don't retreat ONLY if friendly reinforcements are actually incoming AND fast enough to arrive BEFORE we lose!
@@ -187,7 +167,7 @@ internal sealed class ArmyMicroController
                     if (!movingTowardUs) continue;
                     var allyEta = Math.Max(0.0, distToBattle - 35.0) / Math.Max(1.0, ally.Speed);
                     if (allyEta <= ourTimeline.RemainingSeconds - 1.5)
-                        nearbyAllyHelp += CountFighters(ally);
+                        nearbyAllyHelp += MilitaryHelpers.CountFighters(ally);
                 }
                 if (nearbyAllyHelp >= remainingFighters * 1.2) continue;
 
@@ -202,24 +182,11 @@ internal sealed class ArmyMicroController
                     && defendedCity.Village.OwnerId == actorId)
                     continue;
 
-                if (dispatcher.RecallArmy(actorId, army.Id).Accepted)
-                {
-                    blackboard.TacticalRetreatsCount++;
-                    var enemyPower = ownOnAttackers ? defProfile.EffectiveCombatPower : attProfile.EffectiveCombatPower;
-                    blackboard.Memory.RecordDangerZone(army.Position, Math.Max(400.0, enemyPower), elapsed);
-                    var homePos = world.Villages.TryGetValue(army.HomeVillageId, out var home)
-                        ? home.Village.Position
-                        : army.Position;
-                    blackboard.ArmyAssignments[army.Id] = new ArmyAssignment(
-                        MilitaryTaskKind.TacticalRetreat,
-                        null,
-                        homePos,
-                        elapsed,
-                        elapsed + 10.0,
-                        1.0,
-                        "Retreat");
-                    handledArmies.Add(army.Id);
-                }
+                var enemyPower = ownOnAttackers ? defProfile.EffectiveCombatPower : attProfile.EffectiveCombatPower;
+                var homePos = world.Villages.TryGetValue(army.HomeVillageId, out var home)
+                    ? home.Village.Position
+                    : army.Position;
+                gate.TryMidBattleRetreat(army, homePos, enemyPower);
             }
         }
     }
@@ -242,26 +209,23 @@ internal sealed class ArmyMicroController
 
     private void HandleFastWingKiting(
         Guid actorId,
-        double elapsed,
         IWorldReadContext world,
         WorldIntelCache cache,
-        BotBlackboard blackboard,
-        BotCommandDispatcher dispatcher)
+        ArmyCommandGate gate)
     {
         var allArmies = world.Armies;
         for (var i = 0; i < ownArmiesBuffer.Count; i++)
         {
             var army = ownArmiesBuffer[i];
-            if (handledArmies.Contains(army.Id) || army.Routing || world.IsArmyEngaged(army)) continue;
+            if (gate.IsHandled(army.Id) || army.Routing || world.IsArmyEngaged(army)) continue;
             if (army.Order is "Returning" or "Merging" or "Scouting" or "Camping" or "Capturing") continue;
-            if (MilitaryBrain.IsLockedCastleHolder(army, actorId, world)) continue;
+            if (MilitaryHelpers.IsLockedCastleHolder(army, actorId, world)) continue;
 
             var ownProfile = cache.GetArmyProfile(army.Id);
             // Fast mounted wing check (cavalry wing, not scout-only)
             if (ownProfile.TotalFighters < 6 || ownProfile.ScoutCount >= ownProfile.TotalFighters) continue;
             if (ownProfile.MountedRatio < 0.70 || ownProfile.MinSpeed < 30.0) continue;
 
-            // Find closest dangerous hostile force (especially Spearman/anti-cavalry counter clusters)
             Army? worstThreat = null;
             var worstThreatDist = double.MaxValue;
             var threatProfile = ForceProfile.Empty;
@@ -306,7 +270,6 @@ internal sealed class ArmyMicroController
             if (CombatEstimator.EstimateBattle(combinedFriendly, threatProfile).WinConfidence >= 0.58)
                 continue;
 
-            // Compute evasion waypoint away from the threat, biased toward home village
             var homePos = world.Villages.TryGetValue(army.HomeVillageId, out var home)
                 ? home.Village.Position
                 : new Position(LogisticsWorld.MapCenter, LogisticsWorld.MapCenter);
@@ -324,40 +287,23 @@ internal sealed class ArmyMicroController
 
             var kiteX = Math.Clamp(army.Position.X + (ux * 0.72 + (hdx / hlen) * 0.28) * 320.0, LogisticsWorld.MapMinimum + 80, LogisticsWorld.MapMaximum - 80);
             var kiteY = Math.Clamp(army.Position.Y + (uy * 0.72 + (hdy / hlen) * 0.28) * 320.0, LogisticsWorld.MapMinimum + 80, LogisticsWorld.MapMaximum - 80);
-            var kitePos = new Position(kiteX, kiteY);
-
-            if (dispatcher.MoveArmy(actorId, army.Id, kitePos).Accepted)
-            {
-                blackboard.RecentKiteAvoidance[army.Id] = (worstThreat.Position, elapsed + 14.0);
-                blackboard.ArmyAssignments[army.Id] = new ArmyAssignment(
-                    MilitaryTaskKind.KiteReposition,
-                    null,
-                    kitePos,
-                    elapsed,
-                    elapsed + 8.0,
-                    0.85,
-                    "Kite");
-                handledArmies.Add(army.Id);
-            }
+            gate.TryKiteMove(army, new Position(kiteX, kiteY), worstThreat.Position);
         }
     }
 
     private void HandleSmartOasisDetach(
         Guid actorId,
-        double elapsed,
         IWorldReadContext world,
         WorldIntelCache cache,
-        BotBlackboard blackboard,
-        BotCommandDispatcher dispatcher)
+        ArmyCommandGate gate)
     {
         for (var i = 0; i < ownArmiesBuffer.Count; i++)
         {
             var army = ownArmiesBuffer[i];
-            if (handledArmies.Contains(army.Id) || army.Routing || world.IsArmyEngaged(army)) continue;
+            if (gate.IsHandled(army.Id) || army.Routing || world.IsArmyEngaged(army)) continue;
             if (army.Order != "Guarding" || army.DefendingSiteId is not { } siteId) continue;
             if (army.SupportedOwnerId != actorId) continue;
 
-            // Only split oversized guards sitting on unthreatened owned oases
             var node = cache.ThreatMap.FindNode(siteId);
             if (node is null || node.Kind != StrategicNodeKind.Oasis || node.UnderSiege) continue;
             var threat = NodeThreatMap.EvaluateNodeThreat(node, actorId, world);
@@ -370,7 +316,6 @@ internal sealed class ArmyMicroController
             var advanceSubset = FormationPlanner.PlanDetachLeavingGuard(army, leaveGuard);
             if (advanceSubset is null) continue;
 
-            // Step slightly toward map center so the detached main force immediately enters Idle/Marching for MilitaryBrain
             var cx = LogisticsWorld.MapCenter - army.Position.X;
             var cy = LogisticsWorld.MapCenter - army.Position.Y;
             var clen = Math.Max(1.0, Math.Sqrt(cx * cx + cy * cy));
@@ -378,32 +323,19 @@ internal sealed class ArmyMicroController
                 Math.Clamp(army.Position.X + (cx / clen) * 75.0, LogisticsWorld.MapMinimum + 60, LogisticsWorld.MapMaximum - 60),
                 Math.Clamp(army.Position.Y + (cy / clen) * 75.0, LogisticsWorld.MapMinimum + 60, LogisticsWorld.MapMaximum - 60));
 
-            if (dispatcher.MoveArmy(actorId, army.Id, rallyPos, advanceSubset).Accepted)
-            {
-                blackboard.DetachSplitsCount++;
-                blackboard.ArmyAssignments[army.Id] = new ArmyAssignment(
-                    MilitaryTaskKind.None,
-                    null,
-                    rallyPos,
-                    elapsed,
-                    elapsed + 1.5,
-                    0.40,
-                    "Regroup");
-                handledArmies.Add(army.Id);
+            if (gate.TryDetachMove(army, rallyPos, advanceSubset, "Regroup", 1.5))
                 return; // At most one split per turn to keep army count tidy
-            }
         }
     }
 
     private void HandleFriendlyMerges(
         Guid actorId,
-        BotDifficulty difficulty,
         double elapsed,
         IWorldReadContext world,
         WorldIntelCache cache,
         BotBlackboard blackboard,
         in StrategicPlan plan,
-        BotCommandDispatcher dispatcher)
+        ArmyCommandGate gate)
     {
         if (ownArmiesBuffer.Count < 2) return;
 
@@ -411,35 +343,26 @@ internal sealed class ArmyMicroController
         for (var i = 0; i < ownArmiesBuffer.Count; i++)
         {
             var a = ownArmiesBuffer[i];
-            if (handledArmies.Contains(a.Id) || a.Order != "Guarding" || a.DefendingSiteId is not { } siteId
+            if (gate.IsHandled(a.Id) || a.Order != "Guarding" || a.DefendingSiteId is not { } siteId
                 || a.Routing || world.IsArmyEngaged(a) || world.IsSiteUnderThreat(siteId))
                 continue;
 
             for (var j = i + 1; j < ownArmiesBuffer.Count; j++)
             {
                 var b = ownArmiesBuffer[j];
-                if (handledArmies.Contains(b.Id) || b.Order != "Guarding" || b.DefendingSiteId != siteId
+                if (gate.IsHandled(b.Id) || b.Order != "Guarding" || b.DefendingSiteId != siteId
                     || b.Routing || world.IsArmyEngaged(b))
                     continue;
 
-                if (dispatcher.MergeArmies(actorId, a.Id, [a.Id, b.Id]).Accepted)
-                {
-                    blackboard.MergeOrdersCount++;
-                    var pos = a.Position;
-                    blackboard.ArmyAssignments[a.Id] = new ArmyAssignment(MilitaryTaskKind.MergeRegroup, null, pos, elapsed, elapsed + 6.0, 0.70, "Merge");
-                    blackboard.ArmyAssignments[b.Id] = new ArmyAssignment(MilitaryTaskKind.MergeRegroup, null, pos, elapsed, elapsed + 6.0, 0.70, "Merge");
-                    handledArmies.Add(a.Id);
-                    handledArmies.Add(b.Id);
+                if (gate.TryMergeFieldArmies(a, b, a.Position, commitSeconds: 6.0, score: 0.70))
                     return;
-                }
             }
         }
 
         // 2. Merge ONLY genuinely close or idle fragmented field armies — NEVER pull back large armies on active missions!
-        // During Defend stance, still allow Idle field armies to consolidate into a stronger relief force!
+        // During Defend stance, still allow Idle field armies to consolidate into a stronger relief force.
         var defendOnlyIdle = plan.Stance == StrategicStance.Defend;
 
-        // Count ONLY free field combat armies (exclude Guarding oasis guards, Scouts, Returning, Camped, Engaged)
         var freeFieldCount = 0;
         for (var i = 0; i < ownArmiesBuffer.Count; i++)
         {
@@ -462,9 +385,9 @@ internal sealed class ArmyMicroController
         for (var i = 0; i < ownArmiesBuffer.Count; i++)
         {
             var a = ownArmiesBuffer[i];
-            if (handledArmies.Contains(a.Id) || a.Routing || world.IsArmyEngaged(a)) continue;
+            if (gate.IsHandled(a.Id) || a.Routing || world.IsArmyEngaged(a)) continue;
             if (defendOnlyIdle ? a.Order != "Idle" : a.Order is not ("Idle" or "Marching")) continue;
-            if (MilitaryBrain.IsLockedCastleHolder(a, actorId, world)) continue;
+            if (MilitaryHelpers.IsLockedCastleHolder(a, actorId, world)) continue;
             var pa = cache.GetArmyProfile(a.Id);
             if (pa.TotalFighters <= 0 || pa.ScoutCount >= pa.TotalFighters) continue;
             var aCommittedMarch = a.Order == "Marching" && pa.TotalFighters >= 45
@@ -473,9 +396,9 @@ internal sealed class ArmyMicroController
             for (var j = i + 1; j < ownArmiesBuffer.Count; j++)
             {
                 var b = ownArmiesBuffer[j];
-                if (handledArmies.Contains(b.Id) || b.Routing || world.IsArmyEngaged(b)) continue;
+                if (gate.IsHandled(b.Id) || b.Routing || world.IsArmyEngaged(b)) continue;
                 if (defendOnlyIdle ? b.Order != "Idle" : b.Order is not ("Idle" or "Marching")) continue;
-                if (MilitaryBrain.IsLockedCastleHolder(b, actorId, world)) continue;
+                if (MilitaryHelpers.IsLockedCastleHolder(b, actorId, world)) continue;
                 var pb = cache.GetArmyProfile(b.Id);
                 if (pb.TotalFighters <= 0 || pb.ScoutCount >= pb.TotalFighters) continue;
                 var bCommittedMarch = b.Order == "Marching" && pb.TotalFighters >= 45
@@ -505,14 +428,10 @@ internal sealed class ArmyMicroController
             }
         }
 
-        if (bestA is not null && bestB is not null && dispatcher.MergeArmies(actorId, bestA.Id, [bestA.Id, bestB.Id]).Accepted)
+        if (bestA is not null && bestB is not null)
         {
-            blackboard.MergeOrdersCount++;
             var mid = new Position((bestA.Position.X + bestB.Position.X) * 0.5, (bestA.Position.Y + bestB.Position.Y) * 0.5);
-            blackboard.ArmyAssignments[bestA.Id] = new ArmyAssignment(MilitaryTaskKind.MergeRegroup, null, mid, elapsed, elapsed + 8.0, 0.72, "Merge");
-            blackboard.ArmyAssignments[bestB.Id] = new ArmyAssignment(MilitaryTaskKind.MergeRegroup, null, mid, elapsed, elapsed + 8.0, 0.72, "Merge");
-            handledArmies.Add(bestA.Id);
-            handledArmies.Add(bestB.Id);
+            gate.TryMergeFieldArmies(bestA, bestB, mid, commitSeconds: 8.0, score: 0.72);
         }
     }
 
@@ -521,9 +440,8 @@ internal sealed class ArmyMicroController
         double elapsed,
         IWorldReadContext world,
         WorldIntelCache cache,
-        BotBlackboard blackboard,
         in StrategicPlan plan,
-        BotCommandDispatcher dispatcher)
+        ArmyCommandGate gate)
     {
         var cost = LogisticsWorld.NomadRelocationCost;
         foreach (var village in world.Villages.Values)
@@ -533,7 +451,6 @@ internal sealed class ArmyMicroController
             if (village.Besieged || village.Relocating || elapsed < village.RelocateAfter) continue;
             if (!village.Resources.Covers(cost)) continue;
 
-            // Cannot relocate during active defense battle at this village
             var inDefenseBattle = false;
             var allArmies = world.Armies;
             Army? approachingOverwhelming = null;
@@ -563,7 +480,6 @@ internal sealed class ArmyMicroController
 
             if (approachingOverwhelming is not null)
             {
-                // Tactical evasion: relocate away from overwhelming approaching enemy
                 var dx = village.Village.Position.X - approachingOverwhelming.Position.X;
                 var dy = village.Village.Position.Y - approachingOverwhelming.Position.Y;
                 var len = Math.Max(1.0, Math.Sqrt(dx * dx + dy * dy));
@@ -572,9 +488,6 @@ internal sealed class ArmyMicroController
             }
             else
             {
-                // Purposeful strategic relocation ONLY when there is a real strategic justification:
-                // 1) Far from Crown Keep (> 1450) during CastlePrep/CastleContest (and not already holding Keep), OR
-                // 2) Home sector is heavily outnumbered with <= 1 nearby owned oases.
                 var holdingCastle = world.Castle.Active && world.Castle.Controller == actorId;
                 var homeNode = cache.ThreatMap.FindNode(village.Village.Id);
                 var homeThreat = homeNode is not null ? NodeThreatMap.EvaluateNodeThreat(homeNode, actorId, world) : default;
@@ -594,11 +507,8 @@ internal sealed class ArmyMicroController
                 }
             }
 
-            if (desiredTarget is { } dest && dispatcher.RelocateVillage(actorId, village.Village.Id, dest).Accepted)
-            {
-                blackboard.RelocationsCount++;
+            if (desiredTarget is { } dest && gate.TryRelocateVillage(village.Village.Id, dest))
                 return;
-            }
         }
     }
 
@@ -606,7 +516,7 @@ internal sealed class ArmyMicroController
         Guid actorId,
         IWorldReadContext world,
         WorldIntelCache cache,
-        BotCommandDispatcher dispatcher)
+        ArmyCommandGate gate)
     {
         for (var i = 0; i < ownArmiesBuffer.Count; i++)
         {
@@ -616,7 +526,6 @@ internal sealed class ArmyMicroController
             var profile = cache.GetArmyProfile(army.Id);
             if (profile.TotalFighters <= 0 || profile.ScoutCount >= profile.TotalFighters) continue;
 
-            // Find best unbesieged, non-relocating owned village that ACTUALLY has >= 1 native wagon and enough wheat!
             VillageEconomy? currentSource = world.Villages.TryGetValue(army.SupplyVillageId, out var cur) && !cur.Ruined && cur.Village.OwnerId == actorId
                 ? cur
                 : null;
@@ -632,7 +541,6 @@ internal sealed class ArmyMicroController
             {
                 if (v.Ruined || v.Village.OwnerId != actorId || v.Besieged || v.Relocating) continue;
                 var vCanSupply = CanVillageSupply(v);
-                // Never switch away from a supplying village to a village lacking wagons or wheat!
                 if (bestCanSupply && !vCanSupply) continue;
 
                 var d = LogisticsWorld.Distance(v.Village.Position, army.Position);
@@ -652,11 +560,10 @@ internal sealed class ArmyMicroController
 
             if (needSwitchSource || stalledOnEscorts || needsAutoSupply)
             {
-                dispatcher.ConfigureSupply(
-                    actorId,
+                gate.ConfigureSupply(
                     army.Id,
                     enabled: true,
-                    wagons: 0, // 0 = auto-size exact food & loot-collection wagons in LogisticsWorld.Supply
+                    wagons: 0,
                     escorts: 0,
                     sourceVillageId: bestSource?.Village.Id);
             }
@@ -664,11 +571,9 @@ internal sealed class ArmyMicroController
     }
 
     private void HandleHopelessConvoyChases(
-        Guid actorId,
         IWorldReadContext world,
         WorldIntelCache cache,
-        BotBlackboard blackboard,
-        BotCommandDispatcher dispatcher)
+        ArmyCommandGate gate)
     {
         var corridors = cache.ThreatMap.ActiveCorridors;
         var convoys = world.Convoys;
@@ -676,7 +581,7 @@ internal sealed class ArmyMicroController
         for (var i = 0; i < ownArmiesBuffer.Count; i++)
         {
             var army = ownArmiesBuffer[i];
-            if (handledArmies.Contains(army.Id) || army.Order != "Intercepting" || army.Routing || world.IsArmyEngaged(army))
+            if (gate.IsHandled(army.Id) || army.Order != "Intercepting" || army.Routing || world.IsArmyEngaged(army))
                 continue;
 
             Convoy? targetConvoy = null;
@@ -685,7 +590,6 @@ internal sealed class ArmyMicroController
 
             if (targetConvoy is null || targetConvoy.InBattle) continue;
 
-            // Resolve convoy destination from active corridors (or source village if returning)
             Position? convoyDest = null;
             for (var k = 0; k < corridors.Count; k++)
             {
@@ -698,12 +602,8 @@ internal sealed class ArmyMicroController
             if (convoyDest is null && targetConvoy.Returning && world.Villages.TryGetValue(targetConvoy.SourceVillageId, out var src))
                 convoyDest = src.Village.Position;
 
-            if (convoyDest is { } dest && !MilitaryBrain.CanCatchMovingTarget(army.Position, army.Speed, targetConvoy.Position, dest, targetConvoy.Speed))
-            {
-                // Stop hopeless chase and release commit lock so MilitaryBrain immediately picks a productive target
-                if (dispatcher.MoveArmy(actorId, army.Id, army.Position).Accepted)
-                    blackboard.ArmyAssignments.Remove(army.Id);
-            }
+            if (convoyDest is { } dest && !MilitaryHelpers.CanCatchMovingTarget(army.Position, army.Speed, targetConvoy.Position, dest, targetConvoy.Speed))
+                gate.TryReleaseToIdle(army, markHandled: false);
         }
     }
 
@@ -714,21 +614,20 @@ internal sealed class ArmyMicroController
         IWorldReadContext world,
         WorldIntelCache cache,
         BotBlackboard blackboard,
-        BotCommandDispatcher dispatcher)
+        ArmyCommandGate gate)
     {
         var battles = world.Battles;
 
         for (var i = 0; i < ownArmiesBuffer.Count; i++)
         {
             var army = ownArmiesBuffer[i];
-            if (handledArmies.Contains(army.Id) || army.Order != "Attacking" || army.Routing || world.IsArmyEngaged(army))
+            if (gate.IsHandled(army.Id) || army.Order != "Attacking" || army.Routing || world.IsArmyEngaged(army))
                 continue;
             if (!blackboard.ArmyAssignments.TryGetValue(army.Id, out var assign) || assign.MissionTag != "Assist")
                 continue;
             if (army.TargetId is not { } targetEnemyId)
                 continue;
 
-            // Find the active battle containing our target enemy
             BattleState? targetBattle = null;
             for (var b = 0; b < battles.Count; b++)
             {
@@ -748,13 +647,9 @@ internal sealed class ArmyMicroController
             var myProfile = cache.GetArmyProfile(army.Id);
             if (targetBattle is null)
             {
-                // The battle already ended while we were en route! Only continue if we can cleanly win solo against the target army.
                 var targetProfile = cache.GetArmyProfile(targetEnemyId);
                 if (targetProfile.TotalFighters <= 0 || CombatEstimator.EstimateBattle(myProfile, targetProfile).WinConfidence < diffProfile.MinOffensiveWinConfidence)
-                {
-                    if (dispatcher.MoveArmy(actorId, army.Id, army.Position).Accepted)
-                        blackboard.ArmyAssignments.Remove(army.Id);
-                }
+                    gate.TryReleaseToIdle(army, markHandled: false);
                 continue;
             }
 
@@ -767,8 +662,7 @@ internal sealed class ArmyMicroController
 
             if (alliedAtt == alliedDef)
             {
-                if (dispatcher.MoveArmy(actorId, army.Id, army.Position).Accepted)
-                    blackboard.ArmyAssignments.Remove(army.Id);
+                gate.TryReleaseToIdle(army, markHandled: false);
                 continue;
             }
 
@@ -796,11 +690,8 @@ internal sealed class ArmyMicroController
                 BattleSecondsUntilNextRound: Math.Max(0.0, targetBattle.NextRound - elapsed),
                 IsActiveBattleAssist: true);
 
-            if (!MilitaryBrain.EvaluateBattleAssistViability(myProfile, dist, army.Speed, assistTask, in diffProfile, out _))
-            {
-                if (dispatcher.MoveArmy(actorId, army.Id, army.Position).Accepted)
-                    blackboard.ArmyAssignments.Remove(army.Id);
-            }
+            if (!MilitaryHelpers.EvaluateBattleAssistViability(myProfile, dist, army.Speed, assistTask, in diffProfile, out _))
+                gate.TryReleaseToIdle(army, markHandled: false);
         }
     }
 
@@ -857,14 +748,13 @@ internal sealed class ArmyMicroController
     private void HandleUnblockStuckReturners(
         Guid actorId,
         IWorldReadContext world,
-        BotBlackboard blackboard,
-        BotCommandDispatcher dispatcher)
+        ArmyCommandGate gate)
     {
         for (var i = 0; i < ownArmiesBuffer.Count; i++)
         {
             var army = ownArmiesBuffer[i];
-            if (handledArmies.Contains(army.Id) || army.Routing || world.IsArmyEngaged(army)) continue;
-            if (CountFighters(army) <= 0) continue;
+            if (gate.IsHandled(army.Id) || army.Routing || world.IsArmyEngaged(army)) continue;
+            if (MilitaryHelpers.CountFighters(army) <= 0) continue;
 
             var stuckReturning = army.Order == "Returning"
                 && (!world.Villages.TryGetValue(army.HomeVillageId, out var home)
@@ -881,9 +771,8 @@ internal sealed class ArmyMicroController
 
             if (!stuckReturning && !stuckMergingToVillage) continue;
 
-            // Convert blocked Returning/Merging army immediately back to Idle (do NOT add to handledArmies so MilitaryBrain commands it this turn!)
-            if (dispatcher.MoveArmy(actorId, army.Id, army.Position).Accepted)
-                blackboard.ArmyAssignments.Remove(army.Id);
+            // Convert blocked Returning/Merging army immediately back to Idle so MilitaryBrain commands it THIS turn!
+            gate.TryReleaseToIdle(army, markHandled: false);
         }
     }
 
@@ -898,12 +787,7 @@ internal sealed class ArmyMicroController
         for (var i = 0; i < ownArmiesBuffer.Count; i++)
         {
             var army = ownArmiesBuffer[i];
-            if (army.Order != "Camped")
-            {
-                blackboard.CampQuietSince.Remove(army.Id);
-                continue;
-            }
-            if (world.IsArmyEngaged(army))
+            if (army.Order != "Camped" || world.IsArmyEngaged(army))
             {
                 blackboard.CampQuietSince.Remove(army.Id);
                 continue;
@@ -915,7 +799,7 @@ internal sealed class ArmyMicroController
             {
                 var corr = corridors[c];
                 if (world.AreAllied(actorId, corr.OwnerId)) continue;
-                if (PointToSegmentDistance(army.Position, corr.Start, corr.End) <= watchRange)
+                if (MilitaryHelpers.PointToSegmentDistance(army.Position, corr.Start, corr.End) <= watchRange)
                 {
                     hasActiveTraffic = true;
                     break;
@@ -931,11 +815,9 @@ internal sealed class ArmyMicroController
 
     private void HandleConqueredProvinceBootstrap(
         Guid actorId,
-        double elapsed,
         IWorldReadContext world,
         WorldIntelCache cache,
-        BotBlackboard blackboard,
-        BotCommandDispatcher dispatcher)
+        ArmyCommandGate gate)
     {
         var ownedCount = 0;
         foreach (var v in world.Villages.Values)
@@ -945,19 +827,15 @@ internal sealed class ArmyMicroController
         for (var i = 0; i < ownArmiesBuffer.Count; i++)
         {
             var a = ownArmiesBuffer[i];
-            if (handledArmies.Contains(a.Id) || a.Routing || world.IsArmyEngaged(a)) continue;
+            if (gate.IsHandled(a.Id) || a.Routing || world.IsArmyEngaged(a)) continue;
             if (a.Order != "Guarding" || a.DefendingSiteId is not { } siteId) continue;
             if (!world.Villages.TryGetValue(siteId, out var defendedCity) || defendedCity.Ruined || defendedCity.Besieged
                 || defendedCity.Village.OwnerId != actorId || world.IsSiteUnderThreat(siteId))
                 continue;
 
             var gar = cache.GetVillageGarrisonProfile(siteId);
-            if (gar.TotalFighters - gar.ScoutCount >= 25
-                && dispatcher.MergeArmies(actorId, siteId, [a.Id]).Accepted)
-            {
-                blackboard.MergeOrdersCount++;
-                handledArmies.Add(a.Id);
-            }
+            if (gar.TotalFighters - gar.ScoutCount >= 25)
+                gate.TryMergeIntoVillage(a, defendedCity, "AbsorbGuard", 6.0, score: 0.70);
         }
 
         // 2. Secure any newly conquered / undefended owned village (< 25 fighters) with a nearby Idle conquering army
@@ -967,10 +845,8 @@ internal sealed class ArmyMicroController
             var gar = cache.GetVillageGarrisonProfile(city.Village.Id);
             var garrisonFighters = gar.TotalFighters - gar.ScoutCount;
             if (garrisonFighters >= 25) continue;
-            // Only trigger on a genuinely empty conquered village (garrison == 0) or when owning 2+ provinces
             if (ownedCount < 2 && garrisonFighters > 0) continue;
 
-            // Check if already protected/reinforced/merged-into by >= 20 friendly fighters
             var coveredFighters = garrisonFighters;
             var allArmies = world.Armies;
             for (var k = 0; k < allArmies.Count; k++)
@@ -980,18 +856,17 @@ internal sealed class ArmyMicroController
                 var coveringThis = (other.DefendingSiteId == city.Village.Id && other.Order is "Guarding" or "Reinforcing")
                     || (other.OwnerId == actorId && other.Order == "Merging" && other.MergeVillageId == city.Village.Id);
                 if (coveringThis)
-                    coveredFighters += CountFighters(other);
+                    coveredFighters += MilitaryHelpers.CountFighters(other);
             }
             if (coveredFighters >= 25) continue;
 
-            // Find closest Idle field army near this freshly conquered village (typically the conquering stack!)
             Army? nearestIdle = null;
             var bestDist = 220.0;
             for (var i = 0; i < ownArmiesBuffer.Count; i++)
             {
                 var a = ownArmiesBuffer[i];
-                if (handledArmies.Contains(a.Id) || a.Routing || a.Order != "Idle" || world.IsArmyEngaged(a)) continue;
-                if (MilitaryBrain.IsLockedCastleHolder(a, actorId, world)) continue;
+                if (gate.IsHandled(a.Id) || a.Routing || a.Order != "Idle" || world.IsArmyEngaged(a)) continue;
+                if (MilitaryHelpers.IsLockedCastleHolder(a, actorId, world)) continue;
                 var p = cache.GetArmyProfile(a.Id);
                 if (p.TotalFighters < 10 || p.ScoutCount >= p.TotalFighters) continue;
                 var d = LogisticsWorld.Distance(a.Position, city.Village.Position);
@@ -1003,28 +878,17 @@ internal sealed class ArmyMicroController
             }
 
             if (nearestIdle is null) continue;
-            var armyFighters = CountFighters(nearestIdle);
+            var armyFighters = MilitaryHelpers.CountFighters(nearestIdle);
             var neededGuard = Math.Max(15, 25 - coveredFighters);
 
             if (armyFighters <= 45)
             {
-                // Merge the entire army straight into the newly conquered village (puts them behind walls + deposits loot!)
-                if (dispatcher.MergeArmies(actorId, city.Village.Id, [nearestIdle.Id]).Accepted)
-                {
-                    blackboard.MergeOrdersCount++;
-                    blackboard.ArmyAssignments[nearestIdle.Id] = new ArmyAssignment(
-                        MilitaryTaskKind.MergeRegroup, city.Village.Id, city.Village.Position, elapsed, elapsed + 8.0, 0.90, "SecureProvince");
-                    handledArmies.Add(nearestIdle.Id);
-                }
+                gate.TryMergeIntoVillage(nearestIdle, city, "SecureProvince", 8.0, score: 0.90);
             }
-            else if (FormationPlanner.PlanDetachForVillageGuard(nearestIdle, neededGuard) is { } guardSubset
-                && dispatcher.Reinforce(actorId, nearestIdle.Id, city.Village.Id, guardSubset).Accepted)
+            else if (FormationPlanner.PlanDetachForVillageGuard(nearestIdle, neededGuard) is { } guardSubset)
             {
                 // Original army takes the guard Reinforce order; newly detached surplus remainder stays Idle for MilitaryBrain this turn!
-                blackboard.DetachSplitsCount++;
-                blackboard.ArmyAssignments[nearestIdle.Id] = new ArmyAssignment(
-                    MilitaryTaskKind.DefendHome, city.Village.Id, city.Village.Position, elapsed, elapsed + 10.0, 0.90, "GuardProvince");
-                handledArmies.Add(nearestIdle.Id);
+                gate.TryDetachReinforce(nearestIdle, city.Village.Id, city.Village.Position, guardSubset, "GuardProvince", 10.0);
             }
         }
     }
@@ -1039,27 +903,5 @@ internal sealed class ArmyMicroController
                 return village.RawGarrison.GetValueOrDefault(trainings[i].Unit.UnitId) >= 1;
         }
         return false;
-    }
-
-    private static double PointToSegmentDistance(Position p, Position a, Position b)
-    {
-        var vx = b.X - a.X;
-        var vy = b.Y - a.Y;
-        var lenSq = vx * vx + vy * vy;
-        if (lenSq < 1e-6) return LogisticsWorld.Distance(p, a);
-        var t = Math.Clamp(((p.X - a.X) * vx + (p.Y - a.Y) * vy) / lenSq, 0.0, 1.0);
-        return LogisticsWorld.Distance(p, new Position(a.X + t * vx, a.Y + t * vy));
-    }
-
-    private static int CountFighters(Army army)
-    {
-        var count = 0;
-        for (var i = 0; i < army.Troops.Count; i++)
-        {
-            var role = army.Troops[i].Unit.Definition.Role;
-            if (role is not (UnitRole.Wagon or UnitRole.Governor))
-                count += army.Troops[i].Count;
-        }
-        return count;
     }
 }

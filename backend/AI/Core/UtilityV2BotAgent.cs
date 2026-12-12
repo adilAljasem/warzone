@@ -6,10 +6,10 @@ using Warzone.AI.Profiles;
 namespace Warzone.AI.Core;
 
 /// <summary>
-/// Full UtilityV2 AI agent (Sprint 4 complete):
-/// Episodic Memory -> StrategicDirector -> EconomyBrain (with Counter-Comp & Profiles) ->
-/// Geopolitical DiplomacyBrain -> ArmyMicroController (with Mongol Relocation) ->
-/// Fair Fog-of-War MilitaryBrain.
+/// Full UtilityV2 AI agent:
+/// Episodic Memory -> StrategicDirector -> EconomyBrain (Counter-Comp & Profiles) ->
+/// Geopolitical DiplomacyBrain -> ArmyMicroController -> Modular Fair Fog-of-War MilitaryBrain.
+/// All army commands are strictly gated through the single ArmyCommandGate instance.
 /// Zero legacy delegation, zero Snapshot() calls, 100% fair on all difficulties.
 /// </summary>
 internal sealed class UtilityV2BotAgent : IBotAgent
@@ -17,6 +17,7 @@ internal sealed class UtilityV2BotAgent : IBotAgent
     private readonly StrategicDirector strategicDirector = new();
     private readonly EconomyBrain economyBrain = new();
     private readonly DiplomacyBrain diplomacyBrain = new();
+    private readonly ArmyCommandGate armyGate = new();
     private readonly ArmyMicroController microController = new();
     private readonly MilitaryBrain militaryBrain = new();
 
@@ -46,11 +47,14 @@ internal sealed class UtilityV2BotAgent : IBotAgent
         // 4. Geopolitical Utility DiplomacyBrain (fair coalitions, grudge rejection, realistic pauses, endgame betrayal)
         diplomacyBrain.Act(in context, blackboard, in persProfile, in diffProfile, dispatcher);
 
-        // 5. Fast per-army tactical micro (retreat to save wounded, kiting, detach, merge, Mongol relocation)
-        var microHandled = microController.Act(in context, cache, blackboard, in plan, in diffProfile, in tribeProfile, dispatcher);
+        // 5. Initialize the single per-turn ArmyCommandGate shared by Micro and MilitaryBrain
+        armyGate.BeginTurn(player.Id, context.ReadContext, blackboard, context.Commands);
 
-        // 6. Multi-front Fair Fog-of-War Utility MilitaryBrain
+        // 6. Fast per-army tactical micro (retreat to save wounded, unblock stuck returners, kiting, detach, merge, Mongol relocation)
+        microController.Act(in context, cache, blackboard, in plan, in diffProfile, in tribeProfile, armyGate);
+
+        // 7. Modular Multi-front Fair Fog-of-War Utility MilitaryBrain
         if (diff == BotDifficulty.Hard || context.ElapsedSeconds > 8 || plan.Stance == StrategicStance.Defend || context.ReadContext.Battles.Count > 0)
-            militaryBrain.Act(in context, cache, blackboard, in plan, in diffProfile, in persProfile, in tribeProfile, dispatcher, microHandled);
+            militaryBrain.Act(in context, cache, blackboard, in plan, in diffProfile, in persProfile, in tribeProfile, armyGate);
     }
 }

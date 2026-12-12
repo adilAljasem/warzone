@@ -534,7 +534,463 @@ internal static class AiCoreChecks
                 $"Zero 0.5s target thrashing across 10 consecutive Hard bot turns (observed switches={targetSwitches})");
         }
 
+        // 10. REGRESSION: Crown Keep Mega-Stack Counterplay (Outer bots mobilize at Progress>=120s, turn Merging armies around, and/or strike empty holder village!)
+        {
+            var humanId = Guid.NewGuid();
+            var botAId = Guid.NewGuid();
+            var botBId = Guid.NewGuid();
+            var humanV = new VillageEconomy(humanId, TribeType.Persians, new(3600, 2250));
+            var botAV = new VillageEconomy(botAId, TribeType.Greeks, new(900, 3500));   // Outer bottom-left (like Purple!)
+            var botBV = new VillageEconomy(botBId, TribeType.Romans, new(900, 1000));   // Outer top-left
+            var w = new LogisticsWorld([humanV, botAV, botBV], terrainSeed: 108);
+            w.ConfigureBotContext(BotDifficulty.Hard, [botAId, botBId], [humanId]);
+
+            double t = 1805; // Crown Keep unlocks at 1800s (duration 3600s)
+            void Step(int steps = 1) { for (var s = 0; s < steps; s++) { t += 0.25; w.AdvanceEconomies(0.25, t, 2); w.Advance(0.25, t, 300, 3600); } }
+            Step();
+
+            humanV.ReceiveCargo(new(20000, 20000, 20000, 50000));
+            botAV.ReceiveCargo(new(20000, 20000, 20000, 40000));
+            botBV.ReceiveCargo(new(20000, 20000, 20000, 40000));
+
+            // Human puts a huge 450-swordsman stack on Crown Keep, leaving humanV empty!
+            humanV.ReplaceGarrison([
+                new(BaseUnit.Create(GameCatalog.Units["persians-swordsman"]), 450),
+                new(BaseUnit.Create(GameCatalog.Units["persians-wagon"]), 20)
+            ]);
+            var keepId = w.ReadCastle.Id;
+            w.Apply(humanId, new(Guid.NewGuid(), CommandKind.DispatchArmy, humanV.Village.Id,
+                Formation: new Dictionary<string, int> { ["persians-swordsman"] = 450, ["persians-wagon"] = 18 },
+                DestinationId: keepId, X: w.ReadCastle.Position.X, Y: w.ReadCastle.Position.Y), t, 300);
+
+            // Give Bot A a field army crawling back to merge into botAV + garrison, and give Bot B a full garrison
+            botAV.ReplaceGarrison([
+                new(BaseUnit.Create(GameCatalog.Units["greeks-swordsman"]), 140),
+                new(BaseUnit.Create(GameCatalog.Units["greeks-wagon"]), 10)
+            ]);
+            botBV.ReplaceGarrison([
+                new(BaseUnit.Create(GameCatalog.Units["romans-swordsman"]), 140),
+                new(BaseUnit.Create(GameCatalog.Units["romans-wagon"]), 10)
+            ]);
+            var purpleFieldId = w.ApplyWithResult(botAId, new(Guid.NewGuid(), CommandKind.DispatchArmy, botAV.Village.Id,
+                Formation: new Dictionary<string, int> { ["greeks-swordsman"] = 60, ["greeks-wagon"] = 3 },
+                X: 2250, Y: 3600, Enabled: true), t, 300)!.Value;
+
+            // Advance until Human holds Crown Keep for >= 130s (still 170s left on the clock!)
+            for (var i = 0; i < 1600 && w.ReadCastle.Progress < 130.0; i++) Step();
+            Check(w.ReadCastle.Controller == humanId && w.ReadCastle.Progress >= 130.0,
+                $"Human holds Crown Keep at >= 130s (progress={w.ReadCastle.Progress:0})");
+
+            // Put Bot A's field army into slow village-merge (simulating previously recycled army!)
+            if (w.ReadArmies.Any(a => a.Id == purpleFieldId))
+                w.Apply(botAId, new(Guid.NewGuid(), CommandKind.MergeArmies, botAV.Village.Id, TargetIds: [purpleFieldId]), t, 300);
+
+            var cmdsA = new RecordingCommands(w, () => t);
+            var cmdsB = new RecordingCommands(w, () => t);
+            w.BotAct(botAId, cmdsA, BotPersonality.Defensive, BotDifficulty.Hard, resourceSpeed: 2);
+            w.BotAct(botBId, cmdsB, BotPersonality.Economic, BotDifficulty.Hard, resourceSpeed: 2);
+
+            var botAMobilized = w.ReadArmies.Any(a => a.OwnerId == botAId && (a.Order == "Capturing" || (a.Order == "Approaching" && a.TargetId == humanV.Village.Id)));
+            var botBMobilized = w.ReadArmies.Any(a => a.OwnerId == botBId && (a.Order == "Capturing" || (a.Order == "Approaching" && a.TargetId == humanV.Village.Id)));
+            var purpleTurnedAround = w.ReadArmies.FirstOrDefault(a => a.Id == purpleFieldId)?.Order is "Capturing" or "Approaching";
+            Check(purpleTurnedAround,
+                $"Outer bot's Merging field army immediately turns around during Crown Keep crisis (order={w.ReadArmies.FirstOrDefault(a => a.Id == purpleFieldId)?.Order})");
+            Check(botAMobilized && botBMobilized,
+                $"BOTH outer bots actively contest Crown Keep or counter-attack holder's empty village at Progress>=130s (botA={botAMobilized}, botB={botBMobilized})");
+        }
+
+        // 11. PERMANENT GATE: Static Architecture Invariants Scanner (enforces Single Command Authority, Fair FoW, Zero-Snapshot/LINQ, Modularity)
+        CheckAiArchitectureInvariants(Check);
+
+        // 12. PERMANENT GATE: ArmyCommandGate Direct Runtime Safety Contract
+        CheckArmyCommandGateContract(Check, GiftTroops);
+
+        // 13. PERMANENT GATE: Live Match Invariant Watchdog (8-Player FFA w/ Crown Keep + 4v4 Team War)
+        CheckLiveMatchInvariants(Check);
+
         return checks;
+    }
+
+    private static string FindAiSourceRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null)
+        {
+            var candidate = Path.Combine(dir.FullName, "backend", "AI");
+            if (Directory.Exists(candidate)) return candidate;
+            dir = dir.Parent;
+        }
+        var cwdCandidate = Path.Combine(Directory.GetCurrentDirectory(), "backend", "AI");
+        if (Directory.Exists(cwdCandidate)) return cwdCandidate;
+        throw new DirectoryNotFoundException("Could not locate backend/AI directory from test runner.");
+    }
+
+    private static void CheckAiArchitectureInvariants(Action<bool, string> Check)
+    {
+        var aiRoot = FindAiSourceRoot();
+        var csFiles = Directory.GetFiles(aiRoot, "*.cs", SearchOption.AllDirectories);
+        Check(csFiles.Length >= 15, $"Architecture Guard located backend/AI sources ({csFiles.Length} files)");
+
+        string[] forbiddenArmyKinds =
+        [
+            "CommandKind.DispatchArmy",
+            "CommandKind.AttackArmy",
+            "CommandKind.BeginSiege",
+            "CommandKind.CaptureCastle",
+            "CommandKind.CaptureOasis",
+            "CommandKind.BurnOasis",
+            "CommandKind.BesiegeOasis",
+            "CommandKind.InterceptConvoy",
+            "CommandKind.Reinforce",
+            "CommandKind.CampArmy",
+            "CommandKind.MoveArmy",
+            "CommandKind.RecallArmy",
+            "CommandKind.Scout",
+            "CommandKind.MergeArmies"
+        ];
+
+        HashSet<string> rawGarrisonWhitelist = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "EconomyBrain.cs",
+            "FormationPlanner.cs",
+            "ArmyMicroController.cs",
+            "MilitaryTaskGenerator.cs",
+            "CombatEstimator.cs",
+            "WorldIntelCache.cs"
+        };
+
+        var commandBypassViolations = new List<string>();
+        var snapshotOrLinqViolations = new List<string>();
+        var rawGarrisonViolations = new List<string>();
+        var monolithViolations = new List<string>();
+
+        foreach (var file in csFiles)
+        {
+            var fileName = Path.GetFileName(file);
+            var relPath = Path.GetRelativePath(aiRoot, file).Replace('\\', '/');
+            var lines = File.ReadAllLines(file);
+
+            if (lines.Length > 1500)
+                monolithViolations.Add($"{relPath} ({lines.Length} lines > 1500)");
+            if (fileName.Equals("MilitaryBrain.cs", StringComparison.OrdinalIgnoreCase) && lines.Length > 300)
+                monolithViolations.Add($"{relPath} must stay a thin orchestrator ({lines.Length} lines > 300)");
+
+            for (var lineIdx = 0; lineIdx < lines.Length; lineIdx++)
+            {
+                var line = lines[lineIdx];
+                var trimmed = line.TrimStart();
+                // Ignore pure single-line/doc comments when scanning code tokens
+                if (trimmed.StartsWith("//", StringComparison.Ordinal)) continue;
+
+                // Strip inline trailing comment before token check
+                var commentPos = line.IndexOf("//", StringComparison.Ordinal);
+                var code = commentPos >= 0 ? line[..commentPos] : line;
+
+                // Gate 1: Single Command Authority — ONLY ArmyCommandGate.cs may emit army commands!
+                if (!fileName.Equals("ArmyCommandGate.cs", StringComparison.OrdinalIgnoreCase))
+                {
+                    for (var k = 0; k < forbiddenArmyKinds.Length; k++)
+                    {
+                        if (code.Contains(forbiddenArmyKinds[k], StringComparison.Ordinal))
+                            commandBypassViolations.Add($"{relPath}:{lineIdx + 1} bypasses ArmyCommandGate ({forbiddenArmyKinds[k]})");
+                    }
+                }
+
+                // Gate 2: Zero Snapshot() and zero System.Linq in hot AI code
+                if (code.Contains("Snapshot(", StringComparison.Ordinal))
+                    snapshotOrLinqViolations.Add($"{relPath}:{lineIdx + 1} calls Snapshot()");
+                if (code.Contains("using System.Linq;", StringComparison.Ordinal))
+                    snapshotOrLinqViolations.Add($"{relPath}:{lineIdx + 1} imports System.Linq");
+
+                // Gate 3: Fair Fog-of-War — RawGarrison only allowed in audited own-village files
+                if (code.Contains(".RawGarrison", StringComparison.Ordinal) && !rawGarrisonWhitelist.Contains(fileName))
+                    rawGarrisonViolations.Add($"{relPath}:{lineIdx + 1} accesses .RawGarrison outside whitelist");
+            }
+        }
+
+        Check(commandBypassViolations.Count == 0,
+            $"Architecture Gate [Single Command Authority]: ZERO army commands outside ArmyCommandGate ({string.Join("; ", commandBypassViolations)})");
+        Check(snapshotOrLinqViolations.Count == 0,
+            $"Architecture Gate [Zero-Alloc / Zero-Snapshot]: ZERO Snapshot() or System.Linq in backend/AI ({string.Join("; ", snapshotOrLinqViolations)})");
+        Check(rawGarrisonViolations.Count == 0,
+            $"Architecture Gate [Fair Fog-of-War]: .RawGarrison restricted to audited own-village modules ({string.Join("; ", rawGarrisonViolations)})");
+        Check(monolithViolations.Count == 0,
+            $"Architecture Gate [Modularity]: All AI modules <= 1500 lines & MilitaryBrain <= 300 ({string.Join("; ", monolithViolations)})");
+    }
+
+    private static void CheckArmyCommandGateContract(Action<bool, string> Check, Action<VillageEconomy, string, int> GiftTroops)
+    {
+        var botId = Guid.NewGuid();
+        var foeId = Guid.NewGuid();
+        var botV = new VillageEconomy(botId, TribeType.Romans, new(900, 900));
+        var foeV = new VillageEconomy(foeId, TribeType.Germans, new(1400, 900));
+        var w = new LogisticsWorld([botV, foeV], terrainSeed: 121);
+        double t = 500;
+        void Step(int steps = 1) { for (var s = 0; s < steps; s++) { t += 0.25; w.AdvanceEconomies(0.25, t, 1); w.Advance(0.25, t, 300, 3600); } }
+        Step();
+
+        botV.AddResources(new(12000, 12000, 12000, 20000));
+        foeV.AddResources(new(12000, 12000, 12000, 20000));
+        GiftTroops(botV, "romans-swordsman", 60);
+        GiftTroops(foeV, "germans-swordsman", 80);
+
+        var armyId = w.ApplyWithResult(botId, new(Guid.NewGuid(), CommandKind.DispatchArmy, botV.Village.Id,
+            Formation: new Dictionary<string, int> { ["romans-swordsman"] = 30 }, X: 750, Y: 900, Wagons: 0, Enabled: false), t, 300)!.Value;
+        for (var i = 0; i < 120 && w.ReadArmies.Single(a => a.Id == armyId).Order != "Idle"; i++) Step();
+
+        // Besiege botV
+        w.Apply(foeId, new(Guid.NewGuid(), CommandKind.DispatchArmy, foeV.Village.Id,
+            Formation: new Dictionary<string, int> { ["germans-swordsman"] = 80 },
+            DestinationId: botV.Village.Id, X: botV.Village.Position.X, Y: botV.Village.Position.Y,
+            Objective: AttackObjective.Blockade, Wagons: 0, Enabled: false), t, 300);
+        for (var i = 0; i < 600 && !botV.Besieged; i++) Step();
+
+        var players = new Dictionary<Guid, RoomPlayer>
+        {
+            [botId] = new(botId, "Bot", TribeType.Romans, "#2563eb", BotPersonality.Aggressive, BotDifficulty.Hard) { Economy = botV, Ready = true },
+            [foeId] = new(foeId, "Foe", TribeType.Germans, "#dc2626", BotPersonality.Aggressive, BotDifficulty.Hard) { Economy = foeV, Ready = true }
+        };
+        var rCtx = new StandaloneWorldReadContext(w, 1.0, BotDifficulty.Hard, players);
+        var bb = new BotBlackboard(botId);
+        var cmds = new RecordingCommands(w, () => t);
+        var gate = new ArmyCommandGate();
+        gate.BeginTurn(botId, rCtx, bb, cmds);
+
+        var army = w.ReadArmies.Single(a => a.Id == armyId);
+        Check(!gate.TrySafeRecallHome(army), "ArmyCommandGate blocks TrySafeRecallHome when home village is Besieged");
+        Check(!gate.TryMergeIntoVillage(army, botV, "Recycle", 8.0), "ArmyCommandGate blocks TryMergeIntoVillage when village is Besieged");
+
+        // Test commit lock & same-target stability & single-order-per-turn guard
+        var foeArmy = w.ReadArmies.First(a => a.OwnerId == foeId);
+        var task = new MilitaryTask(MilitaryTaskKind.AttackArmy, foeArmy.Id, foeArmy.Position, 0.80, ForceProfile.Empty, 1.0, false,
+            FormationPurpose.FastRaid, AttackObjective.Raid, OasisMode.Capture, 2, "Engage");
+        Check(gate.TryExecuteTask(army, task, BotDifficulty.Hard, 0.80, commitSeconds: 12.0), "ArmyCommandGate accepts valid initial army order");
+        Check(gate.EvaluateReassignment(army, MilitaryTaskKind.AttackArmy, foeV.Village.Id, 0.99, isEmergency: true) == ReassignVerdict.BlockedByHandled,
+            "ArmyCommandGate prevents issuing a second conflicting order to the same army in the same turn");
+
+        // Next turn (0.5s later): army is actively attacking foeArmy within MinCommitUntil
+        Step(2);
+        gate.BeginTurn(botId, rCtx, bb, cmds);
+        Check(gate.EvaluateReassignment(army, MilitaryTaskKind.AttackArmy, foeArmy.Id, 0.80, isEmergency: false) == ReassignVerdict.AlreadyOnTarget,
+            "ArmyCommandGate returns AlreadyOnTarget for same-target no-op");
+        Check(gate.EvaluateReassignment(army, MilitaryTaskKind.RaidVillage, foeV.Village.Id, 0.90, isEmergency: false) == ReassignVerdict.BlockedByCommitLock,
+            "ArmyCommandGate blocks low-margin target switch inside MinCommitUntil window");
+    }
+
+    private static void CheckLiveMatchInvariants(Action<bool, string> Check)
+    {
+        // Watchdog Match A: 8-player FFA Hard bots with early Crown Keep unlock (420s simulated)
+        RunMatchWatchdog(
+            label: "8-Bot FFA w/ Crown Keep",
+            room: GameRoom.CreateBotMatch(
+                "WatchdogFFA",
+                new RoomSettings(Capacity: 8, DurationMinutes: 30, ShieldMinutes: 0, ResourceSpeed: 4, BotCount: 8, BotDifficulty: BotDifficulty.Hard, CastleUnlockMinutes: 3),
+                DateTimeOffset.UtcNow,
+                speedMultiplier: 1),
+            durationSeconds: 420.0,
+            Check: Check);
+
+        // Watchdog Match B: 4v4 Team War Hard bots (260s simulated; eliminates 3 teammates mid-match to verify survivor never freezes!)
+        var teamHost = Guid.NewGuid();
+        var teamRoom = new GameRoom(
+            teamHost, "Human4v4", TribeType.Romans, "Watchdog4v4",
+            new RoomSettings(Capacity: 8, DurationMinutes: 30, ShieldMinutes: 0, ResourceSpeed: 4, BotCount: 7, BotDifficulty: BotDifficulty.Hard, CastleUnlockMinutes: 15),
+            DateTimeOffset.UtcNow);
+        var teamLobbyPlayers = teamRoom.Players.Values.ToArray();
+        for (var pIdx = 0; pIdx < teamLobbyPlayers.Length; pIdx++)
+            teamRoom.ChangeTeam(teamHost, teamLobbyPlayers[pIdx].Id, pIdx < 4 ? 1 : 2);
+        teamRoom.SetReady(teamHost, true);
+        teamRoom.Start(teamHost, _ => true);
+
+        RunMatchWatchdog(
+            label: "4v4 Team War",
+            room: teamRoom,
+            durationSeconds: 260.0,
+            Check: Check,
+            midMatchEventAtSeconds: 140.0,
+            midMatchAction: r =>
+            {
+                // Knock out 3 players from Team 1 to stress-test the 4th surviving bot!
+                var team1 = r.Players.Values.Where(p => p.Team == 1).Take(3).ToList();
+                var team2Winner = r.Players.Values.FirstOrDefault(p => p.Team == 2);
+                if (team2Winner is null) return;
+                foreach (var victim in team1)
+                {
+                    if (victim.Economy is { Ruined: false } v)
+                        v.ChangeOwner(team2Winner.Id, null);
+                }
+            });
+    }
+
+    private static void RunMatchWatchdog(
+        string label,
+        GameRoom room,
+        double durationSeconds,
+        Action<bool, string> Check,
+        double? midMatchEventAtSeconds = null,
+        Action<GameRoom>? midMatchAction = null)
+    {
+        var idleSince = new Dictionary<Guid, (double Since, Position Pos)>();
+        var stuckReturnSince = new Dictionary<Guid, double>();
+        var lastTarget = new Dictionary<Guid, Guid>();
+        var recentTargetSwitches = new Dictionary<Guid, Queue<double>>();
+
+        var freezeViolations = new List<string>();
+        var thrashViolations = new List<string>();
+        var besiegedReturnViolations = new List<string>();
+        var passiveCastleViolations = new List<string>();
+
+        var midEventFired = false;
+        var nextSampleAt = 2.0;
+        var steps = (int)(durationSeconds / 0.25);
+
+        for (var step = 0; step < steps && room.Status == RoomStatus.Running; step++)
+        {
+            room.Advance(0.25);
+            var now = room.ElapsedSeconds;
+
+            if (!midEventFired && midMatchEventAtSeconds is { } evAt && now >= evAt)
+            {
+                midEventFired = true;
+                midMatchAction?.Invoke(room);
+            }
+
+            if (now < nextSampleAt) continue;
+            nextSampleAt = now + 2.0;
+
+            var ctx = room.WorldReadContext!;
+            var liveArmies = ctx.Armies;
+            var liveIds = new HashSet<Guid>(liveArmies.Count);
+            var liveTargets = new HashSet<Guid>(liveArmies.Count + ctx.Villages.Count + ctx.Oases.Count + ctx.Convoys.Count + 1)
+            {
+                ctx.Castle.Id
+            };
+            foreach (var v in ctx.Villages.Values) if (!v.Ruined) liveTargets.Add(v.Village.Id);
+            for (var o = 0; o < ctx.Oases.Count; o++) liveTargets.Add(ctx.Oases[o].Id);
+            for (var c = 0; c < ctx.Convoys.Count; c++) liveTargets.Add(ctx.Convoys[c].Id);
+            for (var a = 0; a < liveArmies.Count; a++) liveTargets.Add(liveArmies[a].Id);
+
+            // Track alive bot owners (at least 1 non-ruined village)
+            var aliveBots = new HashSet<Guid>();
+            foreach (var v in ctx.Villages.Values)
+            {
+                if (!v.Ruined && room.Players.TryGetValue(v.Village.OwnerId, out var rp) && rp.IsBot)
+                    aliveBots.Add(rp.Id);
+            }
+
+            for (var i = 0; i < liveArmies.Count; i++)
+            {
+                var army = liveArmies[i];
+                liveIds.Add(army.Id);
+                if (!aliveBots.Contains(army.OwnerId)) continue;
+
+                var fighters = 0;
+                var scouts = 0;
+                for (var t = 0; t < army.Troops.Count; t++)
+                {
+                    var role = army.Troops[t].Unit.Definition.Role;
+                    if (role is not (UnitRole.Wagon or UnitRole.Governor)) fighters += army.Troops[t].Count;
+                    if (role == UnitRole.Scout) scouts += army.Troops[t].Count;
+                }
+                var isHealthyCombatArmy = fighters >= 18 && scouts < fighters;
+
+                // 1. Anti-Freeze Invariant: no healthy unengaged Idle army stays motionless > 35s
+                if (isHealthyCombatArmy && army.Order == "Idle" && !army.Routing && !ctx.IsArmyEngaged(army))
+                {
+                    if (!idleSince.TryGetValue(army.Id, out var rec) || LogisticsWorld.Distance(rec.Pos, army.Position) > 15.0)
+                        idleSince[army.Id] = (now, army.Position);
+                    else if (now - rec.Since > 35.0)
+                    {
+                        freezeViolations.Add($"t={now:0}s army={army.Id.ToString()[..6]} idle for {now - rec.Since:0}s (fighters={fighters})");
+                        idleSince[army.Id] = (now, army.Position);
+                    }
+                }
+                else
+                {
+                    idleSince.Remove(army.Id);
+                }
+
+                // 2. Anti-Besieged-Return-Freeze Invariant: no army stuck Returning/Merging into besieged/lost village > 5s
+                var stuckReturn = army.Order == "Returning"
+                    && (!ctx.Villages.TryGetValue(army.HomeVillageId, out var home) || home.Ruined || home.Besieged || home.Village.OwnerId != army.OwnerId);
+                var stuckMerge = army.Order == "Merging" && army.MergeVillageId is { } mvId
+                    && (!ctx.Villages.TryGetValue(mvId, out var mv) || mv.Ruined || mv.Besieged || mv.Village.OwnerId != army.OwnerId);
+                if (fighters > 0 && !army.Routing && (stuckReturn || stuckMerge))
+                {
+                    if (!stuckReturnSince.TryGetValue(army.Id, out var since))
+                        stuckReturnSince[army.Id] = now;
+                    else if (now - since > 5.0)
+                    {
+                        besiegedReturnViolations.Add($"t={now:0}s army={army.Id.ToString()[..6]} stuck in {army.Order} for {now - since:0.0}s");
+                        stuckReturnSince[army.Id] = now;
+                    }
+                }
+                else
+                {
+                    stuckReturnSince.Remove(army.Id);
+                }
+
+                // 3. Anti-Thrash Invariant: no army switches away from a STILL-ALIVE target > 2 times inside any 10s window
+                if (army.TargetId is { } curTarget && army.Order is not ("Idle" or "Battle" or "Returning" or "Guarding"))
+                {
+                    if (lastTarget.TryGetValue(army.Id, out var prevTarget) && prevTarget != curTarget && liveTargets.Contains(prevTarget))
+                    {
+                        if (!recentTargetSwitches.TryGetValue(army.Id, out var q))
+                        {
+                            q = new Queue<double>();
+                            recentTargetSwitches[army.Id] = q;
+                        }
+                        q.Enqueue(now);
+                        while (q.Count > 0 && now - q.Peek() > 10.0) q.Dequeue();
+                        if (q.Count >= 3)
+                        {
+                            thrashViolations.Add($"t={now:0}s army={army.Id.ToString()[..6]} switched live targets {q.Count}x in 10s");
+                            q.Clear();
+                        }
+                    }
+                    lastTarget[army.Id] = curTarget;
+                }
+            }
+
+            // 4. Anti-Passive-Castle-Loss Invariant: when any player holds Crown Keep >= 165s, >= 50% of enemy bots with forces actively engage!
+            if (ctx.Castle.Active && ctx.Castle.Controller is { } holderId && ctx.Castle.Progress >= 165.0)
+            {
+                var capableEnemies = 0;
+                var mobilizedEnemies = 0;
+                foreach (var botId in aliveBots)
+                {
+                    if (ctx.AreAllied(botId, holderId)) continue;
+                    var hasForce = liveArmies.Any(a => a.OwnerId == botId && !a.Routing && MilitaryHelpers.CountFighters(a) >= 16)
+                        || ctx.Villages.Values.Any(v => !v.Ruined && v.Village.OwnerId == botId && v.RawGarrison.Values.Sum() >= 25);
+                    if (!hasForce) continue;
+                    capableEnemies++;
+
+                    var mobilized = liveArmies.Any(a => a.OwnerId == botId && !a.Routing && (
+                        a.Order == "Capturing"
+                        || (a.TargetId is { } tid && ctx.Villages.TryGetValue(tid, out var tv) && ctx.AreAllied(holderId, tv.Village.OwnerId))
+                        || (a.TargetId is { } aid && liveArmies.Any(e => e.Id == aid && ctx.AreAllied(holderId, e.OwnerId)))));
+                    if (mobilized) mobilizedEnemies++;
+                }
+                if (capableEnemies >= 2 && mobilizedEnemies * 2 < capableEnemies)
+                    passiveCastleViolations.Add($"t={now:0}s progress={ctx.Castle.Progress:0}s mobilized={mobilizedEnemies}/{capableEnemies}");
+            }
+
+            // Prune dead army trackers
+            foreach (var deadId in idleSince.Keys.Where(id => !liveIds.Contains(id)).ToList()) idleSince.Remove(deadId);
+            foreach (var deadId in stuckReturnSince.Keys.Where(id => !liveIds.Contains(id)).ToList()) stuckReturnSince.Remove(deadId);
+            foreach (var deadId in lastTarget.Keys.Where(id => !liveIds.Contains(id)).ToList()) lastTarget.Remove(deadId);
+            foreach (var deadId in recentTargetSwitches.Keys.Where(id => !liveIds.Contains(id)).ToList()) recentTargetSwitches.Remove(deadId);
+        }
+
+        Check(room.Status != RoomStatus.Faulted, $"Watchdog [{label}]: match completed cleanly without faulting");
+        Check(freezeViolations.Count == 0,
+            $"Watchdog [{label}] Anti-Freeze: ZERO healthy Idle armies motionless > 35s ({string.Join("; ", freezeViolations.Take(3))})");
+        Check(besiegedReturnViolations.Count == 0,
+            $"Watchdog [{label}] Anti-Besieged-Return-Freeze: ZERO armies stuck Returning/Merging > 5s ({string.Join("; ", besiegedReturnViolations.Take(3))})");
+        Check(thrashViolations.Count == 0,
+            $"Watchdog [{label}] Anti-Thrash: ZERO armies switching live targets >= 3x in 10s ({string.Join("; ", thrashViolations.Take(3))})");
+        Check(passiveCastleViolations.Count == 0,
+            $"Watchdog [{label}] Anti-Passive-Castle-Loss: >= 50% of capable enemies mobilize past 165s ({string.Join("; ", passiveCastleViolations.Take(3))})");
     }
 
     private sealed class RecordingCommands(LogisticsWorld world, Func<double> now) : IGameCommands
