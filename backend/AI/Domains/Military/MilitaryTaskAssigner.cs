@@ -335,7 +335,7 @@ internal sealed class MilitaryTaskAssigner
                 {
                     oasisAffinityBonus = village.OwnedOases == 0 ? 0.16 : 0.10;
                 }
-                else if (!nearestOwnerCity.Besieged && !nearestOwnerCity.Relocating && dist > nearestDist * 1.25)
+                else if (!nearestOwnerCity.Besieged && !nearestOwnerCity.Relocating && !nearestOwnerCity.FoodShortage && nearestOwnerCity.Resources.Wheat >= 300 && dist > nearestDist * 1.25)
                 {
                     var nearGar = cache.GetVillageGarrisonProfile(nearestOwnerCity.Village.Id);
                     if (nearGar.TotalFighters - nearGar.ScoutCount >= minFighters + reserve)

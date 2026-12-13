@@ -106,11 +106,12 @@ internal sealed class ArmyCommandGate
         var hasAssign = blackboard.ArmyAssignments.TryGetValue(army.Id, out var assign);
         var commitActive = hasAssign && elapsed < assign!.MinCommitUntil;
 
-        // Non-emergency waves MUST NEVER yank armies already executing an active mission (prevents 0.5s thrashing).
+        // Non-emergency waves MUST NEVER yank armies already executing an active offensive mission (prevents 0.5s thrashing),
+        // while still allowing uncommitted surplus Capturing/Guarding armies that IsAssignableArmy already cleared.
         if (!task.IsEmergency)
         {
             if (army.Order is "Idle" or "Camped") return true;
-            if (army.Order == "Marching" && !commitActive) return true;
+            if (army.Order is "Marching" or "Guarding" or "Capturing" && !commitActive) return true;
             return false;
         }
 

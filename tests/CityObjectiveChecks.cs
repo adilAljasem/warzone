@@ -163,6 +163,34 @@ internal static class CityObjectiveChecks
             razeRealm.Until(() => razeRealm.B.Ruined, 2500);
             Check(razeOasis.OwnerId is null && razeOasis.VillageId is null,
                 "Razing a village to ruins still neutralizes its attached oases");
+
+            // Regression: Stable village numbering (#1, #2, #3) follows acquisition/conquest order even when conquering an earlier-slot village!
+            var orderRealm = new Realm();
+            var pC = orderRealm.C.Village.OwnerId;
+            // Give C enough troops + governors to conquer B first, then A (even though A and B were created BEFORE C in the villages dictionary!)
+            orderRealm.C.ReceiveGift([
+                new(BaseUnit.Create(GameCatalog.Units["germans-swordsman"]), 260),
+                new(BaseUnit.Create(GameCatalog.Units["germans-governor"]), 6),
+                new(BaseUnit.Create(GameCatalog.Units["germans-wagon"]), 12)
+            ]);
+            orderRealm.C.AddResources(new(50000, 50000, 50000, 50000));
+            orderRealm.World.Apply(pC, new(Guid.NewGuid(), CommandKind.DispatchArmy, orderRealm.C.Village.Id,
+                Formation: new Dictionary<string, int> { ["germans-swordsman"] = 120, ["germans-governor"] = 3, ["germans-wagon"] = 5 },
+                Wagons: 0, DestinationId: orderRealm.B.Village.Id, Objective: AttackObjective.Conquest), orderRealm.Now, 0);
+            orderRealm.Until(() => orderRealm.B.Village.OwnerId == pC, 1600);
+            var after2 = orderRealm.World.Snapshot(pC).Warfare!.Settlements.Where(s => s.OwnerId == pC && !s.Ruined).Select(s => s.Id).ToArray();
+            Check(after2.Length == 2 && after2[0] == orderRealm.C.Village.Id && after2[1] == orderRealm.B.Village.Id,
+                "After conquering 2nd village (earlier dictionary slot), original capital stays #1 and conquered village is #2");
+
+            orderRealm.World.Apply(pC, new(Guid.NewGuid(), CommandKind.DispatchArmy, orderRealm.C.Village.Id,
+                Formation: new Dictionary<string, int> { ["germans-swordsman"] = 120, ["germans-governor"] = 3, ["germans-wagon"] = 5 },
+                Wagons: 0, DestinationId: orderRealm.A.Village.Id, Objective: AttackObjective.Conquest), orderRealm.Now, 0);
+            orderRealm.Until(() => orderRealm.A.Village.OwnerId == pC, 1600);
+            var after3 = orderRealm.World.Snapshot(pC).Warfare!.Settlements.Where(s => s.OwnerId == pC && !s.Ruined).Select(s => s.Id).ToArray();
+            Check(after3.Length == 3 && after3[0] == orderRealm.C.Village.Id && after3[1] == orderRealm.B.Village.Id && after3[2] == orderRealm.A.Village.Id,
+                "After conquering 3rd village (slot 0), numbering remains strictly [#1 Original Capital, #2 First Conquered, #3 Second Conquered]");
+            Check(orderRealm.World.Primary(pC)?.Village.Id == orderRealm.C.Village.Id,
+                "Primary(actor) stays anchored on the original capital after conquering earlier-slot villages");
         }
         return checks;
     }

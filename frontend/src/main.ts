@@ -2479,19 +2479,15 @@ function villagePanel() {
     const mine = city.ownerId === state!.you, scouted = !mine ? scoutedSiteUnits(city.id, city.position) : null;
     const vInfo = villageIndexInfo(city.id, city.ownerId);
     const attachedOases = (state!.world?.oases ?? []).filter(o => o.villageId === city.id && o.ownerId === city.ownerId && (o.burnedRemainingSeconds ?? 0) <= 0);
-    const attachedOasesHtml = `<section class="village-oases" style="margin:8px 0;padding:8px 10px;border-radius:8px;background:rgba(20,54,40,0.45);border:1px solid rgba(217,195,147,0.28);">
-        <div class="stat-line"><h3>${isAr ? '🌴 الواحات التابعة لهذه القرية' : '🌴 Attached Oases'}</h3><b>${attachedOases.length}</b></div>
-        ${attachedOases.length
-            ? `<div style="display:flex;flex-direction:column;gap:5px;margin-top:6px;">${attachedOases.map(o => {
-                const oName = isAr ? t(o.name) : o.name;
-                const lvl = o.level > 0 ? (isAr ? `مستوى ${o.level}` : `Lvl ${o.level}`) : (isAr ? 'مستوى 0' : 'Lvl 0');
-                return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 6px;border-radius:6px;background:rgba(0,0,0,0.22);">
-                    <span style="display:flex;align-items:center;gap:6px;">${icon(o.resource.toLowerCase())}<b>${esc(oName)}</b><small class="muted">${lvl}</small></span>
-                    <button type="button" class="mini-pill" data-action="focus-oasis" data-id="${o.id}">${isAr ? '📍 عرض' : '📍 View'}</button>
-                </div>`;
-            }).join('')}</div>${!mine && !city.ruined ? `<small class="positive" style="display:block;margin-top:6px;">${isAr ? `⚔ عند احتلال هذه القرية، ستنتقل معها هذه الواحات (${attachedOases.length}) تلقائيًا.` : `⚔ Conquering this village transfers these ${attachedOases.length} oasis(es) to you automatically.`}</small>` : ''}`
-            : `<small class="muted">${isAr ? 'لا توجد واحات تابعة لهذه القرية حاليًا.' : 'No oases are currently linked to this village.'}</small>`}
-    </section>`;
+    const attachedOasesHtml = attachedOases.length
+        ? `<div class="stat-line village-oases-line" data-no-translate><span>${isAr ? `الواحات (${attachedOases.length})` : `Oases (${attachedOases.length})`}</span><span class="village-oasis-chips">${attachedOases.map(o => {
+            const oName = isAr ? t(o.name) : o.name;
+            const tipText = !mine && !city.ruined
+                ? (isAr ? `${oName} · مستوى ${o.level} (تنتقل مع القرية عند الاحتلال)` : `${oName} · Lvl ${o.level} (transfers on conquest)`)
+                : (isAr ? `${oName} · مستوى ${o.level}` : `${oName} · Lvl ${o.level}`);
+            return `<button type="button" class="village-oasis-chip" data-action="focus-oasis" data-id="${o.id}" title="${esc(tipText)}">${icon(o.resource.toLowerCase())}<span>L${o.level}</span></button>`;
+        }).join('')}</span></div>`
+        : `<div class="stat-line"><span>${isAr ? 'الواحات' : 'Oases'}</span><b class="muted">0</b></div>`;
     const stationedFormation: Record<string, number> = {};
     for (const a of (state!.world?.armies ?? []).filter(a => a.order === "Guarding" && a.defendingSiteId === city.id))
         for (const [unitId, count] of Object.entries(a.formation ?? {}))

@@ -90,14 +90,16 @@ internal sealed class EconomyBrain
         var oasisWheatIncome = EstimateOwnedOasisWheatPerMin(village, actorId, world);
         var fieldUpkeep = cache.GetVillageFieldUpkeep(village.Village.Id);
         var effectiveWheatNet = homeWheatNet + oasisWheatIncome - fieldUpkeep;
-        var wheatState = EvaluateWheatState(village, effectiveWheatNet, tribeProfile.WheatCautionMultiplier, out var runwayMinutes);
+        var wheatState = EvaluateWheatState(village, homeWheatNet, effectiveWheatNet, tribeProfile.WheatCautionMultiplier, out var runwayMinutes);
 
         var vid = village.Village.Id;
-        if (wheatState == WheatBudgetState.Crisis)
+        var persistentDeficit = wheatState == WheatBudgetState.Crisis || (village.FoodShortage && homeWheatNet < -10.0) || (homeWheatNet < -15.0 && village.Resources.Wheat < 300);
+        if (persistentDeficit)
         {
             if (blackboard.GetWheatDeficitSince(vid) < 0)
                 blackboard.VillageWheatDeficitSince[vid] = elapsed;
-            CancelOwnMarketOffers(village, actorId, world, dispatcher, cancelAll: true);
+            if (wheatState == WheatBudgetState.Crisis)
+                CancelOwnMarketOffers(village, actorId, world, dispatcher, cancelAll: true);
         }
         else
         {
@@ -114,15 +116,15 @@ internal sealed class EconomyBrain
             TryEmergencyWheatSwap(village, actorId, dispatcher, elapsed, blackboard);
             homeWheatNet = village.NetWheatPerMinute(resourceSpeed);
             effectiveWheatNet = homeWheatNet + oasisWheatIncome - fieldUpkeep;
-            wheatState = EvaluateWheatState(village, effectiveWheatNet, tribeProfile.WheatCautionMultiplier, out runwayMinutes);
+            wheatState = EvaluateWheatState(village, homeWheatNet, effectiveWheatNet, tribeProfile.WheatCautionMultiplier, out runwayMinutes);
         }
 
         // 3. AutoQueue balancing (combat lanes + Counter-Composition + Tribe identity)
         ManageAutoQueue(village, actorId, in persProfile, in diffProfile, in tribeProfile, in counterHint, wheatState, effectiveWheatNet, dispatcher);
 
         // 3.5. Conquest Governor Priority: once MainHall >= 5, train up to 2-3 Governors BEFORE building passes drain all resources,
-        // ONLY when the village already has a real defensive garrison (>= 25 fighters) and logistics (>= 2 wagons) regardless of stage!
-        var totalWagonsNow = GetRoleAvailable(village, UnitRole.Wagon) + village.ReservedTradeWagons;
+        // ONLY when the village already has a real defensive garrison (>= 25 fighters) and native logistics (>= 2 wagons) regardless of stage!
+        var totalWagonsNow = GetNativeRoleAvailable(village, UnitRole.Wagon) + village.ReservedTradeWagons;
         if (wheatState != WheatBudgetState.Crisis && village.BuildingLevel(BuildingType.MainHall) >= 5
             && !village.HasJobInLane("MainHall")
             && garrisonFighters >= 25 && totalWagonsNow >= 2)
@@ -174,18 +176,23 @@ internal sealed class EconomyBrain
                 TryUpgradeOwnedOasis(village, actorId, personality, difficulty, world, dispatcher, cache, blackboard);
         }
 
-        // 8. Last-resort sustained-starvation disband (only after >= 20s continuous real FoodShortage)
+        // 8. Last-resort sustained-starvation disband (only after >= 20s continuous real FoodShortage or chronic wheat collapse)
         var deficitSince = blackboard.GetWheatDeficitSince(vid);
-        if (wheatState == WheatBudgetState.Crisis && village.FoodShortage && !village.Besieged
-            && effectiveWheatNet < -25.0 && garrisonFighters >= 100
+        if ((wheatState == WheatBudgetState.Crisis || (village.FoodShortage && homeWheatNet < -10.0))
+            && !village.Besieged
+            && Math.Min(effectiveWheatNet, homeWheatNet) < -10.0 && garrisonFighters >= 50
             && deficitSince >= 0 && elapsed - deficitSince >= 20.0)
         {
-            TrySustainedStarvationTrim(village, actorId, effectiveWheatNet, garrisonFighters, dispatcher, blackboard);
+            TrySustainedStarvationTrim(village, actorId, Math.Min(effectiveWheatNet, homeWheatNet), garrisonFighters, dispatcher, blackboard);
         }
     }
 
     internal static double EstimateOwnedOasisWheatPerMin(VillageEconomy village, Guid actorId, IWorldReadContext world)
     {
+        // Only count oasis wheat if this village actually owns native wagons capable of collecting oases!
+        if (GetNativeRoleAvailable(village, UnitRole.Wagon) + village.ReservedTradeWagons <= 0)
+            return 0.0;
+
         var income = 0.0;
         var oases = world.Oases;
         var elapsed = world.ElapsedSeconds;
@@ -201,12 +208,13 @@ internal sealed class EconomyBrain
         return income;
     }
 
-    private static WheatBudgetState EvaluateWheatState(VillageEconomy village, double effectiveWheatNet, double cautionMultiplier, out double runwayMinutes)
+    private static WheatBudgetState EvaluateWheatState(VillageEconomy village, double homeWheatNet, double effectiveWheatNet, double cautionMultiplier, out double runwayMinutes)
     {
         var wheat = village.Resources.Wheat;
         runwayMinutes = effectiveWheatNet >= 0.0 ? 999.0 : wheat / Math.Max(1.0, -effectiveWheatNet);
 
-        if ((village.FoodShortage && effectiveWheatNet < 0.0) || (effectiveWheatNet < -15.0 && runwayMinutes < 1.5 * cautionMultiplier))
+        if ((village.FoodShortage && (effectiveWheatNet < 0.0 || homeWheatNet < 0.0))
+            || (effectiveWheatNet < -15.0 && runwayMinutes < 1.5 * cautionMultiplier))
             return WheatBudgetState.Crisis;
 
         var tightFloor = (long)(Math.Max(500L, village.Capacity / 4) * cautionMultiplier);
@@ -244,6 +252,19 @@ internal sealed class EconomyBrain
         {
             if (kv.Value <= 0) continue;
             if (GameCatalog.Units.TryGetValue(kv.Key, out var def) && def.Role == role)
+                total += kv.Value;
+        }
+        return total;
+    }
+
+    private static int GetNativeRoleAvailable(VillageEconomy village, UnitRole role)
+    {
+        var tribe = village.Village.Tribe;
+        var total = 0;
+        foreach (var kv in village.RawGarrison)
+        {
+            if (kv.Value <= 0) continue;
+            if (GameCatalog.Units.TryGetValue(kv.Key, out var def) && def.Role == role && def.TribeType == tribe)
                 total += kv.Value;
         }
         return total;
@@ -820,8 +841,8 @@ internal sealed class EconomyBrain
             return dispatcher.Train(actorId, training.QueueId, qty).Accepted;
         }
 
-        // 1. Supply Wagons (essential for logistics & oases, allowed even when wheat is tight)
-        var totalWagons = GetRoleAvailable(village, UnitRole.Wagon) + village.ReservedTradeWagons;
+        // 1. Supply Wagons (must count NATIVE tribe wagons because oasis/trade/supply logistics require native wagons!)
+        var totalWagons = GetNativeRoleAvailable(village, UnitRole.Wagon) + village.ReservedTradeWagons;
         if (totalWagons < desiredWagons)
             TryTrainRole(UnitRole.Wagon, Math.Min(2, desiredWagons - totalWagons), bypassWheatGuard: true);
 
@@ -1251,7 +1272,7 @@ internal sealed class EconomyBrain
         var oases = world.Oases;
         var allArmies = world.Armies;
         var homePos = village.Village.Position;
-        var spareWagons = GetRoleAvailable(village, UnitRole.Wagon);
+        var spareWagons = GetNativeRoleAvailable(village, UnitRole.Wagon);
 
         for (var i = 0; i < oases.Count; i++)
         {

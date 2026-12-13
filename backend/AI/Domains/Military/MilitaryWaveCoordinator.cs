@@ -90,7 +90,7 @@ internal sealed class MilitaryWaveCoordinator
                 if (!gate.CanDraftIntoWave(army, task)) continue;
                 var p = cache.GetOrComputeArmyProfile(army, world);
                 if (p.TotalFighters < (desperateLastStand ? 10 : 15) || p.ScoutCount >= p.TotalFighters) continue;
-                if (LogisticsWorld.Distance(army.Position, task.Position) > 2200.0) continue;
+                if (LogisticsWorld.Distance(army.Position, task.Position) > 3400.0) continue;
 
                 var soloEff = taskSupport.TotalFighters > 0 ? CombatEstimator.Combine(in p, in taskSupport) : p;
                 if (!desperateLastStand && CombatEstimator.EstimateBattle(soloEff, task.ExpectedDefense, task.WallMultiplier, task.IsSiege).WinConfidence >= minConf)
@@ -159,7 +159,7 @@ internal sealed class MilitaryWaveCoordinator
             if (!gate.CanDraftIntoWave(army, waveTask)) continue;
             var p = cache.GetOrComputeArmyProfile(army, world);
             if (p.TotalFighters < (waveLastStand ? 10 : 15) || p.ScoutCount >= p.TotalFighters) continue;
-            if (LogisticsWorld.Distance(army.Position, waveTask.Position) > 2200.0) continue;
+            if (LogisticsWorld.Distance(army.Position, waveTask.Position) > 3400.0) continue;
             waveArmyBuffer.Add(army);
         }
 

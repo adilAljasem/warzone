@@ -90,27 +90,27 @@ internal sealed class BotOrchestrator
     public void Tick(GameRoom room, LogisticsWorld world, IWorldReadContext readContext, double elapsedSeconds)
     {
         dueBuffer.Clear();
-        var totalBots = 0;
+        var aliveBots = 0;
 
         foreach (var player in room.Players.Values)
         {
             if (!player.IsBot) continue;
-            totalBots++;
+            player.Economy = world.Primary(player.Id);
+            if (player.Economy is null) continue;
+
+            aliveBots++;
             if (player.NextBotAction <= elapsedSeconds)
                 dueBuffer.Add(player);
         }
 
         if (dueBuffer.Count == 0) return;
 
-        // Soft per-tick time-slicing guard: cap bursts to half the room's bots (min 4)
+        // Soft per-tick time-slicing guard: cap bursts to half the room's alive bots (min 4)
         // so staggered bots cannot pile up into a single lock-holding spike.
-        var maxBotsThisTick = Math.Max(4, (totalBots + 1) / 2);
+        // Leave deferred bots' NextBotAction untouched so they keep strict FIFO priority on the very next tick.
+        var maxBotsThisTick = Math.Max(4, (aliveBots + 1) / 2);
         if (dueBuffer.Count > maxBotsThisTick)
-        {
             dueBuffer.Sort(static (a, b) => a.NextBotAction.CompareTo(b.NextBotAction));
-            for (var i = maxBotsThisTick; i < dueBuffer.Count; i++)
-                dueBuffer[i].NextBotAction = elapsedSeconds + GameLoop.StepSeconds;
-        }
 
         // Refresh shared room intel at most once per 0.5s window across all bots
         IntelCache.EnsureFresh(readContext);

@@ -134,7 +134,7 @@ public sealed partial class LogisticsWorld
                 villages[attacker.HomeVillageId].LoseDeployed(1);
                 attacker.Troops = Array.AsReadOnly(attacker.Troops.Select(x => x == governor ? x.Count > 1 ? new TroopStack(x.Unit, x.Count - 1) : null : x)
                     .Where(x => x is not null).Cast<TroopStack>().ToArray());
-                city.ChangeOwner(attacker.OwnerId, fallback);
+                city.ChangeOwner(attacker.OwnerId, fallback, ++nextOwnershipOrder);
                 city.SetHardBotBonuses(hardBotOwners.Contains(attacker.OwnerId), fairHardBotOwners.Contains(attacker.OwnerId));
                 Note(attacker.OwnerId, now, "The city's loyalty reached zero. Your governor has established a new province.");
                 Note(former, now, "Your city has been conquered.");
@@ -383,7 +383,10 @@ public sealed partial class LogisticsWorld
         return new(reason, winners, ranks);
     }
     private WarfareSnapshot WarfareSnapshot(Guid viewer) => new(
-        villages.Values.Select(x => new SettlementSnapshot(x.Village.Id, x.Village.OwnerId, x.Village.Tribe, x.Village.Position, x.Village.Level,
+        villages.Values
+            .OrderBy(x => x.OwnershipOrder)
+            .ThenBy(x => x.Village.Id)
+            .Select(x => new SettlementSnapshot(x.Village.Id, x.Village.OwnerId, x.Village.Tribe, x.Village.Position, x.Village.Level,
             x.Ruined, x.Besieged, Math.Max(0, x.RelocateAfter - warTime), x.Biome, x.Ruined ? 0 : Math.Max(0, x.RaidedUntil - warTime), x.RelocateTarget)).ToArray(),
         battles.Select(x => new BattleSnapshot(x.Id, x.Attacker.Position, x.Attacker.Id, x.Convoy?.Id ?? x.Defender.Id, x.Attacker.OwnerId, x.Defender.OwnerId,
             x.Convoy is null ? "Army" : "Convoy", Math.Max(0, (x.Status == "Active" ? warTime : x.Ended) - x.Started), x.Round,

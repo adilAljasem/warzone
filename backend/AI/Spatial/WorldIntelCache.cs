@@ -95,17 +95,22 @@ internal sealed class WorldIntelCache
             var profile = CombatEstimator.FromArmy(army, smithyLevel);
             armyProfiles[army.Id] = profile;
 
+            var upkeepVillageId = world.Villages.TryGetValue(army.SupplyVillageId, out var supplyHome)
+                && !supplyHome.Ruined && supplyHome.Village.OwnerId == army.OwnerId
+                ? army.SupplyVillageId
+                : army.HomeVillageId;
+
             if (army.Order != "Guarding" || army.DefendingSiteId is null)
             {
-                // Armies guarding own oasis can eat from oasis stockpile, but still count non-oasis upkeep toward village logistics
-                villageFieldUpkeepPerMin[army.HomeVillageId] =
-                    villageFieldUpkeepPerMin.GetValueOrDefault(army.HomeVillageId) + profile.TotalWheatUpkeepPerMin;
+                // Charge active field army wheat upkeep to its actual supply village (not stale HomeVillageId)
+                villageFieldUpkeepPerMin[upkeepVillageId] =
+                    villageFieldUpkeepPerMin.GetValueOrDefault(upkeepVillageId) + profile.TotalWheatUpkeepPerMin;
             }
             else
             {
                 // Guarding forces draw partially from oasis wheat; count 35% as village reserve exposure
-                villageFieldUpkeepPerMin[army.HomeVillageId] =
-                    villageFieldUpkeepPerMin.GetValueOrDefault(army.HomeVillageId) + profile.TotalWheatUpkeepPerMin * 0.35;
+                villageFieldUpkeepPerMin[upkeepVillageId] =
+                    villageFieldUpkeepPerMin.GetValueOrDefault(upkeepVillageId) + profile.TotalWheatUpkeepPerMin * 0.35;
             }
 
             ownerActiveArmyCounts[army.OwnerId] = ownerActiveArmyCounts.GetValueOrDefault(army.OwnerId) + 1;

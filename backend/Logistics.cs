@@ -23,6 +23,7 @@ public sealed partial class LogisticsWorld
     private readonly List<(Guid Owner, WorldNotice Notice)> notices = [];
     private readonly List<(Guid Owner, WorldNotice Notice)> importantAlerts = [];
     private long noticeId;
+    private long nextOwnershipOrder;
     private readonly BiomeRegion[] regions;
     public LogisticsWorld(IEnumerable<VillageEconomy> villages, int? terrainSeed = null, double castleUnlockSeconds = 1800)
     {
@@ -36,7 +37,11 @@ public sealed partial class LogisticsWorld
             economy.OnEvent = (kind, text, at, ends) => Note(economy.Village.OwnerId, at, text, kind, ends);
         oases.AddRange(ResourceOasis.Generate(this.villages.Values.Select(v => v.Village.Position).ToArray(), terrainSeed ?? 731));
     }
-    public VillageEconomy? Primary(Guid actor) => villages.Values.FirstOrDefault(x => x.Village.OwnerId == actor && !x.Ruined);
+    public VillageEconomy? Primary(Guid actor) => villages.Values
+        .Where(x => x.Village.OwnerId == actor && !x.Ruined)
+        .OrderBy(x => x.OwnershipOrder)
+        .ThenBy(x => x.Village.Id)
+        .FirstOrDefault();
     public VillageEconomy? Selected(Guid actor, Guid? id) => villages.Values.FirstOrDefault(x => x.Village.OwnerId == actor && !x.Ruined && x.Village.Id == id) ?? Primary(actor);
     public VillageEconomy EconomyTarget(Guid actor, Guid target) => villages.Values.FirstOrDefault(x => !x.Ruined && x.Village.OwnerId == actor && (x.Village.Id == target || x.ContainsTarget(target)))
         ?? throw new GameRuleException("not_owned", "This settlement or target does not belong to you.");

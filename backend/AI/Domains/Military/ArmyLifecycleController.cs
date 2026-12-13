@@ -215,16 +215,16 @@ internal sealed class ArmyLifecycleController
         WorldIntelCache cache,
         BotBlackboard blackboard,
         List<VillageEconomy> ownVillages,
-        List<Army> availableArmies,
+        List<Army> ownArmies,
         ArmyCommandGate gate)
     {
         // Never recycle healthy armies back home during an active Crown Keep crisis when they should be contesting!
         var castle = world.Castle;
         var castleCrisis = castle.Active && castle.Controller is { } holder && !world.AreAllied(actorId, holder) && castle.Progress >= 120.0;
 
-        for (var i = 0; i < availableArmies.Count; i++)
+        for (var i = 0; i < ownArmies.Count; i++)
         {
-            var army = availableArmies[i];
+            var army = ownArmies[i];
             if (gate.IsHandled(army.Id)) continue;
             if (army.Routing || world.IsArmyEngaged(army) || MilitaryHelpers.IsLockedCastleHolder(army, actorId, world)) continue;
 
@@ -234,15 +234,16 @@ internal sealed class ArmyLifecycleController
             if (army.Order != "Idle" && !staleCamp) continue;
 
             var profile = cache.GetOrComputeArmyProfile(army, world);
-            if (profile.TotalFighters <= 0 || profile.ScoutCount >= profile.TotalFighters) continue;
-            if (castleCrisis && profile.TotalFighters >= 14) continue;
+            var isZeroFighterZombie = profile.TotalFighters <= 0;
+            var isIdleScout = profile.TotalFighters > 0 && profile.ScoutCount >= profile.TotalFighters;
+            if (castleCrisis && profile.TotalFighters >= 14 && !isIdleScout) continue;
 
             var distToNearest = MilitaryHelpers.DistanceToNearestOwnedVillage(ownVillages, army.Position, out _);
             var lootFullAway = distToNearest > 35.0 && (army.LootSpace <= 50.0 || army.Loot.Total >= 1500);
-            var depleted = profile.TotalFighters < 22;
+            var depleted = isZeroFighterZombie || profile.TotalFighters < 22;
 
-            // Give healthy, non-loot-full Idle armies a brief 4s grace window so nearby idle armies can merge/form waves before returning home
-            if (!depleted && !lootFullAway && !staleCamp)
+            // Give healthy, non-loot-full Idle armies (and idle scouts) a brief 4s grace window before returning home
+            if (!depleted && !lootFullAway && !staleCamp || isIdleScout)
             {
                 if (!blackboard.ArmyIdleSince.TryGetValue(army.Id, out var idleSince))
                 {
@@ -323,20 +324,21 @@ internal sealed class ArmyLifecycleController
                 var army = ownArmies[i];
                 if (gate.IsHandled(army.Id) || army.Routing || world.IsArmyEngaged(army)) continue;
                 if (army.Order != "Guarding" || army.DefendingSiteId is not { } siteId) continue;
-                if (army.SupportedOwnerId != actorId) continue;
-                if (world.Villages.ContainsKey(siteId)) continue; // Village guards handled by HandleConqueredProvinceBootstrap
+                var isOwnGuard = army.SupportedOwnerId == actorId;
+                if (isOwnGuard && world.Villages.ContainsKey(siteId)) continue; // Own village guards handled by HandleConqueredProvinceBootstrap
+                if (!isOwnGuard && totalOwned < maxTotalArmies - 2) continue; // Only reclaim unthreatened allied guards when near army cap
                 if (world.IsSiteUnderThreat(siteId)) continue;
 
                 var node = cache.ThreatMap.FindNode(siteId);
                 var threatPower = node is not null
                     ? NodeThreatMap.EvaluateNodeThreat(node, actorId, world).NearbyHostilePower
                     : 0.0;
-                if (threatPower > 80.0 && emergencyZeroField == 0) continue;
+                if (threatPower > 80.0 && emergencyZeroField == 0 && totalOwned < maxTotalArmies - 1) continue;
 
                 var fighters = MilitaryHelpers.CountFighters(army);
-                // Reclaim smallest, safest (lowest threat), lowest-level oasis guards first
+                // Reclaim smallest, safest (lowest threat), lowest-level oasis guards first (allied guards slightly later)
                 var siteLevel = node?.SiteLevel ?? 0;
-                var candidateScore = threatPower * 10.0 + siteLevel * 50.0 + fighters;
+                var candidateScore = (isOwnGuard ? 0.0 : 250.0) + threatPower * 10.0 + siteLevel * 50.0 + fighters;
                 if (candidateScore < bestScore)
                 {
                     bestScore = candidateScore;

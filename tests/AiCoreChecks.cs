@@ -1279,6 +1279,41 @@ internal static class AiCoreChecks
                         v.ChangeOwner(team2Winner.Id, null);
                 }
             });
+
+        // Regression: Dead bots MUST NEVER starve alive bots in BotOrchestrator time-slicing (previously 4+ eliminated bots froze 100% of surviving bots!)
+        {
+            var room = GameRoom.CreateBotMatch(
+                "DeadBotStarvationFix",
+                new RoomSettings(Capacity: 8, DurationMinutes: 30, ShieldMinutes: 0, ResourceSpeed: 2, BotCount: 8, BotDifficulty: BotDifficulty.Hard, CastleUnlockMinutes: 25),
+                DateTimeOffset.UtcNow,
+                speedMultiplier: 1);
+            for (var i = 0; i < 20; i++) room.Advance(0.25);
+
+            var allBots = room.Players.Values.Where(p => p.IsBot).ToArray();
+            var survivor0 = allBots[5];
+            var survivor1 = allBots[6];
+            var survivor2 = allBots[7];
+
+            // Eliminate 5 bots (more than maxBotsThisTick = 4) by transferring their villages to survivors
+            for (var k = 0; k < 5; k++)
+            {
+                var targetWinner = k < 2 ? survivor0 : k < 4 ? survivor1 : survivor2;
+                allBots[k].Economy!.ChangeOwner(targetWinner.Id, null);
+            }
+
+            var before0 = room.BotOrchestrator.GetOrCreateBlackboard(survivor0.Id).MilitaryDecisionCount;
+            var before1 = room.BotOrchestrator.GetOrCreateBlackboard(survivor1.Id).MilitaryDecisionCount;
+            var before2 = room.BotOrchestrator.GetOrCreateBlackboard(survivor2.Id).MilitaryDecisionCount;
+
+            for (var i = 0; i < 40; i++) room.Advance(0.25); // 10 seconds
+
+            var after0 = room.BotOrchestrator.GetOrCreateBlackboard(survivor0.Id).MilitaryDecisionCount;
+            var after1 = room.BotOrchestrator.GetOrCreateBlackboard(survivor1.Id).MilitaryDecisionCount;
+            var after2 = room.BotOrchestrator.GetOrCreateBlackboard(survivor2.Id).MilitaryDecisionCount;
+
+            Check(after0 > before0 + 10 && after1 > before1 + 10 && after2 > before2 + 10,
+                $"Dead bots never starve alive bots in BotOrchestrator (deltas: {after0 - before0}, {after1 - before1}, {after2 - before2})");
+        }
     }
 
     private static void RunMatchWatchdog(

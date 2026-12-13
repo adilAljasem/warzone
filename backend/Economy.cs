@@ -152,6 +152,7 @@ public sealed class VillageEconomy
     public BiomeType Biome { get; internal set; }
     public bool Besieged { get; internal set; }
     public bool Ruined { get; private set; }
+    internal long OwnershipOrder { get; private set; }
     public double RelocateAfter { get; internal set; }
     public Position? RelocateTarget { get; internal set; }
     public bool Relocating => RelocateTarget is not null;
@@ -493,11 +494,12 @@ public sealed class VillageEconomy
         Array.Clear(stock);
         return stored + new Resources(value / 2, value / 2, value / 2, value / 4);
     }
-    internal void ChangeOwner(Guid owner, VillageEconomy? evacueeHome)
+    internal void ChangeOwner(Guid owner, VillageEconomy? evacueeHome, long ownershipOrder = 0)
     {
         if (evacueeHome is not null) evacueeHome.wounded.AddRange(wounded);
         wounded.Clear(); jobs.Clear(); Besieged = false;
         foreach (var target in Training) target.SetAutoQueue(false);
+        OwnershipOrder = ownershipOrder;
         Village.TransferTo(owner);
     }
 

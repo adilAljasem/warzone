@@ -365,6 +365,29 @@ internal sealed class ArmyMicroController
             }
         }
 
+        // 1.5. Consolidate duplicate Capturing armies stacked on Crown Keep so they don't saturate maxFieldArmies!
+        if (world.Castle.Active && !world.Castle.Contested)
+        {
+            var castlePos = world.Castle.Position;
+            for (var i = 0; i < ownArmiesBuffer.Count; i++)
+            {
+                var a = ownArmiesBuffer[i];
+                if (gate.IsHandled(a.Id) || a.Order != "Capturing" || a.Routing || world.IsArmyEngaged(a)) continue;
+                if (LogisticsWorld.Distance(a.Position, castlePos) > 45.0) continue;
+
+                for (var j = i + 1; j < ownArmiesBuffer.Count; j++)
+                {
+                    var b = ownArmiesBuffer[j];
+                    if (gate.IsHandled(b.Id) || b.Order != "Capturing" || b.Routing || world.IsArmyEngaged(b)) continue;
+                    if (LogisticsWorld.Distance(b.Position, castlePos) > 45.0) continue;
+
+                    var mid = new Position((a.Position.X + b.Position.X) * 0.5, (a.Position.Y + b.Position.Y) * 0.5);
+                    if (gate.TryMergeFieldArmies(a, b, mid, commitSeconds: 4.0, score: 0.85))
+                        return;
+                }
+            }
+        }
+
         // 2. Merge ONLY genuinely close or idle fragmented field armies — NEVER pull back large armies on active missions!
         // During Defend stance, still allow Idle field armies to consolidate into a stronger relief force.
         var defendOnlyIdle = plan.Stance == StrategicStance.Defend;

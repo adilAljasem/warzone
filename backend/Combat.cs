@@ -170,14 +170,14 @@ public sealed partial class LogisticsWorld
         }
         if (army.Order == "Attacking")
         {
-            var enemy = armies.FirstOrDefault(x => x.Id == army.TargetId && x.OwnerId != army.OwnerId);
+            var enemy = armies.FirstOrDefault(x => x.Id == army.TargetId && x.OwnerId != army.OwnerId && !CampAllied(army.OwnerId, x.OwnerId));
             if (enemy is not null) army.Destination = enemy.Position;
             else { army.Order = "Idle"; army.TargetId = null; army.Destination = army.Position; }
         }
         if (army.Order == "Approaching")
         {
             var city = villages.GetValueOrDefault(army.TargetId ?? Guid.Empty);
-            if (city is null || city.Ruined || city.Village.OwnerId == army.OwnerId)
+            if (city is null || city.Ruined || city.Village.OwnerId == army.OwnerId || CampAllied(army.OwnerId, city.Village.OwnerId))
             { army.Order = "Idle"; army.TargetId = null; army.Destination = army.Position; return; }
             army.Destination = city.Village.Position;
         }

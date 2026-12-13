@@ -114,8 +114,8 @@ internal sealed class MilitaryBrain
             }
         }
 
-        // Phase A.5: Anti-freeze lifecycle recycling for unassigned Idle / depleted / loot-full / stale-camp armies
-        ArmyLifecycleController.RecycleIdleArmies(actorId, elapsed, world, cache, blackboard, ownVillages, availableArmies, gate);
+        // Phase A.5: Anti-freeze lifecycle recycling for unassigned Idle / depleted / loot-full / stale-camp / zombie / idle-scout armies
+        ArmyLifecycleController.RecycleIdleArmies(actorId, elapsed, world, cache, blackboard, ownVillages, ownArmies, gate);
 
         // Phase B: Dispatch new armies from owned villages for high-value unserved tasks
         for (var vIdx = 0; vIdx < ownVillages.Count && dispatchesDone < maxDispatches && activeFieldCount < maxFieldArmies; vIdx++)
