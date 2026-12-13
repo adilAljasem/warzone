@@ -19,7 +19,7 @@ export interface OasisGarrisonView {
 
 const resources=['wood','iron','stone','wheat'] as const;
 const resourceIcon=(name:string)=>`<svg aria-hidden="true"><use href="#i-${name}"/></svg>`;
-export function oasisPanel(o:OasisView,you:string,owner:string,running:boolean,protectedEnemy:boolean,canTransfer=false,linkedPosition?:{x:number;y:number},garrisonView?:OasisGarrisonView,linkedVillageLabel?:string){
+export function oasisPanel(o:OasisView,you:string,owner:string,running:boolean,protectedEnemy:boolean,canTransfer=false,linkedPosition?:{x:number;y:number},garrisonView?:OasisGarrisonView,linkedVillageLabel?:string,allied=false){
     const isAr = currentLanguage() === 'ar';
     const mine=o.ownerId===you,total=Object.values(o.stock??{}).reduce((a,b)=>a+b,0);
     const btn=(label:string,action:string,disabled=false,extra='')=>`<button data-action="${action}" data-id="${o.id}" class="wide ${action==='plan-attack'?'action-capture':action==='plan-blockade'?'action-blockade':action==='reinforce'?'action-reinforce':action==='plan-camp'?'primary':''}" ${disabled?'disabled':''} ${extra}>${label}</button>`;
@@ -127,12 +127,12 @@ export function oasisPanel(o:OasisView,you:string,owner:string,running:boolean,p
     const isBurning = (o.burningProgress ?? 0) > 0;
 
     const actions: string[] = [];
-    if (!mine || canTransfer) actions.push(actionBtn('⚔', isAr ? (mine ? 'نقل تبعية الواحة' : 'احتلال الواحة') : (mine ? 'Transfer oasis allegiance' : 'Capture oasis'), 'plan-attack', !running || protectedEnemy || isBurned, 'action-capture'));
-    if (!mine && o.ownerId) actions.push(actionBtn('♜', isAr ? 'حصار الواحة' : 'Besiege oasis', 'plan-blockade', !running || protectedEnemy || isBurned, 'action-blockade'));
-    if (!mine) actions.push(actionBtn('👁', isAr ? 'إرسال كشافة' : 'Send scouts', 'scout-target', !running || isBurned, 'action-scout'));
+    if ((!mine && !allied) || (mine && canTransfer)) actions.push(actionBtn('⚔', isAr ? (mine ? 'نقل تبعية الواحة' : 'احتلال الواحة') : (mine ? 'Transfer oasis allegiance' : 'Capture oasis'), 'plan-attack', !running || protectedEnemy || isBurned, 'action-capture'));
+    if (!mine && !allied && o.ownerId) actions.push(actionBtn('♜', isAr ? 'حصار الواحة' : 'Besiege oasis', 'plan-blockade', !running || protectedEnemy || isBurned, 'action-blockade'));
+    if (!mine && !allied) actions.push(actionBtn('👁', isAr ? 'إرسال كشافة' : 'Send scouts', 'scout-target', !running || isBurned, 'action-scout'));
     actions.push(actionBtn('🛡', isAr ? 'إرسال تعزيزات' : 'Send reinforcements', 'reinforce', !running || !o.ownerId || isBurned, 'action-reinforce'));
     actions.push(actionBtn('⛺', isAr ? 'عسكر هنا' : 'Camp here', 'plan-camp', !running || isBurned, 'action-camp'));
-    actions.push(actionBtn('🔥', isAr ? 'حرق الواحة' : 'Burn oasis', 'plan-burn', !running || protectedEnemy || isBurned, 'action-burn'));
+    if (!mine && !allied) actions.push(actionBtn('🔥', isAr ? 'حرق الواحة' : 'Burn oasis', 'plan-burn', !running || protectedEnemy || isBurned, 'action-burn'));
 
     const gridHtml = `<div class="panel-action-grid">${actions.map((b, i) => actions.length % 2 === 1 && i === actions.length - 1 ? b.replace('class="action-btn', 'class="action-btn grid-full') : b).join('')}</div>`;
 

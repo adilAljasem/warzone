@@ -54,7 +54,14 @@ export function initMobileShell(onLayoutChange?: () => void): MobileShellHandle 
     let deferredInstallPrompt: BeforeInstallPromptEvent | null = null;
     let matchActive = false;
     let portraitDismissed = false;
-    let wakeLock: { release(): Promise<void> } | null = null;
+    let wakeLock: { release(): Promise<void>; addEventListener?: (type: string, listener: () => void, options?: { once?: boolean }) => void } | null = null;
+    let wakeLockRequesting = false;
+    let lastLayoutKey = "";
+
+    function isEditableFocused(): boolean {
+        const active = document.activeElement;
+        return active instanceof HTMLElement && active.matches("input, textarea, select, [contenteditable='true']");
+    }
 
     const root = document.documentElement;
     const rotateGate = document.getElementById("mobile-rotate-gate");
@@ -100,11 +107,26 @@ export function initMobileShell(onLayoutChange?: () => void): MobileShellHandle 
     }
 
     async function syncWakeLock(): Promise<void> {
-        const nav = navigator as Navigator & { wakeLock?: { request(type: "screen"): Promise<{ release(): Promise<void> }> } };
+        type WakeLockSentinelLike = { release(): Promise<void>; addEventListener?: (type: string, listener: () => void, options?: { once?: boolean }) => void };
+        const nav = navigator as Navigator & { wakeLock?: { request(type: "screen"): Promise<WakeLockSentinelLike> } };
         if (!nav.wakeLock || !isMobilePhone()) return;
         if (matchActive && !document.hidden) {
-            if (!wakeLock) {
-                try { wakeLock = await nav.wakeLock.request("screen"); } catch { /* Optional */ }
+            if (!wakeLock && !wakeLockRequesting) {
+                wakeLockRequesting = true;
+                try {
+                    const sentinel = await nav.wakeLock.request("screen");
+                    if (!matchActive || document.hidden) {
+                        await sentinel.release().catch(() => { /* Optional */ });
+                        return;
+                    }
+                    wakeLock = sentinel;
+                    sentinel.addEventListener?.("release", () => {
+                        if (wakeLock === sentinel) wakeLock = null;
+                    }, { once: true });
+                } catch { /* Optional */ }
+                finally {
+                    wakeLockRequesting = false;
+                }
             }
         } else if (wakeLock) {
             const current = wakeLock;
@@ -151,9 +173,10 @@ export function initMobileShell(onLayoutChange?: () => void): MobileShellHandle 
     function renderRotateGate(): void {
         if (!rotateGate) return;
         const phone = isMobilePhone();
+        const editing = isEditableFocused();
         const portrait = phone && window.innerHeight > window.innerWidth;
-        if (!portrait) portraitDismissed = false;
-        const shouldShow = portrait && (!portraitDismissed || matchActive);
+        if (!portrait && !editing) portraitDismissed = false;
+        const shouldShow = portrait && (!portraitDismissed || matchActive) && !(editing && portraitDismissed && !matchActive);
         rotateGate.hidden = !shouldShow;
         if (!shouldShow) return;
 
@@ -228,6 +251,8 @@ export function initMobileShell(onLayoutChange?: () => void): MobileShellHandle 
         const landscape = phone && window.innerWidth >= window.innerHeight;
         const portrait = phone && window.innerHeight > window.innerWidth;
         const installed = isStandaloneMobileApp();
+        const fullscreen = isBrowserFullscreenActive();
+        const layoutKey = `${phone}|${landscape}|${portrait}|${installed}|${fullscreen}`;
 
         root.classList.toggle("is-mobile-phone", phone);
         root.classList.toggle("is-mobile-landscape", landscape);
@@ -237,7 +262,10 @@ export function initMobileShell(onLayoutChange?: () => void): MobileShellHandle 
         syncFullscreenButton();
         renderRotateGate();
         renderInstallBar();
-        onLayoutChange?.();
+        if (layoutKey !== lastLayoutKey && !isEditableFocused()) {
+            lastLayoutKey = layoutKey;
+            onLayoutChange?.();
+        }
     }
 
     document.addEventListener("click", event => {
@@ -256,7 +284,13 @@ export function initMobileShell(onLayoutChange?: () => void): MobileShellHandle 
         } else if (action === "install-pwa" && deferredInstallPrompt) {
             const promptEvent = deferredInstallPrompt;
             deferredInstallPrompt = null;
-            void promptEvent.prompt().then(() => promptEvent.userChoice).finally(() => renderInstallBar());
+            void promptEvent.prompt()
+                .then(() => promptEvent.userChoice)
+                .catch(() => { /* Ignore cancelled or expired install prompt */ })
+                .finally(() => {
+                    renderInstallBar();
+                    renderRotateGate();
+                });
         }
     });
 
@@ -285,6 +319,7 @@ export function initMobileShell(onLayoutChange?: () => void): MobileShellHandle 
         window.setTimeout(syncViewportClasses, 80);
     });
     document.addEventListener("fullscreenchange", syncViewportClasses);
+    document.addEventListener("webkitfullscreenchange", syncViewportClasses);
     document.addEventListener("visibilitychange", () => { void syncWakeLock(); });
 
     if ("serviceWorker" in navigator && window.location.protocol === "https:") {

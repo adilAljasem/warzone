@@ -42,7 +42,7 @@ export class VillageFire {
         this.smoke.forEach((puff,i)=>{const phase=(clock/3700+i/12)%1;puff.position.set((i%3-1)*19+phase*28,-32-phase*112);puff.scale.set(.4+phase*.95);puff.alpha=Math.sin(phase*Math.PI)*.9;});
         this.embers.forEach((ember,i)=>{const phase=(clock/1700+i/9)%1;ember.visible=!reduced;ember.position.set((i%5-2)*16+Math.sin(i+phase*4)*9,-20-phase*75);ember.alpha=(1-phase)*.8;});
     }
-    destroy(){this.root.destroy({children:true});}
+    destroy(){this.root.destroy({children:true,context:true,style:true});}
 }
 
 export class VillageSmoke {
@@ -68,5 +68,5 @@ export class VillageSmoke {
             puff.alpha=Math.sin(phase*Math.PI)*.94;
         });
     }
-    destroy(){this.root.destroy({children:true});}
+    destroy(){this.root.destroy({children:true,context:true,style:true});}
 }

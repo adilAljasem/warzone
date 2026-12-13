@@ -73,6 +73,7 @@ export class AdminOverlay {
     private troopUnitSelect!: HTMLSelectElement;
     private troopCountInput!: HTMLInputElement;
     private giveTroopsBtn!: HTMLButtonElement;
+    private inMatchQuickBtns: HTMLButtonElement[] = [];
 
     private botCountInput!: HTMLInputElement;
     private botCapacityInput!: HTMLInputElement;
@@ -220,12 +221,14 @@ export class AdminOverlay {
         quick50k.className = "admin-btn";
         quick50k.textContent = "+50k All";
         quick50k.addEventListener("click", () => {
+            if (!this.latestState.inRunningMatch) return;
             this.woodInput.value = "50000";
             this.ironInput.value = "50000";
             this.stoneInput.value = "50000";
             this.wheatInput.value = "50000";
             void this.runAction(() => this.handlers.onGiveResources(this.resTargetSelect.value, 50000, 50000, 50000, 50000));
         });
+        this.inMatchQuickBtns.push(quick50k);
         this.giveResBtn.addEventListener("click", () => void this.runAction(() =>
             this.handlers.onGiveResources(
                 this.resTargetSelect.value,
@@ -268,9 +271,11 @@ export class AdminOverlay {
             qb.className = "admin-btn";
             qb.textContent = `+${q}`;
             qb.addEventListener("click", () => {
+                if (!this.latestState.inRunningMatch) return;
                 this.troopCountInput.value = String(q);
                 void this.runAction(() => this.handlers.onGiveTroops(this.troopTargetSelect.value, this.troopUnitSelect.value, q));
             });
+            this.inMatchQuickBtns.push(qb);
             troopActions.append(qb);
         }
         troopActions.prepend(this.troopCountInput, this.giveTroopsBtn);
@@ -418,15 +423,34 @@ export class AdminOverlay {
         });
         this.header.addEventListener("pointermove", e => {
             if (!dragging) return;
-            const x = Math.max(8, Math.min(window.innerWidth - 160, e.clientX - offsetX));
-            const y = Math.max(8, Math.min(window.innerHeight - 60, e.clientY - offsetY));
-            this.position = { x, y };
-            this.root.style.left = `${x}px`;
-            this.root.style.top = `${y}px`;
-            this.root.style.right = "auto";
+            this.position = { x: e.clientX - offsetX, y: e.clientY - offsetY };
+            this.applyPosition();
         });
         this.header.addEventListener("pointerup", () => { dragging = false; });
         this.header.addEventListener("pointercancel", () => { dragging = false; });
+        window.addEventListener("resize", () => this.applyPosition());
+    }
+
+    private getZoom(): number {
+        const r = this.root.getBoundingClientRect();
+        if (this.root.offsetWidth > 0 && r.width > 0) return r.width / this.root.offsetWidth;
+        const raw = Number.parseFloat(getComputedStyle(this.root).zoom);
+        return Number.isFinite(raw) && raw > 0 ? raw : 1;
+    }
+
+    private applyPosition(): void {
+        if (!this.position) return;
+        const z = this.getZoom();
+        const rect = this.root.getBoundingClientRect();
+        const panelW = rect.width > 0 ? rect.width : 340 * z;
+        const panelH = rect.height > 0 ? rect.height : 80 * z;
+        const maxW = Math.max(8, window.innerWidth - Math.min(panelW, window.innerWidth - 16));
+        const maxH = Math.max(8, window.innerHeight - Math.min(panelH, window.innerHeight - 16));
+        this.position.x = Math.max(8, Math.min(maxW, this.position.x));
+        this.position.y = Math.max(8, Math.min(maxH, this.position.y));
+        this.root.style.left = `${this.position.x / z}px`;
+        this.root.style.top = `${this.position.y / z}px`;
+        this.root.style.right = "auto";
     }
 
     private async runAction(fn: () => Promise<void>): Promise<void> {
@@ -478,10 +502,8 @@ export class AdminOverlay {
         this.root.classList.toggle("is-collapsed", this.collapsed);
         this.body.hidden = this.collapsed;
         this.collapseBtn.textContent = this.collapsed ? "+" : "−";
-        if (this.position) {
-            this.root.style.left = `${this.position.x}px`;
-            this.root.style.top = `${this.position.y}px`;
-            this.root.style.right = "auto";
+        if (!this.root.hidden && this.position) {
+            this.applyPosition();
         }
     }
 
@@ -516,6 +538,12 @@ export class AdminOverlay {
         this.inMatchSection.style.opacity = inMatch ? "1" : "0.55";
         this.giveResBtn.disabled = !inMatch;
         this.giveTroopsBtn.disabled = !inMatch;
+        for (const btn of this.inMatchQuickBtns) btn.disabled = !inMatch;
+        this.woodInput.disabled = !inMatch;
+        this.ironInput.disabled = !inMatch;
+        this.stoneInput.disabled = !inMatch;
+        this.wheatInput.disabled = !inMatch;
+        this.troopCountInput.disabled = !inMatch;
         this.resTargetSelect.disabled = !inMatch;
         this.troopTargetSelect.disabled = !inMatch;
         this.troopUnitSelect.disabled = !inMatch;

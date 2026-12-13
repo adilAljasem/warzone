@@ -163,6 +163,7 @@ interface CommandResult {
     accepted: boolean;
     code: string;
     message: string;
+    entityId?: string | null;
 }
 type Panel = "alerts" | "biome" | "muster" | "reports" | "report" | "production" | "building" | "village" | "army" | "armies" | "dispatch" | "standings" | "lobby" | "rooms" | "online-players" | "oasis" | "ground" | "convoy" | "castle";
 const el = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id)! as T;
@@ -472,10 +473,32 @@ let selectedArmies: string[] = [];
 let oasisUnitSelection: { oasisId: string; armyId: string; units: string[] } | null = null;
 const armyDrafts: Record<string, Record<string, number>> = {};
 const editedDrafts = new Set<string>();
+const quickStages: Record<string, "half" | "all"> = {};
+let createRoomName = "Sunmeadow friends";
+let createRoomBots = 3;
+let lobbySettingsDraft: {
+    roomId: string;
+    capacity: string;
+    duration: string;
+    castleUnlock: string;
+    shield: string;
+    speed: string;
+    bots: string;
+    difficulty: string;
+} | null = null;
+function clearMatchDraftState() {
+    for (const key of Object.keys(armyDrafts)) delete armyDrafts[key];
+    editedDrafts.clear();
+    for (const key of Object.keys(quickStages)) delete quickStages[key];
+    for (const key of Object.keys(seenReports)) delete seenReports[key];
+    lobbySettingsDraft = null;
+    resetDisbandConfirm();
+}
 let hoveredState: { target: MapSelection | null; client: { x: number; y: number } | null } = { target: null, client: null };
 let radialState: { target: MapSelection; options: RadialOption[]; anchor: { x: number; y: number } } | null = null;
 let radialOpenedAt = 0;
 let selection: MapSelection | null = null, busy = false, roomBusy = false, pendingActions = 0, connecting = false, page = 0, toastTimer = 0;
+let connectPromise: Promise<void> | null = null;
 const isTouchUi = () => typeof window !== "undefined" && (
     (window.matchMedia?.("(pointer: coarse)").matches ?? false)
     || (window.matchMedia?.("(hover: none)").matches ?? false)
@@ -1000,8 +1023,12 @@ const map = new WorldMap(el("map"), (pick, modifiers) => {
     closeRadial();
     const onMobilePhone = isMobilePhone();
     const isMulti = modifiers.ctrl || modifiers.shift || multiSelectMode;
-    // On mobile phones, tapping empty ground while any right drawer is open dismisses the drawer and clears army selection so villages/oases can be inspected immediately.
+    // On mobile phones, tapping empty ground while any right drawer is open dismisses the drawer and clears army selection so villages/oases can be inspected immediately—except when actively issuing tap-orders or oasis-unit move/camp orders.
     if (onMobilePhone && pick.kind === "ground" && panel !== null) {
+        if (selectedArmies.length > 0 && state.status === "Running" && (oasisUnitSelection || tapOrderMode)) {
+            const anchor = modifiers.client ?? { x: window.innerWidth / 2, y: window.innerHeight / 2 };
+            if (issueMapOrder(pick, anchor)) return;
+        }
         buildingOasisId = null;
         if (selectedArmies.length > 0) selectArmies([], "clear", false);
         closePanel();
@@ -1009,17 +1036,15 @@ const map = new WorldMap(el("map"), (pick, modifiers) => {
         map.select(null);
         return;
     }
-    if (pick.kind === "village" && pick.ownerId === state.you) {
-        if (isMulti) {
-            if (armyTroopMap(`home:${pick.id}`)) selectArmies([`home:${pick.id}`], "toggle", false);
-            return;
-        }
-    } else if (pick.kind === "army" && pick.ownerId === state.you) {
-        if (isMulti) {
-            selectArmies([pick.id], "toggle", false);
-            return;
-        }
-    } else if ((tapOrderMode || onMobilePhone) && selectedArmies.length > 0 && state.status === "Running") {
+    if (isMulti && pick.kind === "village" && pick.ownerId === state.you) {
+        if (armyTroopMap(`home:${pick.id}`)) selectArmies([`home:${pick.id}`], "toggle", false);
+        return;
+    }
+    if (isMulti && pick.kind === "army" && pick.ownerId === state.you) {
+        selectArmies([pick.id], "toggle", false);
+        return;
+    }
+    if ((tapOrderMode || onMobilePhone) && selectedArmies.length > 0 && state.status === "Running") {
         const anchor = modifiers.client ?? { x: window.innerWidth / 2, y: window.innerHeight / 2 };
         if (issueMapOrder(pick, anchor)) return;
     }
@@ -1180,6 +1205,8 @@ async function perform(action: () => Promise<void>, exclusive = false) {
         pendingActions++;
         busy = true;
         try {
+            if (connectPromise)
+                await connectPromise;
             if (connection.state === HubConnectionState.Disconnected)
                 await connect(!returnedToMenu, returnedToMenu);
             if (connection.state !== HubConnectionState.Connected)
@@ -1200,7 +1227,13 @@ async function perform(action: () => Promise<void>, exclusive = false) {
     actionQueue = next.catch(() => {});
     return next;
 }
-async function command(kind: string, targetId: string, extra: Record<string, unknown> = {}) {
+async function refreshSnapshot() {
+    const resumed = await connection.invoke<Snapshot | null>("Resume");
+    debugOverlay.recordInbound("Resume", resumed);
+    render(resumed);
+    return resumed;
+}
+async function sendCommandRaw(kind: string, targetId: string, extra: Record<string, unknown> = {}) {
     const payload = { requestId: crypto.randomUUID(), kind, targetId, quantity: 1, enabled: true, ...extra };
     debugOverlay.recordOutbound("SendCommand", payload);
     try {
@@ -1211,14 +1244,16 @@ async function command(kind: string, targetId: string, extra: Record<string, unk
             notice(result.message, true);
         else if (kind !== "SendChat")
             notice(kind === "Train" ? "Training started." : kind === "Upgrade" ? "Upgrade completed." : "Orders received.");
-        const resumed = await connection.invoke<Snapshot | null>("Resume");
-        debugOverlay.recordInbound("Resume", resumed);
-        render(resumed);
-        return result.accepted;
+        return result;
     } catch (error) {
         debugOverlay.recordRpcOutcome(false);
         throw error;
     }
+}
+async function command(kind: string, targetId: string, extra: Record<string, unknown> = {}, skipResume = false) {
+    const result = await sendCommandRaw(kind, targetId, extra);
+    if (!skipResume) await refreshSnapshot();
+    return result.accepted;
 }
 function showMap() { closePanel(); map.home(); }
 function renderChat() {
@@ -1603,6 +1638,7 @@ function render(snapshot: Snapshot | null) {
             syncWorldBroadcast(null);
             renderLiveStandingsHud();
             resetBetrayConfirm();
+            clearMatchDraftState();
             el("work-queue").innerHTML = "";
             el("match-clock").textContent = "A new adventure";
             map.update(null, [], "preview");
@@ -1612,7 +1648,11 @@ function render(snapshot: Snapshot | null) {
             syncAdminOverlay();
             status();
             return;
-        } if (!previous?.world && snapshot.world) {
+        }
+        if (previous && previous.id !== snapshot.id) {
+            clearMatchDraftState();
+        }
+        if (!previous?.world && snapshot.world) {
             closePanel();
             notice(snapshot.isSpectator
                 ? (currentLanguage() === "ar" ? "دخلت المباراة بوضع المشاهدة 👁" : "Joined match in Spectator mode 👁")
@@ -1674,7 +1714,15 @@ function render(snapshot: Snapshot | null) {
                 else closePanel();
             }
         }
-        if (!ownArmies().some(a => a.id === activeArmy)) {
+        const inspectedOwnField = panel === "army" && !panelId.startsWith("home:") && panelId !== "multi"
+            ? ownArmies().find(a => a.id === panelId)
+            : undefined;
+        if (inspectedOwnField) {
+            if (activeArmy !== inspectedOwnField.id) {
+                activeArmy = inspectedOwnField.id;
+                loadArmy();
+            }
+        } else if (!ownArmies().some(a => a.id === activeArmy)) {
             activeArmy = ownArmies()[0]?.id ?? "";
             loadArmy();
         }
@@ -1985,6 +2033,8 @@ function renderUnitSplitRows(info: ControlledArmyInfo, isAr: boolean): string {
     const rows = units.map(([unitId, max]) => {
         const val = draft[unitId] ?? max;
         const unitNameText = unitCatalog.get(unitId)?.displayName ?? pretty(role(unitId));
+        const qStage = quickStages[`inspector|${info.id}|${unitId}`];
+        const qLabel = qStage === "half" ? (isAr ? "الكل" : "All") : "½";
         return `<div class="army-inspector-unit">
             ${unitPortrait(unitId, false)}
             <div class="army-inspector-unit-info">
@@ -1993,7 +2043,7 @@ function renderUnitSplitRows(info: ControlledArmyInfo, isAr: boolean): string {
             </div>
             <div class="army-inspector-qty">
                 <input type="number" inputmode="numeric" data-inspector-unit="${unitId}" data-army-id="${info.id}" min="0" max="${max}" value="${val}"/>
-                <button type="button" class="mini-pill" data-action="inspector-quick" data-army-id="${info.id}" data-id="${unitId}" data-max="${max}">½</button>
+                <button type="button" class="mini-pill" data-action="inspector-quick" data-army-id="${info.id}" data-id="${unitId}" data-max="${max}"${qStage ? ` data-quick-stage="${qStage}"` : ""}>${qLabel}</button>
             </div>
         </div>`;
     }).join("");
@@ -2099,6 +2149,16 @@ async function executeRtsOrder(actionId: RadialActionId, target: MapSelection) {
     const isAr = currentLanguage() === "ar";
     const activeOasisSelection = oasisUnitSelection;
     const orderIds = [...selectedArmies];
+    const batch = orderIds.length > 1;
+    let batchRpcCount = 0;
+    const paceBatch = async (cost = 1) => {
+        if (!batch) return;
+        if (batchRpcCount > 0 && batchRpcCount + cost > 15) {
+            await new Promise<void>(resolve => window.setTimeout(resolve, 1050));
+            batchRpcCount = 0;
+        }
+        batchRpcCount += cost;
+    };
     let anySent = false;
     let missingScoutsOnly = actionId === "scout";
 
@@ -2106,7 +2166,10 @@ async function executeRtsOrder(actionId: RadialActionId, target: MapSelection) {
         const info = armyTroopMap(selId);
         if (!info) continue;
         if (actionId === "recall") {
-            if (!info.isHome && await command("RecallArmy", info.id)) anySent = true;
+            if (!info.isHome) {
+                await paceBatch(1);
+                if (await command("RecallArmy", info.id, {}, batch)) anySent = true;
+            }
             continue;
         }
         let form = effectiveOrderFormation(selId);
@@ -2120,50 +2183,63 @@ async function executeRtsOrder(actionId: RadialActionId, target: MapSelection) {
         if (info.isHome) {
             if (actionId === "capture-oasis" || actionId === "besiege-oasis" || actionId === "burn-oasis") {
                 const mode = actionId === "burn-oasis" ? "Burn" : actionId === "besiege-oasis" ? "Blockade" : "Capture";
+                await paceBatch(1);
                 if (await command("DispatchArmy", info.villageId, {
                     formation: form, wagons: 0, enabled: dispatchAuto, escorts: 0,
                     x: target.position.x, y: target.position.y, afterAttack: "Hold",
                     oasisMode: mode, destinationId: target.id
-                })) anySent = true;
+                }, batch)) anySent = true;
             } else if (actionId === "raid" || actionId === "conquest" || actionId === "raze" || actionId === "blockade-city") {
                 const objective = actionId === "conquest" ? "Conquest" : actionId === "raze" ? "Raze" : actionId === "blockade-city" ? "Blockade" : "Raid";
+                await paceBatch(1);
                 if (await command("DispatchArmy", info.villageId, {
                     formation: form, wagons: 0, enabled: dispatchAuto, escorts: 0,
                     x: target.position.x, y: target.position.y, afterAttack: "Hold",
                     objective, destinationId: target.id
-                })) anySent = true;
+                }, batch)) anySent = true;
             } else if (actionId === "reinforce") {
+                await paceBatch(1);
                 if (await command("DispatchArmy", info.villageId, {
                     formation: form, wagons: 0, enabled: dispatchAuto, escorts: 0,
                     x: target.position.x, y: target.position.y, afterAttack: "Hold", reinforcement: true, destinationId: target.id
-                })) anySent = true;
+                }, batch)) anySent = true;
             } else if (actionId === "camp") {
+                await paceBatch(1);
                 if (await command("DispatchArmy", info.villageId, {
                     formation: form, wagons: 0, enabled: dispatchAuto, escorts: 0,
                     x: target.position.x, y: target.position.y, camp: true, loadedOnly: campLoadedOnly, afterAttack: "Hold"
-                })) anySent = true;
+                }, batch)) anySent = true;
             } else if (actionId === "move" || actionId === "capture-castle") {
+                await paceBatch(1);
                 if (await command("DispatchArmy", info.villageId, {
                     formation: form, wagons: 0, enabled: dispatchAuto, escorts: 0,
                     x: target.position.x, y: target.position.y, afterAttack: "Hold",
                     destinationId: actionId === "capture-castle" ? target.id : null
-                })) anySent = true;
+                }, batch)) anySent = true;
             } else {
+                await paceBatch(2);
                 const before = new Set(ownArmies().map(a => a.id));
-                const spawned = await command("DispatchArmy", info.villageId, {
+                const spawnResult = await sendCommandRaw("DispatchArmy", info.villageId, {
                     formation: form, wagons: 0, enabled: dispatchAuto, escorts: 0,
                     x: target.position.x, y: target.position.y, afterAttack: actionId === "scout" ? "Return" : "Hold"
                 });
-                if (!spawned) continue;
-                const spawnedId = ownArmies().find(a => !before.has(a.id))?.id;
+                if (!spawnResult.accepted) {
+                    if (!batch) await refreshSnapshot();
+                    continue;
+                }
+                let spawnedId = spawnResult.entityId ?? undefined;
+                if (!spawnedId) {
+                    await refreshSnapshot();
+                    spawnedId = ownArmies().find(a => !before.has(a.id))?.id;
+                }
                 if (spawnedId) {
                     const step2 = actionId === "scout" ? "Scout"
                         : actionId === "attack-army" ? "AttackArmy"
                         : "InterceptConvoy";
                     const extra = { destinationId: target.id, ...(actionId === "scout" ? {} : { afterAttack: "Hold" }) };
                     let step2Ok = false;
-                    try { step2Ok = await command(step2, spawnedId, extra); }
-                    finally { if (!step2Ok) await command("RecallArmy", spawnedId, {}).catch(() => false); }
+                    try { step2Ok = await command(step2, spawnedId, extra, batch); }
+                    finally { if (!step2Ok) await command("RecallArmy", spawnedId, {}, batch).catch(() => false); }
                     if (step2Ok) anySent = true;
                 }
             }
@@ -2171,31 +2247,36 @@ async function executeRtsOrder(actionId: RadialActionId, target: MapSelection) {
         }
 
         const armyAfter = ownArmies().find(a => a.id === info.id)?.afterAttack ?? "Hold";
+        await paceBatch(1);
         // Field army commands
         if (actionId === "capture-oasis") {
-            if (await command("CaptureOasis", info.id, { destinationId: target.id, formation: form, afterAttack: "Hold" })) anySent = true;
+            if (await command("CaptureOasis", info.id, { destinationId: target.id, formation: form, afterAttack: "Hold" }, batch)) anySent = true;
         } else if (actionId === "besiege-oasis") {
-            if (await command("BesiegeOasis", info.id, { destinationId: target.id, formation: form, afterAttack: "Hold" })) anySent = true;
+            if (await command("BesiegeOasis", info.id, { destinationId: target.id, formation: form, afterAttack: "Hold" }, batch)) anySent = true;
         } else if (actionId === "burn-oasis") {
-            if (await command("BurnOasis", info.id, { destinationId: target.id, formation: form, afterAttack: "Hold" })) anySent = true;
+            if (await command("BurnOasis", info.id, { destinationId: target.id, formation: form, afterAttack: "Hold" }, batch)) anySent = true;
         } else if (actionId === "reinforce") {
-            if (await command("Reinforce", info.id, { destinationId: target.id, formation: form })) anySent = true;
+            if (await command("Reinforce", info.id, { destinationId: target.id, formation: form }, batch)) anySent = true;
         } else if (actionId === "scout") {
-            if (await command("Scout", info.id, { destinationId: target.id, formation: form })) anySent = true;
+            if (await command("Scout", info.id, { destinationId: target.id, formation: form }, batch)) anySent = true;
         } else if (actionId === "raid" || actionId === "conquest" || actionId === "raze" || actionId === "blockade-city") {
             const objective = actionId === "conquest" ? "Conquest" : actionId === "raze" ? "Raze" : actionId === "blockade-city" ? "Blockade" : "Raid";
-            if (await command("BeginSiege", info.id, { destinationId: target.id, objective, formation: form, afterAttack: armyAfter })) anySent = true;
+            if (await command("BeginSiege", info.id, { destinationId: target.id, objective, formation: form, afterAttack: armyAfter }, batch)) anySent = true;
         } else if (actionId === "attack-army") {
-            if (await command("AttackArmy", info.id, { destinationId: target.id, formation: form, afterAttack: armyAfter })) anySent = true;
+            if (await command("AttackArmy", info.id, { destinationId: target.id, formation: form, afterAttack: armyAfter }, batch)) anySent = true;
         } else if (actionId === "intercept-convoy") {
-            if (await command("InterceptConvoy", info.id, { destinationId: target.id, formation: form, afterAttack: armyAfter })) anySent = true;
+            if (await command("InterceptConvoy", info.id, { destinationId: target.id, formation: form, afterAttack: armyAfter }, batch)) anySent = true;
         } else if (actionId === "capture-castle") {
-            if (await command("CaptureCastle", info.id, { formation: form })) anySent = true;
+            if (await command("CaptureCastle", info.id, { formation: form }, batch)) anySent = true;
         } else if (actionId === "camp") {
-            if (await command("CampArmy", info.id, { x: target.position.x, y: target.position.y, loadedOnly: campLoadedOnly, afterAttack: "Hold", formation: form })) anySent = true;
+            if (await command("CampArmy", info.id, { x: target.position.x, y: target.position.y, loadedOnly: campLoadedOnly, afterAttack: "Hold", formation: form }, batch)) anySent = true;
         } else if (actionId === "move") {
-            if (await command("MoveArmy", info.id, { x: target.position.x, y: target.position.y, formation: form })) anySent = true;
+            if (await command("MoveArmy", info.id, { x: target.position.x, y: target.position.y, formation: form }, batch)) anySent = true;
         }
+    }
+
+    if (batch && anySent) {
+        await refreshSnapshot();
     }
 
     if (anySent && activeOasisSelection) {
@@ -2418,12 +2499,16 @@ function villagePanel() {
     const stationedHtml = Object.keys(stationedFormation).length
         ? formationPortraits(stationedFormation, isAr ? "التعزيزات المتمركزة داخل القرية" : "Stationed reinforcements inside village", "friendly")
         : "";
+    const allied = !mine && isAllyPlayer(city.ownerId);
     const villageActions: string[] = [];
     if (mine) {
         villageActions.push(`<button data-action="enter" data-id="${city.id}" class="action-btn primary grid-full" ${city.ruined ? 'disabled' : ''}><span class="btn-icon">🏛</span><span>Manage buildings</span></button>`);
         villageActions.push(`<button data-action="reinforce" data-id="${city.id}" class="action-btn action-reinforce" ${!running() || city.ruined ? 'disabled' : ''}><span class="btn-icon">🛡</span><span>Send reinforcements</span></button>`);
         villageActions.push(`<button data-action="plan-camp" data-id="${city.id}" class="action-btn action-camp" ${!running() || city.ruined ? 'disabled' : ''}><span class="btn-icon">⛺</span><span>Camp here</span></button>`);
         villageActions.push(`<button data-action="rally" class="action-btn grid-full" ${!running() ? 'disabled' : ''}><span class="btn-icon">⚔</span><span>Send an expedition</span></button>`);
+    } else if (allied) {
+        villageActions.push(`<button data-action="reinforce" data-id="${city.id}" class="action-btn action-reinforce primary" ${!running() || city.ruined ? 'disabled' : ''}><span class="btn-icon">🛡</span><span>Send reinforcements</span></button>`);
+        villageActions.push(`<button data-action="plan-camp" data-id="${city.id}" class="action-btn action-camp" ${!running() || city.ruined ? 'disabled' : ''}><span class="btn-icon">⛺</span><span>Camp here</span></button>`);
     } else {
         villageActions.push(`<button data-action="plan-attack" data-id="${city.id}" class="action-btn action-capture primary" ${!running() || city.ruined || state!.shieldRemainingSeconds > 0 ? 'disabled' : ''}><span class="btn-icon">⚔</span><span>Plan an attack →</span></button>`);
         villageActions.push(`<button data-action="scout-target" data-id="${city.id}" class="action-btn action-scout" ${!running() || city.ruined ? 'disabled' : ''}><span class="btn-icon">👁</span><span>Send scouts</span></button>`);
@@ -2434,7 +2519,7 @@ function villagePanel() {
     const villageNumRow = vInfo && vInfo.total > 1
         ? `<div class="stat-line"><span>${isAr ? 'القرية' : 'Province'}</span><b>${isAr ? `#${vInfo.index} من ${vInfo.total}` : `#${vInfo.index} of ${vInfo.total}`}</b></div>`
         : '';
-    return `<div class="panel-hero">${buildingArt("MainHall", city.tribe)}<span class="level-seal">${city.level}<small>LEVEL</small></span></div><div class="stat-line"><span>Commander</span><b>${esc(owner(city.ownerId))}</b></div>${villageNumRow}<div class="stat-line"><span>Settlement</span><b>${settlementStage(city.level)}</b></div><small>Town at level 6. City at level 12.</small><div class="stat-line"><span>People</span><b>${city.tribe}</b></div><div class="stat-line"><span>Location</span><b>${Math.round(city.position.x)} : ${Math.round(city.position.y)}</b></div><div class="stat-line"><span>Status</span><b>${city.ruined ? "Ruins" : city.besieged ? "Under siege" : "Independent"}</b></div>${attachedOasesHtml}${stationedHtml}${scouted ? (Object.keys(scouted).length ? formationPortraits(scouted, "Scouted composition", "hostile") : '<small class="muted">Scouted: no defending troops inside.</small>') : ""}${villageAlliances(city.ownerId)}${!city.ruined ? allianceControls(city.ownerId) : ""}<div class="panel-footer">${!mine && state!.shieldRemainingSeconds > 0 ? `<small>Protection expires in ${time(state!.shieldRemainingSeconds)}</small>` : ""}${villageGrid}</div>${resourceTransfer(city.id, city.ruined)}`;
+    return `<div class="panel-hero">${buildingArt("MainHall", city.tribe)}<span class="level-seal">${city.level}<small>LEVEL</small></span></div><div class="stat-line"><span>Commander</span><b>${esc(owner(city.ownerId))}</b></div>${villageNumRow}<div class="stat-line"><span>Settlement</span><b>${settlementStage(city.level)}</b></div><small>Town at level 6. City at level 12.</small><div class="stat-line"><span>People</span><b>${city.tribe}</b></div><div class="stat-line"><span>Location</span><b>${Math.round(city.position.x)} : ${Math.round(city.position.y)}</b></div><div class="stat-line"><span>Status</span><b>${city.ruined ? "Ruins" : city.besieged ? "Under siege" : "Independent"}</b></div>${attachedOasesHtml}${stationedHtml}${scouted ? (Object.keys(scouted).length ? formationPortraits(scouted, "Scouted composition", "hostile") : '<small class="muted">Scouted: no defending troops inside.</small>') : ""}${villageAlliances(city.ownerId)}${!city.ruined ? allianceControls(city.ownerId) : ""}<div class="panel-footer">${!mine && !allied && state!.shieldRemainingSeconds > 0 ? `<small>Protection expires in ${time(state!.shieldRemainingSeconds)}</small>` : ""}${villageGrid}</div>${resourceTransfer(city.id, city.ruined)}`;
 }
 function loadDispatchFormation() {
     formation = {};
@@ -2448,8 +2533,9 @@ function loadDispatchFormation() {
         return;
     }
 }
-function openDispatch(mission: "attack" | "reinforce" | "blockade" | "scout" | "camp" | "burn" = "attack") {
-    dispatchMission = mission; attackObjective = "Raid"; campLoadedOnly = true;
+function openDispatch(mission: "attack" | "reinforce" | "blockade" | "scout" | "camp" | "burn" = "attack", initialObjective = "Raid") {
+    dispatchMission = mission; attackObjective = initialObjective; campLoadedOnly = true;
+    for (const key of Object.keys(quickStages)) if (key.startsWith("dispatch|")) delete quickStages[key];
     dispatchArmy = preferredDispatchArmy && ownArmies().some(a => a.id === preferredDispatchArmy && !["Battle", "Sieging", "Returning"].includes(a.order)) ? preferredDispatchArmy : "new";
     preferredDispatchArmy = "";
     afterAttack = mission === "scout" ? "Return" : "Hold";
@@ -2494,14 +2580,21 @@ function dispatchPanel() {
                             : target === "castle" ? (isAr ? "هجوم / احتلال القلعة" : "Attack / Capture Keep")
                             : (isAr ? "إرسال الجيش" : "Send army");
     const destName = oasis ? (isAr ? t(oasis.name) : oasis.name) : (selection?.name ?? (isAr ? "مرج مفتوح" : "Open meadow"));
-    const formationEditor = units.length ? `<div class="dispatch-formation">${units.slice(page * 9, page * 9 + 9).map(([id, count]) => `<div class="dispatch-unit-card">${unitPortrait(id)}<span class="dispatch-unit-meta"><strong>${esc(unitCatalog.get(id)?.displayName ?? pretty(role(id)))}</strong><small>${count} available</small></span><div class="dispatch-input-row"><input data-formation="${id}" aria-label="${role(id)} count" type="number" inputmode="numeric" min="0" max="${count}" value="${formation[id] ?? 0}"/><button type="button" class="dispatch-quick-btn" data-action="formation-quick" data-id="${id}" data-max="${count}" title="Half / All">½</button></div></div>`).join("")}</div>${units.length > 9 ? pager(units.length, 9) : ""}` : '<p class="empty">No suitable units are available for this order.</p>';
+    const formationEditor = units.length ? `<div class="dispatch-formation">${units.slice(page * 9, page * 9 + 9).map(([id, count]) => {
+        const qStage = quickStages[`dispatch|${id}`];
+        const qLabel = qStage === "half" ? (isAr ? "الكل" : "All") : "½";
+        return `<div class="dispatch-unit-card">${unitPortrait(id)}<span class="dispatch-unit-meta"><strong>${esc(unitCatalog.get(id)?.displayName ?? pretty(role(id)))}</strong><small>${count} available</small></span><div class="dispatch-input-row"><input data-formation="${id}" aria-label="${role(id)} count" type="number" inputmode="numeric" min="0" max="${count}" value="${formation[id] ?? 0}"/><button type="button" class="dispatch-quick-btn" data-action="formation-quick" data-id="${id}" data-max="${count}"${qStage ? ` data-quick-stage="${qStage}"` : ""} title="Half / All">${qLabel}</button></div></div>`;
+    }).join("")}</div>${units.length > 9 ? pager(units.length, 9) : ""}` : '<p class="empty">No suitable units are available for this order.</p>';
     return `<div class="dispatch-destination"><strong>${esc(destName)}</strong><small>${description}</small></div>${oasis ? `<small class="oasis-specialty">${icon(oasis.resource.toLowerCase())} +50% ${oasis.resource} / +25% other resources</small>` : ""}${dispatchArmyLocation()}${dispatchArmy === "new" ? select("dispatch-source", "Dispatch from village", (state?.world?.warfare?.settlements ?? []).filter(c => c.ownerId === state?.you && !c.ruined).map((c, i) => ({ value: c.id, label: `Province ${i + 1} / Level ${c.level}` })), e.villageId) : ""}${candidateArmies.length ? select("dispatch-army", "Choose your force", [{ value: "new", label: "Raise a new expedition" }, ...candidateArmies.map((a, i) => ({ value: a.id, label: `Army ${i + 1} / ${a.soldiers + a.wagons} units` }))], dispatchArmy) : ""}${formationEditor}${dispatchArmy === "new" ? '<div id="dispatch-provisions"></div>' : '<p class="muted">Only the selected units receive this order. The remainder keeps its current assignment, food and loot.</p>'}<div id="attack-objectives"></div><div class="dispatch-directives">${dispatchMission === "camp" ? `<label class="check"><input id="camp-loaded-only" type="checkbox" ${campLoadedOnly ? "checked" : ""}/> Raid only loaded caravans and armies</label>` : ""}${["reinforce", "scout"].includes(dispatchMission) ? "" : afterSelect()}</div><div class="panel-footer">${button(sendLabel, "dispatch-send", "", "primary wide", !running())}<small>Automatic supplies depart only when provisions run low.</small></div>`;
 }
 function objectiveAllowed(objective = attackObjective) {
     if (selection?.kind !== "village" || dispatchMission !== "attack") return true;
     const troops = formation;
     const has = (kind: string) => Object.entries(troops).some(([id, n]) => role(id) === kind && n > 0);
-    return objective === 'Conquest' ? has('governor') : objective === 'Raze' ? has('catapult') : true;
+    const allyHas = (obj: string) =>
+        (state?.world?.warfare?.sieges ?? []).some(s => s.villageId === selection?.id && s.status === "Active" && isAllyPlayer(s.attackerOwner) && s.objective === obj)
+        || (state?.world?.armies ?? []).some(a => a.order === "Approaching" && a.targetId === selection?.id && isAllyPlayer(a.ownerId) && a.objective === obj);
+    return objective === 'Conquest' ? (has('governor') || allyHas('Conquest')) : objective === 'Raze' ? (has('catapult') || allyHas('Raze')) : true;
 }
 function renderObjectives() {
     const box = document.getElementById('attack-objectives'); if (!box) return;
@@ -2657,7 +2750,7 @@ function armyPanel() {
     const recallLabel = inActiveBattle
         ? (retreatEncircled ? (isAr ? "محاصَر (2:1+)" : "Encircled (2:1+)") : (isAr ? "انسحاب (-20%)" : "Retreat (-20%)"))
         : (isAr ? "العودة للقرية" : "Return to village");
-    const recallDisabled = !running() || a.order === "Returning" || (inActiveBattle ? retreatEncircled : inCombat);
+    const recallDisabled = !running() || a.order === "Returning" || (inActiveBattle && retreatEncircled);
 
     const totalUnits = a.soldiers + a.wagons;
     return `${armyCountBanner(totalUnits, isAr, `${esc(t(a.order))} · ${a.soldiers.toLocaleString()} ${isAr ? "جندي" : "troops"} · ${a.wagons.toLocaleString()} ${isAr ? "عربة" : "wagons"}`)}
@@ -2770,16 +2863,17 @@ function lobbyPanel() {
     if (panelTab === "settings") {
         const t = s.settings;
         const ro = !isHost ? "disabled" : "";
+        const d = isHost && lobbySettingsDraft?.roomId === s.id ? lobbySettingsDraft : null;
         return `<div class="lobby-settings-pane${!isHost ? " readonly" : ""}">
             ${!isHost ? `<p class="muted">${isAr ? "هذه إعدادات الروم الحالية (منشئ الروم فقط يمكنه تعديلها)." : "Current room settings (only the host can modify them)."}</p>` : ""}
             <div class="form-grid">
-                <label>${isAr ? "عدد اللاعبين" : "Seats"}<input id="capacity" type="number" min="8" max="16" value="${t.capacity}" ${ro}/></label>
-                <label>${isAr ? "المدة (دقيقة)" : "Minutes"}<input id="duration" type="number" min="30" max="999" value="${t.durationMinutes}" ${ro}/></label>
-                <label>${isAr ? "ظهور قلعة التاج (دقيقة)" : "Crown Keep opens (min)"}<input id="castle-unlock" type="number" min="1" max="999" value="${t.castleUnlockMinutes ?? 45}" ${ro}/></label>
-                ${select("shield", isAr ? "درع الحماية (دقائق)" : "Protection", ["0", "5", "10"], String(t.shieldMinutes), !isHost)}
-                <label>${isAr ? "سرعة الموارد" : "Resource speed"}<input id="speed" type="number" min="0.5" max="5" step="0.5" value="${t.resourceSpeed}" ${ro}/></label>
-                <label>${isAr ? "عدد البوتات" : "AI neighbors"}<input id="bots" type="number" min="0" max="15" value="${t.botCount}" ${ro}/></label>
-                ${select("difficulty", isAr ? "صعوبة البوتات" : "AI difficulty", ["Mixed", "Easy", "Normal", "Hard"], t.botDifficulty, !isHost)}
+                <label>${isAr ? "عدد اللاعبين" : "Seats"}<input id="capacity" type="number" min="8" max="16" value="${esc(d?.capacity ?? String(t.capacity))}" ${ro}/></label>
+                <label>${isAr ? "المدة (دقيقة)" : "Minutes"}<input id="duration" type="number" min="30" max="999" value="${esc(d?.duration ?? String(t.durationMinutes))}" ${ro}/></label>
+                <label>${isAr ? "ظهور قلعة التاج (دقيقة)" : "Crown Keep opens (min)"}<input id="castle-unlock" type="number" min="1" max="999" value="${esc(d?.castleUnlock ?? String(t.castleUnlockMinutes ?? 45))}" ${ro}/></label>
+                ${select("shield", isAr ? "درع الحماية (دقائق)" : "Protection", ["0", "5", "10"], d?.shield ?? String(t.shieldMinutes), !isHost)}
+                <label>${isAr ? "سرعة الموارد" : "Resource speed"}<input id="speed" type="number" min="0.5" max="5" step="0.5" value="${esc(d?.speed ?? String(t.resourceSpeed))}" ${ro}/></label>
+                <label>${isAr ? "عدد البوتات" : "AI neighbors"}<input id="bots" type="number" min="0" max="15" value="${esc(d?.bots ?? String(t.botCount))}" ${ro}/></label>
+                ${select("difficulty", isAr ? "صعوبة البوتات" : "AI difficulty", ["Mixed", "Easy", "Normal", "Hard"], d?.difficulty ?? t.botDifficulty, !isHost)}
             </div>
         </div>
         <div class="panel-footer">
@@ -2909,6 +3003,14 @@ function patchHtml(container: HTMLElement, html: string) {
 function renderDrawer(force = false) {
     if (!panel)
         return;
+    if (!state && panel !== "rooms" && panel !== "online-players") {
+        closePanel();
+        return;
+    }
+    if (panel === "building" && !state?.economy) {
+        closePanel();
+        return;
+    }
     const focused = document.activeElement;
     if (!force && focused instanceof HTMLElement && el("drawer").contains(focused) && focused.matches("input,select")) {
         if (panel === "building" && panelTab === "trade" && state?.world && state?.economy) {
@@ -2918,10 +3020,6 @@ function renderDrawer(force = false) {
                 localizeNow(liveSection);
             }
         }
-        return;
-    }
-    if (!state && panel !== "rooms" && panel !== "online-players") {
-        closePanel();
         return;
     }
     drawerTabs = "";
@@ -3019,11 +3117,13 @@ function renderDrawer(force = false) {
         };
 
         const protectedEnemy = !!oasis?.ownerId && oasis.ownerId !== state?.you && (state?.shieldRemainingSeconds ?? 0) > 0;
+        const alliedOasis = !!oasis?.ownerId && oasis.ownerId !== state?.you && isAllyPlayer(oasis.ownerId);
         html = oasis && state ? oasisPanel(oasis, state.you, owner(oasis.ownerId), running(), protectedEnemy,
             (state.world?.warfare?.settlements ?? []).filter(c => c.ownerId === state!.you && !c.ruined).length > 1,
             state.world?.warfare?.settlements.find(c => c.id === oasis.villageId)?.position,
             garrisonView,
-            linkedVillageLabel) : '<p class="empty">Oasis not found.</p>';
+            linkedVillageLabel,
+            alliedOasis) : '<p class="empty">Oasis not found.</p>';
     }
     else if (panel === "village") {
         const inspectedCity = state!.world?.warfare?.settlements.find(c => c.id === panelId);
@@ -3118,8 +3218,8 @@ function renderDrawer(force = false) {
         html = `<div class="rooms-browser">
             <section class="rooms-create-card">
                 <div class="rooms-create-grid">
-                    <label>${isAr ? "اسم الغرفة" : "Realm name"}<input id="room-name" maxlength="32" value="Sunmeadow friends"/></label>
-                    <label>${isAr ? "عدد البوتات (0-7)" : "AI neighbors"}<input id="create-bots" type="number" min="0" max="7" value="3"/></label>
+                    <label>${isAr ? "اسم الغرفة" : "Realm name"}<input id="room-name" maxlength="32" value="${esc(createRoomName)}"/></label>
+                    <label>${isAr ? "عدد البوتات (0-7)" : "AI neighbors"}<input id="create-bots" type="number" min="0" max="7" value="${createRoomBots}"/></label>
                 </div>
                 ${button(isAr ? "إنشاء غرفة جديدة" : "Create realm", "create", "", "primary wide")}
             </section>
@@ -3194,9 +3294,10 @@ function renderDrawer(force = false) {
                ${convoy.recipientId ? `<div class="stat-line"><span>${isAr ? "المستلم" : "Recipient"}</span><b>${esc(owner(convoy.recipientId))}</b></div>` : ""}
                ${convoy.returning ? `<div class="stat-line"><span>${isAr ? "الحالة" : "Status"}</span><b>${isAr ? "عائدة للقرية" : "Returning"}</b></div>` : ""}
                ${canSeeCargo ? renderLootRow(convoyCargo, isAr ? "الموارد المحمولة" : "Carried resources") : ""}`
-            : "";
+            : (panel === "convoy" ? `<p class="muted">${isAr ? "وصلت هذه القافلة أو غادرت الميدان." : "This convoy has arrived or left the field."}</p>` : "");
         const ownCity = state?.world?.warfare?.settlements.find(c => c.id === state?.economy?.villageId && c.tribe === "Mongols");
-        html = `<div class="panel-hero">${buildingArt("Warehouse")}</div><div class="stat-line"><span>${isAr ? "الإحداثيات" : "Coordinates"}</span><b>${Math.round(selection?.position.x ?? 0)} : ${Math.round(selection?.position.y ?? 0)}</b></div>${convoyMeta}<div class="panel-footer">${friendlyConvoy ? "" : button(panel === "convoy" ? "Intercept convoy" : "March here", "plan-attack", panelId, "primary wide", !running() || !!convoy && (convoy.ownerId === state!.you || convoy.inBattle || state!.shieldRemainingSeconds > 0))}${friendlyConvoy ? "" : button("Camp here", "plan-camp", "", "primary wide", !running())}${panel === "ground" && ownCity ? button(ownCity.relocateTarget ? "Relocating..." : "Relocate village here", "relocate", "", "quiet wide", !running() || ownCity.besieged || !!ownCity.relocateTarget || ownCity.relocateIn > 0) : ""}</div>`;
+        const convoyActionBlocked = panel === "convoy" && (!convoy || convoy.ownerId === state!.you || isAllyPlayer(convoy.ownerId) || convoy.inBattle || state!.shieldRemainingSeconds > 0);
+        html = `<div class="panel-hero">${buildingArt("Warehouse")}</div><div class="stat-line"><span>${isAr ? "الإحداثيات" : "Coordinates"}</span><b>${Math.round(selection?.position.x ?? 0)} : ${Math.round(selection?.position.y ?? 0)}</b></div>${convoyMeta}<div class="panel-footer">${friendlyConvoy ? "" : button(panel === "convoy" ? "Intercept convoy" : "March here", "plan-attack", panelId, "primary wide", !running() || convoyActionBlocked)}${friendlyConvoy ? "" : button("Camp here", "plan-camp", "", "primary wide", !running())}${panel === "ground" && ownCity ? button(ownCity.relocateTarget ? "Relocating..." : "Relocate village here", "relocate", "", "quiet wide", !running() || ownCity.besieged || !!ownCity.relocateTarget || ownCity.relocateIn > 0) : ""}</div>`;
     }
     el("drawer-title").textContent = title;
     el("drawer-kicker").textContent = kicker;
@@ -3301,8 +3402,32 @@ document.addEventListener("input", event => {
             if (btn) btn.disabled = !running() || eco.besieged || marketDraft.swapAmount < 1 || marketDraft.swapGiveResource === marketDraft.swapTakeResource || giveStock < swapCost || takeStock + marketDraft.swapAmount > eco.capacity;
         }
     }
+    if (input.id === "room-name") { createRoomName = input.value.slice(0, 32); return; }
+    if (input.id === "create-bots") { createRoomBots = Math.max(0, Math.min(7, Math.floor(Number(input.value) || 0))); return; }
+    if (panel === "lobby" && panelTab === "settings" && state && ["capacity", "duration", "castle-unlock", "shield", "speed", "bots", "difficulty"].includes(input.id)) {
+        const t = state.settings;
+        const d = (lobbySettingsDraft?.roomId === state.id) ? lobbySettingsDraft : (lobbySettingsDraft = {
+            roomId: state.id,
+            capacity: String(t.capacity),
+            duration: String(t.durationMinutes),
+            castleUnlock: String(t.castleUnlockMinutes ?? 45),
+            shield: String(t.shieldMinutes),
+            speed: String(t.resourceSpeed),
+            bots: String(t.botCount),
+            difficulty: t.botDifficulty
+        });
+        if (input.id === "capacity") d.capacity = input.value;
+        else if (input.id === "duration") d.duration = input.value;
+        else if (input.id === "castle-unlock") d.castleUnlock = input.value;
+        else if (input.id === "shield") d.shield = input.value;
+        else if (input.id === "speed") d.speed = input.value;
+        else if (input.id === "bots") d.bots = input.value;
+        else if (input.id === "difficulty") d.difficulty = input.value;
+        return;
+    }
     if (input.dataset.formation) {
         formation[input.dataset.formation] = Math.min(Number(input.max), Math.max(0, Math.floor(Number(input.value) || 0)));
+        delete quickStages[`dispatch|${input.dataset.formation}`];
         const quickBtn = input.parentElement?.querySelector<HTMLButtonElement>('[data-action="formation-quick"]');
         if (quickBtn) { delete quickBtn.dataset.quickStage; quickBtn.textContent = "½"; }
         renderProvisions();
@@ -3313,6 +3438,7 @@ document.addEventListener("input", event => {
         const val = Math.min(Number(input.max), Math.max(0, Math.floor(Number(input.value) || 0)));
         (armyDrafts[armId] ??= {})[unitId] = val;
         editedDrafts.add(`${armId}|${unitId}`);
+        delete quickStages[`inspector|${armId}|${unitId}`];
         resetDisbandConfirm();
         const quickBtn = input.parentElement?.querySelector<HTMLButtonElement>('[data-action="inspector-quick"]');
         if (quickBtn) { delete quickBtn.dataset.quickStage; quickBtn.textContent = "½"; }
@@ -3354,7 +3480,23 @@ document.addEventListener("change", event => {
     if (key === "market-ask-resource") { marketDraft.askResource = input.value; renderDrawer(true); }
     if (key === "market-swap-give") { marketDraft.swapGiveResource = input.value; renderDrawer(true); }
     if (key === "market-swap-take") { marketDraft.swapTakeResource = input.value; renderDrawer(true); }
-    if (key === "after-attack") { afterAttack = input.value; if (panel === "dispatch") renderDrawer(true); } if (key === "after-attack" && panel === "army" && army()) void perform(async () => { await command("SetAfterAttack", army()!.id, { afterAttack }); }); if (key === "supply-source")
+    if (panel === "lobby" && panelTab === "settings" && state && (key === "shield" || key === "difficulty")) {
+        const t = state.settings;
+        const d = (lobbySettingsDraft?.roomId === state.id) ? lobbySettingsDraft : (lobbySettingsDraft = {
+            roomId: state.id,
+            capacity: String(t.capacity),
+            duration: String(t.durationMinutes),
+            castleUnlock: String(t.castleUnlockMinutes ?? 45),
+            shield: String(t.shieldMinutes),
+            speed: String(t.resourceSpeed),
+            bots: String(t.botCount),
+            difficulty: t.botDifficulty
+        });
+        if (key === "shield") d.shield = input.value;
+        else if (key === "difficulty") d.difficulty = input.value;
+        return;
+    }
+    if (key === "after-attack") { afterAttack = input.value; if (panel === "dispatch") renderDrawer(true); } if (key === "after-attack" && panel === "army") { const targetArmy = ownArmies().find(a => a.id === panelId) ?? army(); if (targetArmy) void perform(async () => { await command("SetAfterAttack", targetArmy.id, { afterAttack }); }); } if (key === "supply-source")
         supplySource = input.value; if (key === "dispatch-army") {
             dispatchArmy = input.value;
             page = 0; loadDispatchFormation(); highlightDispatchArmy(); renderDrawer(true);
@@ -3390,6 +3532,7 @@ document.addEventListener("pointerup", event => {
     suppressNextRadialClick = true;
     window.setTimeout(() => { suppressNextRadialClick = false; }, 0);
     const optionTarget = radialState.options.find(o => o.id === pending.id)?.targetOverride ?? radialState.target;
+    closeRadial();
     void perform(() => executeRtsOrder(pending.id, optionTarget));
 }, true);
 document.addEventListener("pointercancel", () => { pressedRadialBtn = null; }, true);
@@ -3412,6 +3555,7 @@ document.addEventListener("click", event => {
     if (action === "radial-cmd") {
         if (radialState) {
             const optionTarget = radialState.options.find(o => o.id === id)?.targetOverride ?? radialState.target;
+            closeRadial();
             void perform(() => executeRtsOrder(id as RadialActionId, optionTarget));
         }
         return;
@@ -3477,9 +3621,12 @@ document.addEventListener("click", event => {
         const armId = b.dataset.armyId ?? "";
         const max = Math.max(0, Number(b.dataset.max ?? 0));
         const half = max > 0 ? Math.max(1, Math.floor(max / 2)) : 0;
-        const isSecondClick = b.dataset.quickStage === "half";
+        const qKey = `inspector|${armId}|${id}`;
+        const isSecondClick = (quickStages[qKey] ?? b.dataset.quickStage) === "half";
         const next = isSecondClick ? max : half;
-        b.dataset.quickStage = isSecondClick ? "all" : "half";
+        const nextStage: "half" | "all" = isSecondClick ? "all" : "half";
+        quickStages[qKey] = nextStage;
+        b.dataset.quickStage = nextStage;
         b.textContent = isSecondClick ? "½" : (currentLanguage() === "ar" ? "الكل" : "All");
         (armyDrafts[armId] ??= {})[id] = next;
         editedDrafts.add(`${armId}|${id}`);
@@ -3499,6 +3646,7 @@ document.addEventListener("click", event => {
             const next = action === "inspector-all" ? max : 0;
             draft[u] = next;
             editedDrafts.add(`${info.id}|${u}`);
+            delete quickStages[`inspector|${info.id}|${u}`];
             const input = el("drawer").querySelector<HTMLInputElement>(`input[data-inspector-unit="${u}"][data-army-id="${info.id}"]`);
             if (input) input.value = String(next);
             const quickBtn = input?.parentElement?.querySelector<HTMLButtonElement>('[data-action="inspector-quick"]');
@@ -3519,9 +3667,12 @@ document.addEventListener("click", event => {
     if (action === "formation-quick") {
         const max = Math.max(0, Number(b.dataset.max ?? state?.economy?.garrison[id] ?? 0));
         const half = max > 0 ? Math.max(1, Math.floor(max / 2)) : 0;
-        const isSecondClick = b.dataset.quickStage === "half";
+        const qKey = `dispatch|${id}`;
+        const isSecondClick = (quickStages[qKey] ?? b.dataset.quickStage) === "half";
         const next = isSecondClick ? max : half;
-        b.dataset.quickStage = isSecondClick ? "all" : "half";
+        const nextStage: "half" | "all" = isSecondClick ? "all" : "half";
+        quickStages[qKey] = nextStage;
+        b.dataset.quickStage = nextStage;
         b.textContent = isSecondClick ? "½" : (currentLanguage() === "ar" ? "الكل" : "All");
         formation[id] = next;
         const input = b.parentElement?.querySelector<HTMLInputElement>(`input[data-formation="${id}"]`);
@@ -3772,7 +3923,11 @@ document.addEventListener("click", event => {
             selection = { id: targetCity.id, kind: "village", name: owner(targetCity.ownerId), position: targetCity.position, ownerId: targetCity.ownerId };
             map.select(selection);
             map.focus(targetCity.position);
-            openPanel("village", targetCity.id);
+            if (targetCity.ownerId === state?.you && state?.economy?.villageId !== targetCity.id) {
+                void perform(async () => { await command("SelectVillage", targetCity.id); openPanel("village", targetCity.id); renderBuildings(); });
+            } else {
+                openPanel("village", targetCity.id);
+            }
         }
         return;
     }
@@ -3784,8 +3939,15 @@ document.addEventListener("click", event => {
         const joinAction = joinBehavior.directAction;
         if (!joinAction || joinAction.disabled) return;
         if (joinAction.targetOverride) selection = joinAction.targetOverride;
-        const mission = joinAction.id === "reinforce" ? "reinforce" : joinAction.id === "besiege-oasis" || joinAction.id === "blockade-city" ? "blockade" : joinAction.id === "burn-oasis" ? "burn" : "attack";
-        openDispatch(mission);
+        const mission = joinAction.id === "reinforce" ? "reinforce"
+            : joinAction.id === "besiege-oasis" ? "blockade"
+            : joinAction.id === "burn-oasis" ? "burn"
+            : "attack";
+        const initialObjective = joinAction.id === "blockade-city" ? "Blockade"
+            : joinAction.id === "conquest" ? "Conquest"
+            : joinAction.id === "raze" ? "Raze"
+            : "Raid";
+        openDispatch(mission, initialObjective);
         return;
     }
     if (action === "army-destination") {
@@ -3830,10 +3992,10 @@ document.addEventListener("click", event => {
         else if (action === 'alliance-propose') await command('ProposeAlliance', id);
         else if (action === 'alliance-accept' || action === 'alliance-decline') await command('RespondAlliance', id, { enabled: action === 'alliance-accept' });
         else if (action === 'alliance-cancel') await command('CancelAllianceRequest', id);
-        else if (action === 'market-post') await command('PostMarketOffer', state!.economy!.villageId, marketDraft as unknown as Record<string, unknown>);
-        else if (action === 'market-accept') await command('AcceptMarketOffer', state!.economy!.villageId, { destinationId: id });
+        else if (action === 'market-post') { if (!state?.economy) return; await command('PostMarketOffer', state.economy.villageId, marketDraft as unknown as Record<string, unknown>); }
+        else if (action === 'market-accept') { if (!state?.economy) return; await command('AcceptMarketOffer', state.economy.villageId, { destinationId: id }); }
         else if (action === 'market-cancel') await command('CancelMarketOffer', id);
-        else if (action === 'market-swap') await command('SwapMarket', state!.economy!.villageId, { offerResource: marketDraft.swapGiveResource, askResource: marketDraft.swapTakeResource, askAmount: marketDraft.swapAmount });
+        else if (action === 'market-swap') { if (!state?.economy) return; await command('SwapMarket', state.economy.villageId, { offerResource: marketDraft.swapGiveResource, askResource: marketDraft.swapTakeResource, askAmount: marketDraft.swapAmount }); }
         else if (action === "upgrade")
             await command("Upgrade", id);
         else if (action === "train")
@@ -3857,7 +4019,16 @@ document.addEventListener("click", event => {
             await command("SetAfterAttack", id, { afterAttack });
         else if (action === "recall") {
             if (id === "multi") {
-                for (const selId of selectedArmies.filter(x => !x.startsWith("home:"))) await command("RecallArmy", selId);
+                const fieldIds = selectedArmies.filter(x => !x.startsWith("home:"));
+                const batchRecall = fieldIds.length > 1;
+                let sent = 0;
+                for (let i = 0; i < fieldIds.length; i++) {
+                    if (batchRecall && i > 0 && i % 15 === 0) {
+                        await new Promise<void>(resolve => window.setTimeout(resolve, 1050));
+                    }
+                    if (await command("RecallArmy", fieldIds[i]!, {}, batchRecall)) sent++;
+                }
+                if (batchRecall && sent > 0) await refreshSnapshot();
             } else {
                 await command("RecallArmy", id);
             }
@@ -3873,10 +4044,14 @@ document.addEventListener("click", event => {
         }
         else if (action === "supply")
             await command("ConfigureSupply", id, { sourceVillageId: supplySource, wagons: supplyWagons, escorts, enabled: autoSupply });
-        else if (action === "relocate")
-            await command("RelocateVillage", state!.economy!.villageId, { x: selection?.position.x, y: selection?.position.y });
-        else if (action === "castle-march")
+        else if (action === "relocate") {
+            if (!state?.economy) return;
+            await command("RelocateVillage", state.economy.villageId, { x: selection?.position.x, y: selection?.position.y });
+        }
+        else if (action === "castle-march") {
+            if (!activeArmy || !ownArmies().some(a => a.id === activeArmy)) return;
             await command("CaptureCastle", activeArmy);
+        }
         else if (action === "refresh") {
             roomList = await connection.invoke<RoomSummary[]>("ListRooms");
             syncLiveGamesBadge();
@@ -3922,6 +4097,7 @@ document.addEventListener("click", event => {
         else if (action === "settings") {
             const v = (id: string) => el<HTMLInputElement>(id).value;
             const updated = await connection.invoke<Snapshot>("ConfigureRoom", { capacity: Number(v("capacity")), durationMinutes: Number(v("duration")), castleUnlockMinutes: Number(v("castle-unlock")), shieldMinutes: Number(v("shield")), resourceSpeed: Number(v("speed")), botCount: Number(v("bots")), botDifficulty: v("difficulty") });
+            lobbySettingsDraft = null;
             panelTab = "overview";
             render(updated);
             notice(currentLanguage() === "ar" ? "تم حفظ إعدادات العالم." : "Realm settings updated.");
@@ -4231,9 +4407,20 @@ connection.onreconnected(() => {
         if (!adminEnabled) onlinePlayersList = [];
         syncAdminOverlay();
         const resumed = await connection.invoke<Snapshot | null>("Resume");
-        if (resumed || state?.status !== "Finished") render(resumed);
+        if (returnedToMenu && resumed?.status === "Running") {
+            render(null);
+        } else if (resumed || state?.status !== "Finished") {
+            render(resumed);
+        }
     });
 });
+const tryAutoReconnect = () => {
+    if (document.hidden || connecting || connection.state !== HubConnectionState.Disconnected) return;
+    if (returnedToMenu) return;
+    void connect(true, false);
+};
+document.addEventListener("visibilitychange", tryAutoReconnect);
+window.addEventListener("online", tryAutoReconnect);
 const PLAYER_NAME_KEY = "warzone.playerName";
 try {
     const savedName = localStorage.getItem(PLAYER_NAME_KEY);
@@ -4340,8 +4527,12 @@ async function handleDeepLinks() {
 }
 
 async function connect(resumeReserved = false, keepMenu = false) {
-    if (connecting || connection.state !== HubConnectionState.Disconnected)
-        return; connecting = true; el<HTMLButtonElement>('resume-game').disabled = true; try {
+    if (connectPromise) return connectPromise;
+    if (connecting || connection.state !== HubConnectionState.Disconnected) return;
+    connecting = true;
+    el<HTMLButtonElement>('resume-game').disabled = true;
+    const job = (async () => {
+        try {
             const response = await fetch("/api/session", { method: "POST", credentials: "same-origin" });
             if (!response.ok)
                 throw Error("Could not enter the realm.");
@@ -4362,14 +4553,18 @@ async function connect(resumeReserved = false, keepMenu = false) {
             syncAdminOverlay();
             status();
         }
-    catch (e) {
-        notice(String(e), true);
-        status();
-    }
-    finally {
-        connecting = false;
-        el<HTMLButtonElement>('resume-game').disabled = false;
-    }
+        catch (e) {
+            notice(String(e), true);
+            status();
+        }
+        finally {
+            connecting = false;
+            connectPromise = null;
+            el<HTMLButtonElement>('resume-game').disabled = false;
+        }
+    })();
+    connectPromise = job;
+    return job;
 }
 el("reconnect").onclick = () => void connect();
 el('resume-game').onclick = () => {

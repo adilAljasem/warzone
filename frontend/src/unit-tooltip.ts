@@ -16,9 +16,11 @@ export function initUnitTooltips(){
         tip.innerHTML=`<header>${unitPortrait(u.unitId,false)}<div><strong>${safe(unitTitle(u))}</strong><small>${safe(t(u.tribeType))} · ${safe(t(u.role))}</small></div></header><div class="unit-stat-grid">${stats.map(([label,n,i])=>`<span>${icon(i)}<small>${t(label)}</small><b>${n}</b></span>`).join('')}</div><div class="unit-counters"><section class="strong"><strong>${t('Strong against')}</strong>${counters(true)||`<small>${t('Balanced role')}</small>`}</section><section class="weak"><strong>${t('Weak against')}</strong>${counters(false)||`<small>${t('No special penalty')}</small>`}</section></div><footer>${t('Multipliers apply to attack against that unit type. Mixed armies move at their slowest unit speed.')}</footer>`;
         tip.dir=currentLanguage()==='ar'?'rtl':'ltr';tip.hidden=false;element.setAttribute('aria-describedby',tip.id);
         const anchor=element.getBoundingClientRect(),r=tip.getBoundingClientRect();
+        const zoom=(tip.offsetWidth>0&&r.width>0)?r.width/tip.offsetWidth:1;
         const leftPreferred=anchor.left-r.width-8;
-        const leftPos=leftPreferred>=8?leftPreferred:Math.min(innerWidth-r.width-8,anchor.right+8);
-        tip.style.left=`${Math.max(8,leftPos)}px`;tip.style.top=`${Math.max(8,Math.min(innerHeight-r.height-8,anchor.top))}px`;
+        const leftPos=Math.max(8,leftPreferred>=8?leftPreferred:Math.min(innerWidth-r.width-8,anchor.right+8));
+        const topPos=Math.max(8,Math.min(innerHeight-r.height-8,anchor.top));
+        tip.style.left=`${leftPos/zoom}px`;tip.style.top=`${topPos/zoom}px`;
     };
     document.addEventListener('pointerover',e=>{const help=(e.target as Element).closest<HTMLElement>('[data-help-unit]');if(help&&help!==trigger)show(help);if((e.target as Element).closest('#unit-tooltip'))clearTimeout(timer);});
     document.addEventListener('pointerout',e=>{if((e.target as Element).closest('[data-help-unit],#unit-tooltip'))timer=window.setTimeout(hide,160);});

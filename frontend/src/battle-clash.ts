@@ -134,5 +134,5 @@ export class BattleClash {
     }
   }
 
-  destroy() { if (!this.root.destroyed) this.root.destroy({ children: true }); }
+  destroy() { if (!this.root.destroyed) this.root.destroy({ children: true, context: true, style: true }); }
 }

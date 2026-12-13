@@ -42,7 +42,7 @@ export class GameAudio {
                 this.noise=context.createBuffer(1,context.sampleRate,context.sampleRate);
                 const data=this.noise.getChannelData(0);for(let i=0;i<data.length;i++)data[i]=Math.random()*2-1;
             }
-            if(this.context.state==='suspended')await this.context.resume();
+            if(this.context.state!=='running')await this.context.resume();
         }catch{/* The game remains usable if the browser has no audio output. */}
     }
     setScene(scene:()=>CombatSound[]){this.scene=scene;}
@@ -168,7 +168,7 @@ export class GameAudio {
     play(cue:SoundCue,delay=0){
         if(this.muted||this.volume===0||document.hidden)return;
         if(!this.context)return;
-        if(this.context.state==='suspended'){
+        if(this.context.state!=='running'){
             void this.context.resume().then(()=>{if(this.audible())this.play(cue,delay);}).catch(()=>{/* Audio requires prior gesture. */});
             return;
         }

@@ -204,10 +204,11 @@ function resolveAllyArmyJoinBehavior(
     const oasis = ctx.oases.find(o => o.id === activeOasisSiege.oasisId && (o.burnedRemainingSeconds ?? 0) <= 0);
     if (oasis) return { intent: "ally", directAction: oasisJoinOption(activeOasisSiege.mode, oasis, ctx, L), options: [] };
   }
-  if ((a.order === "Approaching" || a.order === "Occupying") && a.targetId) {
+  if ((a.order === "Approaching" || a.order === "Occupying" || a.order === "Blockading" || a.order === "Burning") && a.targetId) {
     const oasis = ctx.oases.find(o => o.id === a.targetId && (o.burnedRemainingSeconds ?? 0) <= 0);
     if (oasis && oasis.ownerId !== ctx.you && !ctx.isAlly(oasis.ownerId)) {
-      return { intent: "ally", directAction: oasisJoinOption("Capture", oasis, ctx, L), options: [] };
+      const mode = a.order === "Burning" ? "Burn" : a.order === "Blockading" ? "Blockade" : "Capture";
+      return { intent: "ally", directAction: oasisJoinOption(mode, oasis, ctx, L), options: [] };
     }
   }
   const activeBattle = (ctx.battles ?? []).find(
@@ -535,13 +536,15 @@ export function resolveTargetBehavior(target: MapSelection, ctx: TargetRuleConte
 
 export function renderCursorBadge(el: HTMLElement, intent: HoverBehavior["intent"], client: Point | null) {
   if (!client || intent === "none") {
-    el.hidden = true;
+    if (!el.hidden) el.hidden = true;
     return;
   }
-  el.hidden = false;
-  el.dataset.intent = intent;
+  if (el.hidden) el.hidden = false;
   el.style.transform = `translate(${Math.round(client.x + 12)}px, ${Math.round(client.y - 36)}px)`;
-  el.innerHTML = intent === "attack" ? CROSSED_SWORDS_SVG : intent === "ally" ? GREEN_SHIELD_SVG : MOVE_RETICLE_SVG;
+  if (el.dataset.intent !== intent) {
+    el.dataset.intent = intent;
+    el.innerHTML = intent === "attack" ? CROSSED_SWORDS_SVG : intent === "ally" ? GREEN_SHIELD_SVG : MOVE_RETICLE_SVG;
+  }
 }
 
 export function renderRadialMenu(

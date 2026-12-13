@@ -35,7 +35,7 @@ export class SoundEvents {
         if(initial)this.reset();
         const cues=new Set<SoundCue>();
         const incoming=new Set((world.threats??[]).filter(t=>t.ownerId!==you).map(t=>t.armyId));
-        for(const a of world.armies)if(a.ownerId!==you&&['Approaching','Attacking','Occupying','Blockading','Intercepting'].includes(a.order)&&world.oases.some(o=>o.id===a.targetId&&o.ownerId===you))incoming.add(a.id);
+        for(const a of world.armies)if(a.ownerId!==you&&['Approaching','Attacking','Occupying','Blockading','Burning','Intercepting'].includes(a.order)&&world.oases.some(o=>o.id===a.targetId&&o.ownerId===you))incoming.add(a.id);
         if(!initial&&[...incoming].some(id=>!this.incoming.has(id)))cues.add('attack');
         for(const event of [...world.notices,...world.alerts??[]]){
             if(!initial&&event.id>this.noticeId){

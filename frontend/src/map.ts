@@ -109,9 +109,12 @@ export class WorldMap {
   private lastWorldElapsed = -1;
   private snapshotIntervalMs = 550;
   private scale = 1;
+  private skyWidth = 0;
+  private skyHeight = 0;
   private viewportCenterY = 650;
   private zoomFactor = 1;
   private pan = { x: 0, y: 0 };
+  private static readonly DESTROY_OPTS = { children: true, context: true, style: true } as const;
   private ready = false;
   private reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
   private selected: MapSelection | null = null;
@@ -154,20 +157,34 @@ export class WorldMap {
       this.focus(target.point, target.zoom);
     }
   }
-  private fit() {
+  private applyCamera() {
     if (!this.ready) return;
     const width = this.host.clientWidth, height = this.host.clientHeight;
-    this.app.renderer.resize(width, height);
-    if(width<1||height<1)return;
+    if (width < 1 || height < 1) return;
     const bottom = Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--command-height')) || 220;
     const topPad = height < 540 ? 48 : 105;
     const available = Math.max(120, height - topPad - bottom - (height < 540 ? 10 : 25));
     this.viewportCenterY = topPad + available / 2;
-    this.scale = Math.min((width - 60) / 4500, available / 2925) * this.zoomFactor;
+    this.scale = Math.min(Math.max(120, width - 60) / 4500, available / 2925) * this.zoomFactor;
+    this.pan.x = Math.max(-8500, Math.min(8500, this.pan.x));
+    this.pan.y = Math.max(-5800, Math.min(5800, this.pan.y));
     this.world.scale.set(this.scale);
     this.world.position.set((width - 4500 * this.scale) / 2 + this.pan.x, this.viewportCenterY - 1462.5 * this.scale + this.pan.y);
     this.updateDetail();
-    this.sky.removeChildren().forEach(child => child.destroy({ children: true })); this.clouds = [];
+  }
+  private fit() {
+    if (!this.ready) return;
+    const width = this.host.clientWidth, height = this.host.clientHeight;
+    if (width < 1 || height < 1) return;
+    const resized = width !== this.skyWidth || height !== this.skyHeight;
+    if (resized) {
+      this.skyWidth = width;
+      this.skyHeight = height;
+      this.app.renderer.resize(width, height);
+    }
+    this.applyCamera();
+    if (!resized) return;
+    this.sky.removeChildren().forEach(child => child.destroy(WorldMap.DESTROY_OPTS)); this.clouds = [];
     const sky = new Graphics();
     for (let i = 0; i < 30; i++) {
       const t = i / 30; const r = Math.round(157 + t * 68), gg = Math.round(210 + t * 24), b = Math.round(225 - t * 18);
@@ -189,22 +206,28 @@ export class WorldMap {
     if (nextZoom === prevZoom) return;
     const ratio = nextZoom / prevZoom;
     this.zoomFactor = nextZoom;
-    this.pan.x *= ratio;
-    this.pan.y *= ratio;
-    this.fit();
+    this.pan.x = Math.max(-8500, Math.min(8500, this.pan.x * ratio));
+    this.pan.y = Math.max(-5800, Math.min(5800, this.pan.y * ratio));
+    this.applyCamera();
     this.cameraMoveHandler?.();
   }
-  home() { this.zoomFactor = 1; this.pan = { x: 0, y: 0 }; this.fit(); this.cameraMoveHandler?.(); }
+  home() { this.zoomFactor = 1; this.pan = { x: 0, y: 0 }; this.applyCamera(); this.cameraMoveHandler?.(); }
   focus(point: Point, zoom = 3.2) {
     if (!this.ready) {
       this.pendingFocus = { point, zoom };
       return;
     }
-    this.zoomFactor = zoom; this.fit(); const p = project(point);
-    this.pan = { x: (2250 - p.x) * this.scale, y: (1462.5 - p.y) * this.scale }; this.fit(); this.cameraMoveHandler?.();
+    this.zoomFactor = zoom; this.applyCamera(); const p = project(point);
+    this.pan = { x: (2250 - p.x) * this.scale, y: (1462.5 - p.y) * this.scale }; this.applyCamera(); this.cameraMoveHandler?.();
   }
   select(selection: MapSelection | null) { this.selected = selection; this.updateDetail(); }
-  setSelectedArmies(armyIds: string[], villageIds: string[]) { this.selectedArmyIds = new Set(armyIds); this.selectedHomeVillageIds = new Set(villageIds); }
+  setSelectedArmies(armyIds: string[], villageIds: string[]) {
+    this.selectedArmyIds = new Set(armyIds);
+    this.selectedHomeVillageIds = new Set(villageIds);
+    if (this.selected?.kind === "army" && this.selected.ownerId === this.viewer && !this.selectedArmyIds.has(this.selected.id)) {
+      this.selected = null;
+    }
+  }
   setTutorialBeacon(target: { id?: string; position?: Point } | null) { this.tutorialBeacon = target; }
   setInteractionHandlers(handlers: { onHover?: (target: MapSelection | null, client: Point | null) => void; onRightClick?: (target: MapSelection, client: Point) => void; onCameraMove?: () => void }) {
     this.hoverHandler = handlers.onHover; this.rightClickHandler = handlers.onRightClick; this.cameraMoveHandler = handlers.onCameraMove;
@@ -214,7 +237,7 @@ export class WorldMap {
   }
   combatSounds():CombatSound[]{
     const view=this.last?.world;if(!this.ready||!view)return [];
-    const positions:Point[]=[...this.clashes.values()].filter(c=>!c.effect.root.destroyed).map(c=>({x:c.effect.root.x,y:c.effect.root.y}));
+    const positions:Point[]=[...this.clashes.values()].filter(c=>!c.effect.root.destroyed&&c.siege?.phase!=='Blockading').map(c=>({x:c.effect.root.x,y:c.effect.root.y}));
     for(const siege of view.warfare?.sieges??[])if(siege.status==='Active'&&siege.phase!=='Blockading'&&siege.position)positions.push(project(siege.position));
     for(const siege of view.oasisSieges??[])if(siege.mode!=='Blockade'&&siege.position)positions.push(project(siege.position));
     const distinct=positions.filter((p,i)=>!positions.slice(0,i).some(q=>Math.hypot(p.x-q.x,p.y-q.y)<75));
@@ -315,7 +338,10 @@ export class WorldMap {
       world = { regions:previewRegions, armies: [], convoys: [], oases: isWelcomePreview ? [{ id: "preview-oasis", name: "Wood oasis", resource: "Wood", position: { x: 1500, y: 785 }, ownerId: null, villageId: null, defenders: 0, stock:null, capacity:15000, productionPerMinute:{wood:240,iron:120,stone:120,wheat:120}, autoTransport:null, transportStatus:null, convoyId:null, wallLevel:0, wallHealth:0, wallMaximum:0, wallUpgradeCost:null, underAttack:false,blockaded:false,siegeReportId:null,wheatUpkeepPerMinute:null, level: 0, levelUpgradeCost: null, burnedRemainingSeconds: 0, burningProgress: 0 }] : [], notices: [] };
     }
     for(const player of players){const color=player.flagColor?parseColor(player.flagColor):null;if(color!==null)this.ownerColors.set(player.id,color);}
-    if (world.warfare) players = world.warfare.settlements.filter(city=>!city.ruined).map(city => ({ id: city.ownerId, villageId: city.id, position: city.position, level: city.level, ruined: city.ruined, tribe: city.tribe, relocateTarget: city.relocateTarget ?? null, name: players.find(player => player.id === city.ownerId)?.name ?? "Settlement", flagColor: players.find(player => player.id === city.ownerId)?.flagColor }));
+    if (world.warfare) players = world.warfare.settlements.filter(city=>!city.ruined).map(city => {
+      const orig = players.find(player => player.id === city.ownerId);
+      return { id: city.ownerId, villageId: city.id, position: city.position, level: city.level, ruined: city.ruined, tribe: city.tribe, relocateTarget: city.relocateTarget ?? null, name: orig?.name ?? "Settlement", flagColor: orig?.flagColor, aiStance: orig?.aiStance };
+    });
     const nowMs = performance.now();
     // Detect same-timestamp snapshots (e.g. immediate Resume after SendCommand) so clicking buttons
     // NEVER zeroes out army movement velocity or freezes armies mid-stride while animations keep running!
@@ -365,7 +391,7 @@ export class WorldMap {
     this.picks = [];
     if (signature !== this.signature) {
       this.signature = signature; this.smoke=[]; this.movingSettlements.clear();
-      this.settlements.removeChildren().forEach(child => child.destroy({ children: true })); this.nameplates.removeChildren().forEach(child=>child.destroy({children:true})); this.flags = []; this.oasisRipples = [];
+      this.settlements.removeChildren().forEach(child => child.destroy(WorldMap.DESTROY_OPTS)); this.nameplates.removeChildren().forEach(child=>child.destroy(WorldMap.DESTROY_OPTS)); this.flags = []; this.oasisRipples = [];
       this.oasisMarkers.clear(); this.secondaryLabels = [];
 
       // Number villages per owner (#1, #2, ...) and count attached non-burned oases per village so multi-village owners are unmistakable
@@ -576,7 +602,7 @@ export class WorldMap {
       const artworkKey=formation.join(',')+`|${tribe}|${wagonCount}|${escortCount}|${color}|${isArmy&&entity.campRadius?'camp':''}|f${flagCount}`;
       if (node.artworkKey !== artworkKey) {
         node.artworkKey=artworkKey;
-        node.root.removeChildren().forEach(child=>{if(child!==node!.label)child.destroy({children:true});});
+        node.root.removeChildren().forEach(child=>{if(child!==node!.label)child.destroy(WorldMap.DESTROY_OPTS);});
         const party=new Container(),dust=new Graphics(),layout=armyFigureLayout(formation.length);
         node.figures=[];
         const wagonLayout=armyFigureLayout(wagonCount);
@@ -665,14 +691,22 @@ export class WorldMap {
     }
     this.armyLayout.retain(world, live);
     for (const [id, node] of this.moving) if (!live.has(id)) {
-      if (node.wasFighting && (node.lastSoldiers ?? 0) > 0) {
+      const stillAlive = world.armies.some(a => a.id === id && a.soldiers > 0);
+      if (node.wasFighting && (node.lastSoldiers ?? 0) > 0 && !stillAlive) {
         this.showLoss(undefined, { x: node.root.x, y: node.root.y }, node.lastSoldiers!);
       }
-      node.root.destroy({ children: true }); this.moving.delete(id);
+      node.root.destroy(WorldMap.DESTROY_OPTS); this.moving.delete(id);
     }
-    this.castleLayer.removeChildren().forEach(child => child.destroy({ children: true }));
+    if (!isPreview && this.selected) {
+      if ((this.selected.kind === "army" || this.selected.kind === "convoy") && !live.has(this.selected.id)) {
+        this.selected = null;
+      } else if (this.selected.kind === "village" && !players.some(p => p.villageId === this.selected!.id)) {
+        this.selected = null;
+      }
+    }
+    this.castleLayer.removeChildren().forEach(child => child.destroy(WorldMap.DESTROY_OPTS));
     this.flags = this.flags.filter(flag => !flag.destroyed);
-    this.warfare.removeChildren().forEach(child => child.destroy({ children: true })); this.effects = [];
+    this.warfare.removeChildren().forEach(child => child.destroy(WorldMap.DESTROY_OPTS)); this.effects = [];
     const war = world.warfare;
     const demolitions=new Set<string>();
     for(const siege of war?.sieges.filter(isDemolishing)??[]){
@@ -892,7 +926,7 @@ export class WorldMap {
   }
   celebrate(position:Point, message:string){
     if(!this.ready||document.hidden)return;
-    if(this.celebrations.length>=5)this.celebrations.shift()!.root.destroy({children:true});
+    if(this.celebrations.length>=5)this.celebrations.shift()!.root.destroy(WorldMap.DESTROY_OPTS);
     const root=new Container(),ring=new Graphics(),caption=label(message,18,0xffdf91);
     const p=project(position);root.position.set(p.x,p.y);root.eventMode='none';caption.anchor.set(.5);caption.y=-75;
     root.addChild(ring,caption);this.world.addChild(root);this.celebrations.push({root,ring,caption,at:performance.now()});
@@ -1002,7 +1036,7 @@ export class WorldMap {
       for(const effect of [...this.celebrations]){
         if (effect.root.destroyed) { this.celebrations.splice(this.celebrations.indexOf(effect),1); continue; }
         const progress=(now-effect.at)/2100;
-        if(progress>=1){effect.root.destroy({children:true});this.celebrations.splice(this.celebrations.indexOf(effect),1);continue;}
+        if(progress>=1){effect.root.destroy(WorldMap.DESTROY_OPTS);this.celebrations.splice(this.celebrations.indexOf(effect),1);continue;}
         effect.root.alpha=Math.min(1,(1-progress)*3);effect.caption.y=-75-(this.reduced?0:progress*35);
         effect.ring.clear().ellipse(0,8,65+(this.reduced?0:progress*35),29+(this.reduced?0:progress*17)).stroke({color:0xffdb88,width:3,alpha:1-progress});
       }
@@ -1011,7 +1045,7 @@ export class WorldMap {
         const elapsed = now - loss.at;
         const progress = elapsed / loss.duration;
         if (progress >= 1) {
-          loss.root.destroy({ children: true });
+          loss.root.destroy(WorldMap.DESTROY_OPTS);
           this.losses.splice(this.losses.indexOf(loss), 1);
           continue;
         }
@@ -1100,18 +1134,27 @@ export class WorldMap {
           drawSelectablePulse(pt, pulseIndex++, this.hovered?.id === `slot:${spot.slot}`);
         }
       }
+      const settlementPos = (villageId: string, fallback: Point): Point => {
+        const ms = this.movingSettlements.get(villageId);
+        return ms && !ms.root.destroyed ? { x: ms.root.x, y: ms.root.y } : project(fallback);
+      };
       for (const vid of this.selectedHomeVillageIds) {
         const p = this.players.find(pl => pl.villageId === vid)?.position;
         if (p) {
-          const pt = project(p);
+          const pt = settlementPos(vid, p);
           drawnSelected.add(vid);
           this.selection.ellipse(pt.x, pt.y + 5, 80, 40).stroke({ color: 0x56f09b, width: 3.5 })
             .ellipse(pt.x, pt.y + 5, 74, 35).stroke({ color: 0xfff3b0, width: 1.5 });
         }
       }
       if (!this.isLobby && this.selected && !drawnSelected.has(this.selected.id)) {
+        const isMobileEntity = this.selected.kind === "army" || this.selected.kind === "convoy";
         const moving = this.moving.get(this.selected.id);
-        const position = (moving && !moving.root.destroyed) ? { x: moving.root.x, y: moving.root.y } : this.selected.position ? project(this.selected.position) : null;
+        const position = isMobileEntity
+          ? (moving && !moving.root.destroyed ? { x: moving.root.x, y: moving.root.y } : null)
+          : this.selected.kind === "village" && this.selected.position
+            ? settlementPos(this.selected.id, this.selected.position)
+            : this.selected.position ? project(this.selected.position) : null;
         if (position) {
           if(moving?.party && !moving.party.destroyed){
             try {
@@ -1147,7 +1190,7 @@ export class WorldMap {
         if (focusTarget?.kind === "village") {
           const vSettlement = this.last.world.warfare?.settlements.find(s => s.id === focusTarget.id && !s.ruined);
           if (vSettlement) {
-            const vPt = project(vSettlement.position);
+            const vPt = settlementPos(vSettlement.id, vSettlement.position);
             const linkColor = this.colorFor(vSettlement.ownerId);
             for (const o of this.last.world.oases) {
               if (o.villageId === vSettlement.id && o.ownerId === vSettlement.ownerId && (o.burnedRemainingSeconds ?? 0) <= 0) {
@@ -1164,7 +1207,7 @@ export class WorldMap {
             const vSettlement = this.last.world.warfare?.settlements.find(s => s.id === o.villageId && !s.ruined);
             if (vSettlement) {
               const oPt = project(o.position);
-              const vPt = project(vSettlement.position);
+              const vPt = settlementPos(vSettlement.id, vSettlement.position);
               const linkColor = this.colorFor(o.ownerId);
               drawSelectionLink(oPt, vPt, linkColor);
               this.selection.ellipse(vPt.x, vPt.y + 6, 84, 42).stroke({ color: 0xf6d365, width: 3, alpha: 0.88 });
@@ -1290,7 +1333,7 @@ export class WorldMap {
     const bottom = Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--command-height')) || 220;
     const topPad = height < 540 ? 48 : 105;
     const available = Math.max(120, height - topPad - bottom - (height < 540 ? 10 : 25));
-    const baseScale = Math.min((width - 60) / 4500, available / 2925);
+    const baseScale = Math.min(Math.max(120, width - 60) / 4500, available / 2925);
     const nextZoom = Math.max(.55, Math.min(8, this.pinch.startZoom * (dist / this.pinch.startDist)));
     this.zoomFactor = nextZoom;
     this.scale = baseScale * this.zoomFactor;
@@ -1312,28 +1355,36 @@ export class WorldMap {
         console.error("Contextmenu error:", err);
       }
     });
-    // Global touch/pointer guards prevent ghost pointers from ever sticking pinch-zoom after lifting over HUD or screen edges.
+    // Global touch/pointer guards prevent ghost pointers, stuck mouse drags, and phantom long-presses when lifting over HUD or outside canvas.
+    const cancelOffCanvasDrag = (pointerId: number) => {
+      if (!this.dragging || this.dragging.pointerId !== pointerId) return;
+      if (this.dragging.longPressTimer) window.clearTimeout(this.dragging.longPressTimer);
+      this.dragging = null;
+      try { if (canvas.hasPointerCapture(pointerId)) canvas.releasePointerCapture(pointerId); } catch { /* ignore */ }
+      canvas.style.cursor = this.hovered ? 'pointer' : 'grab';
+    };
     window.addEventListener("pointerup", event => {
+      if (event.target === canvas) return;
       if (event.pointerType === "touch") this.releaseTouchPointer(event.pointerId);
+      cancelOffCanvasDrag(event.pointerId);
     }, true);
     window.addEventListener("pointercancel", event => {
+      if (event.target === canvas) return;
       if (event.pointerType === "touch") this.releaseTouchPointer(event.pointerId);
+      cancelOffCanvasDrag(event.pointerId);
     }, true);
     window.addEventListener("touchend", event => {
+      if (event.target === canvas) return;
       if (event.touches.length === 0) {
-        this.activeTouchPointers.clear();
-        if (this.pinch) {
-          this.pinch = null;
-          this.suppressTapUntil = performance.now() + 260;
-        }
+        this.clearAllTouchGestures();
+        this.suppressTapUntil = performance.now() + 260;
       } else if (event.touches.length < 2 && this.pinch) {
         this.pinch = null;
         this.suppressTapUntil = performance.now() + 260;
       }
     }, { passive: true, capture: true });
     window.addEventListener("touchcancel", () => {
-      this.activeTouchPointers.clear();
-      this.pinch = null;
+      this.clearAllTouchGestures();
     }, { passive: true, capture: true });
     window.addEventListener("blur", () => this.clearAllTouchGestures());
     document.addEventListener("visibilitychange", () => {
@@ -1388,6 +1439,10 @@ export class WorldMap {
           return;
         }
         if (event.pointerId !== this.dragging.pointerId) return;
+        if (event.pointerType === "mouse" && (event.buttons & 1) === 0) {
+          cancelOffCanvasDrag(event.pointerId);
+          return;
+        }
         const dx = event.clientX - this.dragging.x, dy = event.clientY - this.dragging.y;
         if (!this.dragging.moved && Math.hypot(dx, dy) > 14) {
           this.dragging.moved = true;
@@ -1423,7 +1478,8 @@ export class WorldMap {
       try {
         if (event.button === 0 && !this.dragging.moved && !this.dragging.longPressed && performance.now() > this.suppressTapUntil) {
           const selected = this.resolveAtClient(event.clientX, event.clientY);
-          this.selected = selected; this.updateDetail();
+          const isMultiMod = event.ctrlKey || event.metaKey || event.shiftKey;
+          if (!isMultiMod) { this.selected = selected; this.updateDetail(); }
           this.onSelect(selected, { ctrl: event.ctrlKey || event.metaKey, shift: event.shiftKey, client: { x: event.clientX, y: event.clientY } });
         }
       } catch (err) {
@@ -1449,7 +1505,7 @@ export class WorldMap {
       if (["+", "="].includes(event.key)) this.zoom(.2);
       else if (event.key === "-") this.zoom(-.2);
       else if (event.key === "Home") this.home();
-      else if (event.key.startsWith("Arrow")) { this.pan.x += event.key === "ArrowLeft" ? 25 : event.key === "ArrowRight" ? -25 : 0; this.pan.y += event.key === "ArrowUp" ? 25 : event.key === "ArrowDown" ? -25 : 0; this.fit(); }
+      else if (event.key.startsWith("Arrow")) { this.pan.x += event.key === "ArrowLeft" ? 25 : event.key === "ArrowRight" ? -25 : 0; this.pan.y += event.key === "ArrowUp" ? 25 : event.key === "ArrowDown" ? -25 : 0; this.applyCamera(); this.cameraMoveHandler?.(); }
       else return;
       event.preventDefault();
     });

@@ -210,6 +210,7 @@ export class DebugOverlay {
 
     recordOutbound(_kind: string, payload?: unknown): void {
         if (!this.open) return;
+        this.applyPosition();
         const now = performance.now();
         const bytes = payload === undefined ? 32 : measureJsonBytes(payload) + 24;
         this.txTotalBytes += bytes;
@@ -333,14 +334,25 @@ export class DebugOverlay {
         handle.addEventListener("pointercancel", finishDrag);
     }
 
+    private getZoom(): number {
+        const r = this.root.getBoundingClientRect();
+        if (this.root.offsetWidth > 0 && r.width > 0) return r.width / this.root.offsetWidth;
+        const raw = Number.parseFloat(getComputedStyle(this.root).zoom);
+        return Number.isFinite(raw) && raw > 0 ? raw : 1;
+    }
+
     private applyPosition(): void {
         if (!this.position) return;
-        const maxW = Math.max(24, window.innerWidth - 360);
-        const maxH = Math.max(24, window.innerHeight - 80);
+        const z = this.getZoom();
+        const rect = this.root.getBoundingClientRect();
+        const panelW = rect.width > 0 ? rect.width : 360 * z;
+        const panelH = rect.height > 0 ? rect.height : 80 * z;
+        const maxW = Math.max(8, window.innerWidth - Math.min(panelW, window.innerWidth - 16));
+        const maxH = Math.max(8, window.innerHeight - Math.min(panelH, window.innerHeight - 16));
         this.position.x = Math.max(8, Math.min(maxW, this.position.x));
         this.position.y = Math.max(8, Math.min(maxH, this.position.y));
-        this.root.style.left = `${this.position.x}px`;
-        this.root.style.top = `${this.position.y}px`;
+        this.root.style.left = `${this.position.x / z}px`;
+        this.root.style.top = `${this.position.y / z}px`;
     }
 
     private updateChromeLabels(): void {
@@ -365,6 +377,7 @@ export class DebugOverlay {
         this.rafId = 0;
 
         if (!this.open) return;
+        this.applyPosition();
 
         this.lastFrameAt = performance.now();
         this.fpsWindowStart = this.lastFrameAt;
@@ -372,6 +385,7 @@ export class DebugOverlay {
 
         const onFrame = (now: number) => {
             if (!this.open) return;
+        this.applyPosition();
             const dt = now - this.lastFrameAt;
             this.lastFrameAt = now;
             if (dt > 0 && dt < 2000) {

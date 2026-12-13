@@ -93,7 +93,7 @@ function buildOrReuseBiomeTexture(regions: BiomeRegion[], WORLD_LEFT: number, WO
 }
 
 export function drawLandscape(root: Container, regions: BiomeRegion[], settlements: Point[], oases: Point[] = []): Landscape {
-    root.removeChildren().forEach(c => c.destroy({ children: true }));
+    root.removeChildren().forEach(c => c.destroy({ children: true, context: true, style: true }));
     let seed = regions.reduce((s, r) => s + Math.floor(r.center.x + r.center.y), 43);
     const random = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
     const kindAt = (x: number, y: number) => biomeAt(regions, { x, y: y / .65 })?.kind;
@@ -304,7 +304,7 @@ export function drawLandscape(root: Container, regions: BiomeRegion[], settlemen
     return {
         setBoundaries(visible) { boundaries.visible = visible; },
         setDetail(scale) { details.visible = scale >= .62; names.alpha = scale < .38 ? .6 : 1; },
-        destroy() { root.removeChildren().forEach(c => c.destroy({ children: true })); ownedTextures.forEach(texture => texture.destroy(true)); },
+        destroy() { root.removeChildren().forEach(c => c.destroy({ children: true, context: true, style: true })); ownedTextures.forEach(texture => texture.destroy(true)); },
         animate(time) {
             swaying.forEach(({ sprite, phase }) => { sprite.skew.x = Math.sin(time / 3400 + phase) * .006; });
             water.clear();

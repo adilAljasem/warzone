@@ -111,6 +111,8 @@ export class GameTutorial {
     private ringTag: HTMLElement;
     private active = false;
     private step = 0;
+    private highestAutoStep = 0;
+    private manualHoldStep: number | null = null;
     private matchId = '';
     private baselineBuildingSum = 0;
     private baselineTroops = 0;
@@ -149,11 +151,15 @@ export class GameTutorial {
                 if (this.step >= STEPS.length - 1) this.finish();
                 else {
                     this.step++;
+                    if (this.manualHoldStep !== null) {
+                        this.manualHoldStep = this.step >= this.highestAutoStep ? null : this.step;
+                    }
                     this.render();
                     this.refreshSpotlights();
                 }
             } else if (action === 'prev' && this.step > 0) {
                 this.step--;
+                this.manualHoldStep = this.step;
                 this.render();
                 this.refreshSpotlights();
             } else if (action === 'guide') {
@@ -192,6 +198,8 @@ export class GameTutorial {
         if (!force && GameTutorial.isDone()) return;
         this.active = true;
         this.step = 0;
+        this.highestAutoStep = 0;
+        this.manualHoldStep = null;
         const source = ctx ?? this.lastContext;
         if (source) {
             this.matchId = source.matchId;
@@ -229,6 +237,8 @@ export class GameTutorial {
 
     stop() {
         this.active = false;
+        this.manualHoldStep = null;
+        this.highestAutoStep = 0;
         this.coach.hidden = true;
         this.ring.hidden = true;
         this.setMapBeacon(null);
@@ -269,24 +279,27 @@ export class GameTutorial {
             this.baselineOases = ctx.ownedOasesCount;
         }
 
-        // Auto-advance based on actual live game progress
-        let advanced = true;
-        while (advanced && this.step < STEPS.length - 1) {
-            advanced = false;
-            if (this.step === 0 && (ctx.hasBuildingJob || ctx.buildingLevelSum > this.baselineBuildingSum)) {
-                this.step = 1;
-                this.baselineTroops = Math.min(this.baselineTroops, ctx.totalTroops);
-                advanced = true;
-            } else if (this.step === 1 && (ctx.hasTrainingJob || ctx.totalTroops > this.baselineTroops)) {
-                this.step = 2;
-                advanced = true;
-            } else if (this.step === 2 && (ctx.hasArmyToOasis || ctx.ownedOasesCount > this.baselineOases)) {
-                this.step = 3;
-                advanced = true;
-            } else if (this.step === 3 && ctx.panel === 'oasis' && ctx.hasOasisUnitSelection) {
-                this.step = 4;
-                advanced = true;
+        // Auto-advance based on actual live game progress unless user manually navigated back to review a previous step
+        if (this.manualHoldStep === null) {
+            let advanced = true;
+            while (advanced && this.step < STEPS.length - 1) {
+                advanced = false;
+                if (this.step === 0 && (ctx.hasBuildingJob || ctx.buildingLevelSum > this.baselineBuildingSum)) {
+                    this.step = 1;
+                    this.baselineTroops = Math.min(this.baselineTroops, ctx.totalTroops);
+                    advanced = true;
+                } else if (this.step === 1 && (ctx.hasTrainingJob || ctx.totalTroops > this.baselineTroops)) {
+                    this.step = 2;
+                    advanced = true;
+                } else if (this.step === 2 && (ctx.hasArmyToOasis || ctx.ownedOasesCount > this.baselineOases)) {
+                    this.step = 3;
+                    advanced = true;
+                } else if (this.step === 3 && ctx.panel === 'oasis' && ctx.hasOasisUnitSelection) {
+                    this.step = 4;
+                    advanced = true;
+                }
             }
+            this.highestAutoStep = Math.max(this.highestAutoStep, this.step);
         }
 
         this.coach.hidden = false;
