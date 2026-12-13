@@ -28,6 +28,8 @@ internal enum WheatBudgetState
 /// </summary>
 internal sealed class EconomyBrain
 {
+    private (Building Item, double Score)[] buildingCandidateBuffer = new (Building, double)[16];
+
     public void Act(
         in BotTurnContext context,
         WorldIntelCache cache,
@@ -63,7 +65,7 @@ internal sealed class EconomyBrain
         return MatchStage.Expansion;
     }
 
-    private static void ManageVillage(
+    private void ManageVillage(
         VillageEconomy village,
         Guid actorId,
         in BotPersonalityProfile persProfile,
@@ -103,8 +105,9 @@ internal sealed class EconomyBrain
             CancelOwnMarketOffers(village, actorId, world, dispatcher, cancelAll: false);
         }
 
-        // 2. Emergency Wheat Rescue via 2:1 swap (only in genuine Crisis) before anything else
+        // 2. Emergency Wheat Rescue via 2:1 swap (only in genuine Crisis, respecting swap cooldown) before anything else
         if (wheatState == WheatBudgetState.Crisis && !village.Besieged && !village.Relocating
+            && elapsed >= blackboard.GetNextMarketSwapAt(vid)
             && village.BuildingLevel(BuildingType.Market) >= 1
             && (village.Resources.Wheat < 400 || runwayMinutes < 1.2))
         {
@@ -260,7 +263,7 @@ internal sealed class EconomyBrain
         return null;
     }
 
-    private static bool TryBestBuildingUpgrade(
+    private bool TryBestBuildingUpgrade(
         VillageEconomy village,
         Guid actorId,
         in BotPersonalityProfile persProfile,
@@ -292,7 +295,9 @@ internal sealed class EconomyBrain
             || village.BuildingLevel(BuildingType.Smithy) >= mainHallLevel
             || (mainHallLevel >= 2 && village.BuildingLevel(BuildingType.SiegeWorkshop) >= mainHallLevel);
 
-        Span<(Building Item, double Score)> candidates = new (Building, double)[buildings.Count];
+        if (buildingCandidateBuffer.Length < buildings.Count)
+            buildingCandidateBuffer = new (Building, double)[buildings.Count];
+        Span<(Building Item, double Score)> candidates = buildingCandidateBuffer.AsSpan(0, buildings.Count);
         var candidateCount = 0;
         Building? damagedCoreRepair = null;
 
@@ -494,7 +499,7 @@ internal sealed class EconomyBrain
         {
             var t = trainings[i];
             if (t.Level >= maxTier || !village.CanUpgrade(t)) continue;
-            var roleWeight = CombatRoleUtility(t.Unit.Role, in persProfile, in diffProfile, in tribeProfile, in counterHint);
+            var roleWeight = UnitTierUpgradeUtility(t.Unit.Role, in persProfile, in diffProfile, in tribeProfile, in counterHint);
             if (!t.AutoQueueEnabled && roleWeight < 0.75) continue;
             if (village.GetEffectiveUpgradeCost(t) is not { } cost) continue;
             if (res.Wheat < cost.Wheat + wheatReserve) continue;
@@ -718,7 +723,6 @@ internal sealed class EconomyBrain
             UnitRole.Cavalry or UnitRole.LightCavalry or UnitRole.HeavyCavalry => tribeProfile.CavalryRoleBonus,
             UnitRole.Spearman => tribeProfile.SpearmanRoleBonus,
             UnitRole.Swordsman => tribeProfile.SwordsmanRoleBonus,
-            UnitRole.Catapult => tribeProfile.CatapultRoleBonus,
             _ => 0.0
         };
 
@@ -727,13 +731,37 @@ internal sealed class EconomyBrain
         {
             if (counterHint.NeedAntiCavalry && role == UnitRole.Spearman)
                 baseScore += 0.22;
-            if (counterHint.NeedHeavySiege && role == UnitRole.Catapult)
-                baseScore += 0.18;
             if (counterHint.NeedAntiInfantry && role is UnitRole.Swordsman or UnitRole.HeavyCavalry)
                 baseScore += 0.08;
         }
 
         return Math.Min(1.25, baseScore);
+    }
+
+    internal static double UnitTierUpgradeUtility(
+        UnitRole role,
+        in BotPersonalityProfile persProfile,
+        in DifficultyProfile diffProfile,
+        in TribeStrategyProfile tribeProfile,
+        in CounterCompositionHint counterHint)
+    {
+        if (role == UnitRole.Catapult)
+        {
+            var score = 0.66 + tribeProfile.CatapultRoleBonus + persProfile.SiegeBias * 0.40;
+            if (diffProfile.EnableCounterComposition && counterHint.NeedHeavySiege)
+                score += 0.18;
+            return Math.Min(1.25, score);
+        }
+
+        if (role == UnitRole.Ram)
+        {
+            var score = 0.62 + persProfile.SiegeBias * 0.35;
+            if (diffProfile.EnableCounterComposition && counterHint.NeedHeavySiege)
+                score += 0.12;
+            return Math.Min(1.25, score);
+        }
+
+        return CombatRoleUtility(role, in persProfile, in diffProfile, in tribeProfile, in counterHint);
     }
 
     private static void ManageSpecialistAndBatchTraining(

@@ -20,7 +20,7 @@ internal sealed class MilitaryWaveCoordinator
     public int TryExecuteCoordinatedWave(
         double elapsed,
         in DifficultyProfile diffProfile,
-        BotPersonality personality,
+        in BotPersonalityProfile persProfile,
         IWorldReadContext world,
         WorldIntelCache cache,
         BotBlackboard blackboard,
@@ -36,7 +36,18 @@ internal sealed class MilitaryWaveCoordinator
         ref int dispatchesDone)
     {
         var difficulty = diffProfile.Difficulty;
-        var reserveBase = personality == BotPersonality.Defensive ? 10 : 6;
+        var reserveBase = persProfile.Archetype switch
+        {
+            BotArchetype.Fortress => 14,
+            BotArchetype.Merchant or BotArchetype.Boomer or BotArchetype.Opportunist => 8,
+            _ => 4
+        };
+        var archetypeConfDelta = persProfile.Archetype switch
+        {
+            BotArchetype.Conqueror or BotArchetype.Raider => -0.03,
+            BotArchetype.Fortress => 0.04,
+            _ => 0.0
+        };
         var lastVillageBesieged = ownVillages.Count <= 1 && ownVillages[0].Besieged;
         var allowNormalWave = elapsed >= blackboard.NextWaveLaunchAt;
 
@@ -59,7 +70,7 @@ internal sealed class MilitaryWaveCoordinator
             var minConf = desperateLastStand ? 0.0
                 : task.IsEmergency ? 0.45
                 : task.Kind == MilitaryTaskKind.CastleContest ? 0.50
-                : diffProfile.MinOffensiveWinConfidence;
+                : Math.Clamp(diffProfile.MinOffensiveWinConfidence + archetypeConfDelta, 0.46, 0.68);
 
             if (!desperateLastStand && task.AlliedBattleSupport.TotalFighters > 0
                 && CombatEstimator.EstimateBattle(task.AlliedBattleSupport, task.ExpectedDefense, task.WallMultiplier, task.IsSiege).WinConfidence >= minConf)
@@ -187,7 +198,7 @@ internal sealed class MilitaryWaveCoordinator
         var requiredConf = waveLastStand ? 0.0
             : waveTask.IsEmergency ? 0.45
             : waveTask.Kind == MilitaryTaskKind.CastleContest ? 0.50
-            : diffProfile.MinOffensiveWinConfidence;
+            : Math.Clamp(diffProfile.MinOffensiveWinConfidence + archetypeConfDelta, 0.46, 0.68);
         if (CombatEstimator.EstimateBattle(actualCombined, waveTask.ExpectedDefense, waveTask.WallMultiplier, waveTask.IsSiege).WinConfidence < requiredConf)
             return 0;
 

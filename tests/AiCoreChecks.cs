@@ -605,7 +605,10 @@ internal static class AiCoreChecks
         // 12. PERMANENT GATE: ArmyCommandGate Direct Runtime Safety Contract
         CheckArmyCommandGateContract(Check, GiftTroops);
 
-        // 13. PERMANENT GATE: Live Match Invariant Watchdog (8-Player FFA w/ Crown Keep + 4v4 Team War)
+        // 13. Regression Checks for Verified AI Bugs & 3-Village Conquest Freeze Fix
+        CheckAiBugFixRegressions(Check, GiftTroops);
+
+        // 14. PERMANENT GATE: Live Match Invariant Watchdog (8-Player FFA w/ Crown Keep + 4v4 Team War)
         CheckLiveMatchInvariants(Check);
 
         return checks;
@@ -788,6 +791,449 @@ internal static class AiCoreChecks
             "ArmyCommandGate returns AlreadyOnTarget for same-target no-op");
         Check(gate.EvaluateReassignment(army, MilitaryTaskKind.RaidVillage, foeV.Village.Id, 0.90, isEmergency: false) == ReassignVerdict.BlockedByCommitLock,
             "ArmyCommandGate blocks low-margin target switch inside MinCommitUntil window");
+    }
+
+    private static void CheckAiBugFixRegressions(Action<bool, string> Check, Action<VillageEconomy, string, int> GiftTroops)
+    {
+        // Regression 1: Non-transitive alliances (A-B, B-C, A hostile to C) must NEVER make C target itself or assign enemy CrownKeep roles
+        {
+            var aId = Guid.NewGuid();
+            var bId = Guid.NewGuid();
+            var cId = Guid.NewGuid();
+            var aV = new VillageEconomy(aId, TribeType.Romans, new(900, 900));
+            var bV = new VillageEconomy(bId, TribeType.Greeks, new(1500, 900));
+            var cV = new VillageEconomy(cId, TribeType.Germans, new(2100, 900));
+            var w = new LogisticsWorld([aV, bV, cV], terrainSeed: 311, castleUnlockSeconds: 10);
+            w.SetAlliances([new(aId, bId, 0), new(bId, cId, 0)]);
+            cV.AddResources(new(10000, 10000, 10000, 20000));
+            GiftTroops(cV, "germans-swordsman", 80);
+
+            // Advance once past castleUnlockSeconds so Crown Keep activates before dispatching
+            double t = 20;
+            w.AdvanceEconomies(0.25, t, 1);
+            w.Advance(0.25, t, 0, 3600);
+
+            // C captures Crown Keep directly
+            w.Apply(cId, new(Guid.NewGuid(), CommandKind.DispatchArmy, cV.Village.Id,
+                Formation: new Dictionary<string, int> { ["germans-swordsman"] = 70 },
+                DestinationId: w.ReadCastle.Id, X: w.ReadCastle.Position.X, Y: w.ReadCastle.Position.Y,
+                Wagons: 0, Enabled: false), t, 0);
+            for (var i = 0; i < 400 && w.ReadCastle.Controller != cId; i++)
+            {
+                t += 0.25;
+                w.AdvanceEconomies(0.25, t, 1);
+                w.Advance(0.25, t, 0, 3600);
+            }
+            Check(w.ReadCastle.Controller == cId, "Setup: C holds active Crown Keep");
+
+            var players = new Dictionary<Guid, RoomPlayer>
+            {
+                [aId] = new(aId, "A", TribeType.Romans, "#2563eb", BotPersonality.Aggressive, BotDifficulty.Hard) { Economy = aV, Ready = true },
+                [bId] = new(bId, "B", TribeType.Greeks, "#16a34a", BotPersonality.Defensive, BotDifficulty.Hard) { Economy = bV, Ready = true },
+                [cId] = new(cId, "C", TribeType.Germans, "#dc2626", BotPersonality.Aggressive, BotDifficulty.Hard) { Economy = cV, Ready = true }
+            };
+            var ctx = new StandaloneWorldReadContext(w, 1.0, BotDifficulty.Hard, players);
+            var cache = new WorldIntelCache();
+            cache.EnsureFresh(ctx);
+
+            Check(cache.Coalition.GetFocusTarget(cId) != cId, "CoalitionBlackboard: C never targets itself under non-transitive alliances");
+            Check(cache.Coalition.GetFocusTarget(bId) != cId, "CoalitionBlackboard: B never targets its direct ally C");
+            Check(cache.Coalition.GetFocusTarget(aId) == cId, "CoalitionBlackboard: A focuses hostile Crown Keep holder C");
+            Check(cache.Coalition.GetCrownRole(aId) == CrownKeepRole.None, "CoalitionBlackboard: non-allied A never gets CrownKeep role from C");
+            Check(cache.Coalition.GetCrownRole(bId) == CrownKeepRole.Disruptor && cache.Coalition.GetCrownRole(cId) == CrownKeepRole.Anchor,
+                "CoalitionBlackboard: direct allies B & C receive proper Disruptor/Anchor roles");
+        }
+
+        // Regression 2: ArmyCommandGate recalls orphaned army & marks village dispatched when step 2 (AttackArmy) fails
+        {
+            var botId = Guid.NewGuid();
+            var foeId = Guid.NewGuid();
+            var botV = new VillageEconomy(botId, TribeType.Romans, new(900, 900));
+            var foeV = new VillageEconomy(foeId, TribeType.Germans, new(1600, 900));
+            var w = new LogisticsWorld([botV, foeV], terrainSeed: 312);
+            botV.AddResources(new(10000, 10000, 10000, 20000));
+            GiftTroops(botV, "romans-swordsman", 60);
+            double t = 400;
+            w.AdvanceEconomies(0.25, t, 1);
+            w.Advance(0.25, t, 300, 3600);
+
+            var players = new Dictionary<Guid, RoomPlayer>
+            {
+                [botId] = new(botId, "Bot", TribeType.Romans, "#2563eb", BotPersonality.Aggressive, BotDifficulty.Hard) { Economy = botV, Ready = true },
+                [foeId] = new(foeId, "Foe", TribeType.Germans, "#dc2626", BotPersonality.Aggressive, BotDifficulty.Hard) { Economy = foeV, Ready = true }
+            };
+            var ctx = new StandaloneWorldReadContext(w, 1.0, BotDifficulty.Hard, players);
+            var bb = new BotBlackboard(botId);
+            var cmds = new RecordingCommands(w, () => t);
+            var gate = new ArmyCommandGate();
+            gate.BeginTurn(botId, ctx, bb, cmds);
+
+            var bogusTask = new MilitaryTask(MilitaryTaskKind.AttackArmy, Guid.NewGuid(), new(1200, 900), 0.90, ForceProfile.Empty, 1.0, false,
+                FormationPurpose.FastRaid, AttackObjective.Raid, OasisMode.Capture, 1, "Engage");
+            var plan = FormationPlanner.PlanFormation(botV, new(1200, 900), FormationPurpose.OasisCapture, 30, 15, 5, BotDifficulty.Hard)!;
+            var res = gate.TryDispatchVillageTask(botV, bogusTask, plan, BotDifficulty.Hard, 0.90, 10.0);
+            Check(!res.Accepted, "Dispatch fails cleanly when step 2 target army does not exist");
+            Check(gate.IsVillageDispatched(botV.Village.Id), "Village is still marked dispatched to prevent double dispatch");
+            Check(w.ReadArmies.Count == 0 || w.ReadArmies.All(a => a.Order == "Returning"),
+                "Orphaned spawned army is immediately recalled back home");
+        }
+
+        // Regression 3: 3-Village Conquest Freeze Fix (4 villages + 15 stationary oasis/village guards must reclaim slots & dispatch!)
+        {
+            var botId = Guid.NewGuid();
+            var foeId = Guid.NewGuid();
+            var v1 = new VillageEconomy(botId, TribeType.Romans, new(900, 900));
+            var v2 = new VillageEconomy(Guid.NewGuid(), TribeType.Greeks, new(1250, 900));
+            var v3 = new VillageEconomy(Guid.NewGuid(), TribeType.Germans, new(900, 1250));
+            var v4 = new VillageEconomy(Guid.NewGuid(), TribeType.Persians, new(1250, 1250));
+            var foeV = new VillageEconomy(foeId, TribeType.Germans, new(1850, 1100));
+            var w = new LogisticsWorld([v1, v2, v3, v4, foeV], terrainSeed: 313);
+            // Bot conquers 3 enemy villages (now owns 4 villages!)
+            v2.ChangeOwner(botId, null);
+            v3.ChangeOwner(botId, null);
+            v4.ChangeOwner(botId, null);
+            double t = 400;
+            w.AdvanceEconomies(0.25, t, 1);
+            w.Advance(0.25, t, 300, 3600);
+
+            foreach (var v in new[] { v1, v2, v3, v4 })
+            {
+                v.AddResources(new(15000, 15000, 15000, 30000));
+                GiftTroops(v, "romans-swordsman", 200);
+                GiftTroops(v, "romans-lightcavalry", 40);
+                GiftTroops(v, "romans-wagon", 6);
+            }
+            // Give bot 14 stationary 6-fighter oasis guards + 1 village guard (= 15 total armies = maxTotalArmies freeze condition!)
+            var oasesToGuard = w.ReadOases.Take(14).ToArray();
+            for (var i = 0; i < oasesToGuard.Length; i++)
+            {
+                var oasis = oasesToGuard[i];
+                oasis.OwnerId = botId;
+                oasis.VillageId = v1.Village.Id;
+                var gid = w.ApplyWithResult(botId, new(Guid.NewGuid(), CommandKind.DispatchArmy, v1.Village.Id,
+                    Formation: new Dictionary<string, int> { ["romans-swordsman"] = 6 },
+                    X: oasis.Position.X, Y: oasis.Position.Y, DestinationId: oasis.Id, Wagons: 0, Enabled: false), t, 300)!.Value;
+                var guardArmy = w.ReadArmies.Single(a => a.Id == gid);
+                guardArmy.Relocate(oasis.Position);
+                guardArmy.Order = "Guarding";
+                guardArmy.DefendingSiteId = oasis.Id;
+                guardArmy.SupportedOwnerId = botId;
+                guardArmy.TargetId = oasis.Id;
+            }
+            var vGuardId = w.ApplyWithResult(botId, new(Guid.NewGuid(), CommandKind.DispatchArmy, v1.Village.Id,
+                Formation: new Dictionary<string, int> { ["romans-swordsman"] = 16 },
+                X: v2.Village.Position.X, Y: v2.Village.Position.Y, DestinationId: v2.Village.Id, Reinforcement: true, Wagons: 0, Enabled: false), t, 300)!.Value;
+            var vGuard = w.ReadArmies.Single(a => a.Id == vGuardId);
+            vGuard.Relocate(v2.Village.Position);
+            vGuard.Order = "Guarding";
+            vGuard.DefendingSiteId = v2.Village.Id;
+            vGuard.SupportedOwnerId = botId;
+            Check(w.ReadArmies.Count(a => a.OwnerId == botId) == 15, "Setup: 4-village bot saturated at 15 stationary guards");
+
+            var players = new Dictionary<Guid, RoomPlayer>
+            {
+                [botId] = new(botId, "EmpireBot", TribeType.Romans, "#2563eb", BotPersonality.Aggressive, BotDifficulty.Hard) { Economy = v1, Ready = true },
+                [foeId] = new(foeId, "TargetFoe", TribeType.Germans, "#dc2626", BotPersonality.Economic, BotDifficulty.Normal) { Economy = foeV, Ready = true }
+            };
+            var ctx = new StandaloneWorldReadContext(w, 1.0, BotDifficulty.Hard, players);
+            var cache = new WorldIntelCache();
+            var bb = new BotBlackboard(botId);
+            var cmds = new RecordingCommands(w, () => t);
+            var agent = new UtilityV2BotAgent();
+
+            for (var step = 0; step < 60; step++)
+            {
+                t += 0.5;
+                w.AdvanceEconomies(0.5, t, 1);
+                w.Advance(0.5, t, 300, 3600);
+                cache.Invalidate();
+                cache.EnsureFresh(ctx);
+                var turn = new BotTurnContext(ctx, cmds, players[botId], BotDifficulty.Hard, t, cache, bb);
+                agent.Act(in turn);
+            }
+
+            var remainingStationaryGuards = w.ReadArmies.Count(a => a.OwnerId == botId && a.Order == "Guarding");
+            var activeFieldOrAttacking = w.ReadArmies.Any(a => a.OwnerId == botId && a.Order is "Approaching" or "Sieging" or "Attacking" or "Occupying" or "Marching");
+            Check(remainingStationaryGuards <= 4,
+                $"3-Village Anti-Freeze: excess stationary guards reclaimed cleanly (remaining={remainingStationaryGuards})");
+            Check(activeFieldOrAttacking || cmds.Commands.Any(c => c.Kind == CommandKind.DispatchArmy),
+                "3-Village Anti-Freeze: multi-village empire regains army slots and dispatches active offensive forces");
+        }
+
+        // Regression 4: EconomyBrain Catapult unit tier upgrade utility is reachable (no dead code) while AutoQueue stays 0
+        {
+            var persian = TribeStrategyProfile.For(TribeType.Persians);
+            var hard = DifficultyProfile.For(BotDifficulty.Hard);
+            var conq = BotPersonalityProfile.Resolve(Guid.NewGuid(), BotPersonality.Aggressive);
+            var heavySiegeHint = new CounterCompositionHint(0.25, 6.0, false, NeedHeavySiege: true, false, 3);
+            Check(EconomyBrain.CombatRoleUtility(UnitRole.Catapult, in conq, in hard, in persian, in heavySiegeHint) == 0.0,
+                "Auto-queue CombatRoleUtility keeps Catapult at 0.0 so catapults are never endlessly auto-queued");
+            var catTierScore = EconomyBrain.UnitTierUpgradeUtility(UnitRole.Catapult, in conq, in hard, in persian, in heavySiegeHint);
+            Check(catTierScore >= 0.90, $"UnitTierUpgradeUtility scores Catapult with tribe + NeedHeavySiege bonuses ({catTierScore:0.00})");
+        }
+
+        // Regression 5: CombatEstimator.EstimateBattleTimeline divides defender armor by SmithyModifier (no double counting)
+        {
+            var swordsLv10 = CombatEstimator.FromUnitCounts(new Dictionary<string, int> { ["romans-swordsman"] = 60 }, smithyLevel: 10);
+            var swordsLv1 = CombatEstimator.FromUnitCounts(new Dictionary<string, int> { ["romans-swordsman"] = 60 }, smithyLevel: 1);
+            var tl10 = CombatEstimator.EstimateBattleTimeline(in swordsLv10, in swordsLv10, allyIsAttacker: true, 1, 5.0, 10.0);
+            var tl1 = CombatEstimator.EstimateBattleTimeline(in swordsLv1, in swordsLv1, allyIsAttacker: true, 1, 5.0, 10.0);
+            // Higher Smithy deals MORE damage (faster battle, shorter remaining seconds), NOT longer due to double-counted armor!
+            Check(tl10.RemainingSeconds < tl1.RemainingSeconds,
+                $"EstimateBattleTimeline: Smithy 10 vs 10 finishes faster than Smithy 1 vs 1 ({tl10.RemainingSeconds:0.0}s < {tl1.RemainingSeconds:0.0}s)");
+        }
+
+        // Regression 6: ArmyMicroController does not kite Camped armies & updates NextMicroAt for Mongol bot with 0 armies
+        {
+            var mongolId = Guid.NewGuid();
+            var foeId = Guid.NewGuid();
+            var mV = new VillageEconomy(mongolId, TribeType.Mongols, new(900, 900));
+            var fV = new VillageEconomy(foeId, TribeType.Greeks, new(1500, 900));
+            var w = new LogisticsWorld([mV, fV], terrainSeed: 314);
+            double t = 400;
+            w.AdvanceEconomies(0.25, t, 1);
+            w.Advance(0.25, t, 300, 3600);
+
+            var players = new Dictionary<Guid, RoomPlayer>
+            {
+                [mongolId] = new(mongolId, "Mongol", TribeType.Mongols, "#2563eb", BotPersonality.Aggressive, BotDifficulty.Hard) { Economy = mV, Ready = true },
+                [foeId] = new(foeId, "Greek", TribeType.Greeks, "#dc2626", BotPersonality.Defensive, BotDifficulty.Hard) { Economy = fV, Ready = true }
+            };
+            var ctx = new StandaloneWorldReadContext(w, 1.0, BotDifficulty.Hard, players);
+            var cache = new WorldIntelCache();
+            cache.EnsureFresh(ctx);
+            var bb = new BotBlackboard(mongolId);
+            var cmds = new RecordingCommands(w, () => t);
+            var gate = new ArmyCommandGate();
+            var micro = new ArmyMicroController();
+            var diffP = DifficultyProfile.For(BotDifficulty.Hard);
+            var tribeP = TribeStrategyProfile.For(TribeType.Mongols);
+            var turn = new BotTurnContext(ctx, cmds, players[mongolId], BotDifficulty.Hard, t, cache, bb);
+            gate.BeginTurn(mongolId, ctx, bb, cmds);
+            micro.Act(in turn, cache, bb, StrategicPlan.Default, in diffP, in tribeP, gate);
+            Check(bb.NextMicroAt > t, "ArmyMicroController advances NextMicroAt even when Mongol bot has 0 field armies");
+
+            // Camped cavalry army must NOT be kited away by HandleFastWingKiting
+            mV.AddResources(new(10000, 10000, 10000, 20000));
+            fV.AddResources(new(10000, 10000, 10000, 20000));
+            GiftTroops(mV, "mongols-lightcavalry", 20);
+            GiftTroops(fV, "greeks-spearman", 60);
+            var campId = w.ApplyWithResult(mongolId, new(Guid.NewGuid(), CommandKind.DispatchArmy, mV.Village.Id,
+                Formation: new Dictionary<string, int> { ["mongols-lightcavalry"] = 20 }, X: 1100, Y: 900, Camp: true, Wagons: 0, Enabled: false), t, 300)!.Value;
+            var campArmy = w.ReadArmies.Single(a => a.Id == campId);
+            campArmy.Relocate(new(1100, 900));
+            campArmy.Order = "Camped";
+            campArmy.CampRadius = LogisticsWorld.CampRadius;
+            var foeSpearsId = w.ApplyWithResult(foeId, new(Guid.NewGuid(), CommandKind.DispatchArmy, fV.Village.Id,
+                Formation: new Dictionary<string, int> { ["greeks-spearman"] = 60 }, X: 1220, Y: 900, Wagons: 0, Enabled: false), t, 300)!.Value;
+            w.ReadArmies.Single(a => a.Id == foeSpearsId).Relocate(new(1220, 900));
+
+            t += 2.0;
+            w.AdvanceEconomies(0.25, t, 1);
+            w.Advance(0.25, t, 300, 3600);
+            cache.Invalidate();
+            cache.EnsureFresh(ctx);
+            gate.BeginTurn(mongolId, ctx, bb, cmds);
+            turn = new BotTurnContext(ctx, cmds, players[mongolId], BotDifficulty.Hard, t, cache, bb);
+            micro.Act(in turn, cache, bb, StrategicPlan.Default, in diffP, in tribeP, gate);
+            Check(campArmy.Order == "Camped", "HandleFastWingKiting never breaks a Camped army out of its ambush camp");
+        }
+
+        // Regression 7: EnemyModelMemory approaching grudge is dt-scaled and does not block ObservedMountedRatio updates
+        {
+            var botId = Guid.NewGuid();
+            var foeId = Guid.NewGuid();
+            var botV = new VillageEconomy(botId, TribeType.Romans, new(900, 900));
+            var foeV = new VillageEconomy(foeId, TribeType.Mongols, new(2400, 900));
+            var w = new LogisticsWorld([botV, foeV], terrainSeed: 315);
+            foeV.AddResources(new(10000, 10000, 10000, 20000));
+            GiftTroops(foeV, "mongols-lightcavalry", 30);
+            double t = 400;
+            w.AdvanceEconomies(0.25, t, 1);
+            w.Advance(0.25, t, 300, 3600);
+            w.Apply(foeId, new(Guid.NewGuid(), CommandKind.DispatchArmy, foeV.Village.Id,
+                Formation: new Dictionary<string, int> { ["mongols-lightcavalry"] = 30 },
+                DestinationId: botV.Village.Id, X: botV.Village.Position.X, Y: botV.Village.Position.Y, Wagons: 0, Enabled: false), t, 300);
+
+            var players = new Dictionary<Guid, RoomPlayer>
+            {
+                [botId] = new(botId, "Bot", TribeType.Romans, "#2563eb", BotPersonality.Defensive, BotDifficulty.Hard) { Economy = botV, Ready = true },
+                [foeId] = new(foeId, "Foe", TribeType.Mongols, "#dc2626", BotPersonality.Aggressive, BotDifficulty.Hard) { Economy = foeV, Ready = true }
+            };
+            var ctx = new StandaloneWorldReadContext(w, 1.0, BotDifficulty.Hard, players);
+            var cache = new WorldIntelCache();
+            var pers = BotPersonalityProfile.Resolve(botId, BotPersonality.Defensive);
+
+            var fastMem = new EnemyModelMemory();
+            var slowMem = new EnemyModelMemory();
+            cache.EnsureFresh(ctx);
+            fastMem.Update(botId, ctx, cache, in pers);
+            slowMem.Update(botId, ctx, cache, in pers);
+
+            // Advance 8 seconds: fastMem ticks every 0.5s (16x), slowMem ticks every 4.0s (2x)
+            for (var i = 1; i <= 16; i++)
+            {
+                t += 0.5;
+                w.AdvanceEconomies(0.5, t, 1);
+                w.Advance(0.5, t, 300, 3600);
+                cache.Invalidate();
+                cache.EnsureFresh(ctx);
+                fastMem.Update(botId, ctx, cache, in pers);
+                if (i % 8 == 0) slowMem.Update(botId, ctx, cache, in pers);
+            }
+            var fastGrudge = fastMem.GetGrudge(foeId);
+            var slowGrudge = slowMem.GetGrudge(foeId);
+            Check(Math.Abs(fastGrudge - slowGrudge) < 2.5,
+                $"EnemyModelMemory approaching grudge is dt-scaled across tick rates (fast={fastGrudge:0.0}, slow={slowGrudge:0.0})");
+            Check(fastMem.GetEnemy(foeId)!.CombatSamples >= 2,
+                $"Approaching grudge no longer blocks ObservedMountedRatio sampling (samples={fastMem.GetEnemy(foeId)!.CombatSamples})");
+        }
+
+        // Regression 8: TryEmergencyWheatSwap respects VillageNextMarketSwapAt cooldown
+        {
+            var botId = Guid.NewGuid();
+            var foeId = Guid.NewGuid();
+            var v = new VillageEconomy(botId, TribeType.Romans, new(900, 900));
+            var foeV = new VillageEconomy(foeId, TribeType.Germans, new(2000, 900));
+            var w = new LogisticsWorld([v, foeV], terrainSeed: 316);
+            v.AddResources(new(5000, 5000, 5000, 0));
+            v.DrainWheat(v.Resources.Wheat); // empty wheat to force Crisis
+            GiftTroops(v, "romans-heavycavalry", 120); // heavy wheat deficit
+            double t = 400;
+            w.AdvanceEconomies(0.25, t, 1);
+            w.Advance(0.25, t, 300, 3600);
+
+            var players = new Dictionary<Guid, RoomPlayer>
+            {
+                [botId] = new(botId, "Bot", TribeType.Romans, "#2563eb", BotPersonality.Economic, BotDifficulty.Hard) { Economy = v, Ready = true },
+                [foeId] = new(foeId, "Foe", TribeType.Germans, "#dc2626", BotPersonality.Aggressive, BotDifficulty.Hard) { Economy = foeV, Ready = true }
+            };
+            var ctx = new StandaloneWorldReadContext(w, 1.0, BotDifficulty.Hard, players);
+            var cache = new WorldIntelCache();
+            cache.EnsureFresh(ctx);
+            var bb = new BotBlackboard(botId);
+            var cmds = new RecordingCommands(w, () => t);
+            var econ = new EconomyBrain();
+            var diffP = DifficultyProfile.For(BotDifficulty.Hard);
+            var persP = BotPersonalityProfile.Resolve(botId, BotPersonality.Economic);
+            var hint = new CounterCompositionHint(0.25, 2.0, false, false, false, 0);
+
+            var turn1 = new BotTurnContext(ctx, cmds, players[botId], BotDifficulty.Hard, t, cache, bb);
+            econ.Act(in turn1, cache, bb, StrategicPlan.Default, in diffP, in persP, in hint, new BotCommandDispatcher(cmds));
+            var swapsAfter1 = cmds.Commands.Count(c => c.Kind == CommandKind.SwapMarket);
+
+            // Drain wheat again 0.5s later — cooldown MUST block immediate repeat 2:1 swap!
+            v.DrainWheat(v.Resources.Wheat);
+            t += 0.5;
+            w.AdvanceEconomies(0.5, t, 1);
+            w.Advance(0.5, t, 300, 3600);
+            var turn2 = new BotTurnContext(ctx, cmds, players[botId], BotDifficulty.Hard, t, cache, bb);
+            econ.Act(in turn2, cache, bb, StrategicPlan.Default, in diffP, in persP, in hint, new BotCommandDispatcher(cmds));
+            var swapsAfter2 = cmds.Commands.Count(c => c.Kind == CommandKind.SwapMarket);
+
+            Check(swapsAfter1 == 1 && swapsAfter2 == 1,
+                $"TryEmergencyWheatSwap respects 8s cooldown (after1={swapsAfter1}, after2={swapsAfter2})");
+        }
+
+        // Improvement 1: StrategicDirector differentiates the 6 BotArchetypes (Raider/Conqueror/Boomer/Merchant/Fortress/Opportunist)
+        {
+            var botId = Guid.NewGuid();
+            var foeId = Guid.NewGuid();
+            var botV = new VillageEconomy(botId, TribeType.Romans, new(900, 900));
+            var foeV = new VillageEconomy(foeId, TribeType.Germans, new(2000, 900));
+            var w = new LogisticsWorld([botV, foeV], terrainSeed: 317, castleUnlockSeconds: 2400);
+            double t = 180; // post-shield (shield = 0), early game
+            w.AdvanceEconomies(0.25, t, 1);
+            w.Advance(0.25, t, 0, 3600);
+
+            var players = new Dictionary<Guid, RoomPlayer>
+            {
+                [botId] = new(botId, "Bot", TribeType.Romans, "#2563eb", BotPersonality.Aggressive, BotDifficulty.Hard) { Economy = botV, Ready = true },
+                [foeId] = new(foeId, "Foe", TribeType.Germans, "#dc2626", BotPersonality.Defensive, BotDifficulty.Hard) { Economy = foeV, Ready = true }
+            };
+            var ctx = new StandaloneWorldReadContext(w, 1.0, BotDifficulty.Hard, players);
+            var cache = new WorldIntelCache();
+            cache.EnsureFresh(ctx);
+            var director = new StrategicDirector();
+            var cmds = new RecordingCommands(w, () => t);
+
+            var raiderProfile = new BotPersonalityProfile(BotPersonality.Aggressive, BotArchetype.Raider, -0.06, 0.12, 0.04, 0.06, 0.20, -0.08, 1, 0.42, 0.60, 1.35);
+            var fortressProfile = new BotPersonalityProfile(BotPersonality.Defensive, BotArchetype.Fortress, 0.06, 0.02, 0.04, -0.06, -0.08, 0.22, 2, 0.65, 0.15, 1.15);
+            var boomerProfile = new BotPersonalityProfile(BotPersonality.Economic, BotArchetype.Boomer, 0.16, -0.04, 0.14, 0.02, -0.04, 0.04, 2, 0.68, 0.25, 0.90);
+
+            var bbR = new BotBlackboard(botId);
+            var bbF = new BotBlackboard(botId);
+            var bbB = new BotBlackboard(botId);
+            var turnR = new BotTurnContext(ctx, cmds, players[botId], BotDifficulty.Hard, t, cache, bbR);
+            var turnF = new BotTurnContext(ctx, cmds, players[botId], BotDifficulty.Hard, t, cache, bbF);
+            var turnB = new BotTurnContext(ctx, cmds, players[botId], BotDifficulty.Hard, t, cache, bbB);
+
+            var planRaider = director.Evaluate(in turnR, cache, bbR, in raiderProfile);
+            var planFortress = director.Evaluate(in turnF, cache, bbF, in fortressProfile);
+            var planBoomer = director.Evaluate(in turnB, cache, bbB, in boomerProfile);
+
+            Check(planRaider.Stance == StrategicStance.Harass && planBoomer.Stance == StrategicStance.Boom,
+                $"Archetype StrategicDirector: Raider enters Harass early ({planRaider.Stance}) while Boomer booms ({planBoomer.Stance})");
+            Check(planBoomer.EconomyWeight > planRaider.EconomyWeight && planRaider.MilitaryWeight > planFortress.MilitaryWeight,
+                $"Archetype StrategicDirector: weights reflect Raider vs Boomer vs Fortress profiles");
+        }
+
+        // Improvement 2: DiplomacyBrain prevents suicidal endgame betrayal against vastly stronger ally
+        {
+            var weakId = Guid.NewGuid();
+            var titanId = Guid.NewGuid();
+            var weakV = new VillageEconomy(weakId, TribeType.Romans, new(900, 900));
+            var titanV = new VillageEconomy(titanId, TribeType.Persians, new(1500, 900));
+            var w = new LogisticsWorld([weakV, titanV], terrainSeed: 318, castleUnlockSeconds: 3600);
+            w.SetAlliances([new(weakId, titanId, 0)]);
+            weakV.AddResources(new(5000, 5000, 5000, 10000));
+            titanV.AddResources(new(20000, 20000, 20000, 30000));
+            GiftTroops(weakV, "romans-swordsman", 20);
+            GiftTroops(titanV, "persians-heavycavalry", 300); // Titan is >15x stronger and far ahead in score
+            double t = 1700; // within 180s of 1800s default match end
+            w.AdvanceEconomies(0.25, t, 1);
+            w.Advance(0.25, t, 0, 1800);
+
+            var players = new Dictionary<Guid, RoomPlayer>
+            {
+                [weakId] = new(weakId, "WeakOpp", TribeType.Romans, "#2563eb", BotPersonality.Defensive, BotDifficulty.Hard) { Economy = weakV, Ready = true },
+                [titanId] = new(titanId, "TitanAlly", TribeType.Persians, "#dc2626", BotPersonality.Aggressive, BotDifficulty.Hard) { Economy = titanV, Ready = true }
+            };
+            var ctx = new StandaloneWorldReadContext(w, 1.0, BotDifficulty.Hard, players);
+            var cache = new WorldIntelCache();
+            cache.EnsureFresh(ctx);
+            var bb = new BotBlackboard(weakId);
+            var cmds = new RecordingCommands(w, () => t);
+            var dip = new DiplomacyBrain();
+            var oppProfile = new BotPersonalityProfile(BotPersonality.Defensive, BotArchetype.Opportunist, 0.04, 0.06, 0.08, 0.10, 0.12, 0.08, 2, 0.52, 0.72, 1.10);
+            var hardDiff = DifficultyProfile.For(BotDifficulty.Hard);
+            var turn = new BotTurnContext(ctx, cmds, players[weakId], BotDifficulty.Hard, t, cache, bb);
+            dip.Act(in turn, cache, bb, in oppProfile, in hardDiff, new BotCommandDispatcher(cmds));
+            Check(bb.BetrayalsCount == 0 && !cmds.Commands.Any(c => c.Kind == CommandKind.BreakAlliance),
+                "DiplomacyBrain refuses suicidal score betrayal against vastly stronger ally");
+        }
+
+        // Improvement 3: Zero-alloc CombatEstimator.SynthesizeTribeProfile matches dictionary-based FromUnitCounts exactly
+        {
+            foreach (var tribe in Enum.GetValues<TribeType>())
+            {
+                var fast = CombatEstimator.SynthesizeTribeProfile(tribe, 40, 0.35, smithyLevel: 4);
+                var prefix = tribe.ToString().ToLowerInvariant();
+                var cavKey = tribe == TribeType.Persians ? "persians-cavalry" : $"{prefix}-lightcavalry";
+                var mounted = (int)Math.Round(40 * 0.35);
+                var foot = 40 - mounted;
+                var spear = foot / 2;
+                var inf = foot - spear;
+                var slow = CombatEstimator.FromUnitCounts(new Dictionary<string, int>
+                {
+                    [$"{prefix}-infantry"] = inf,
+                    [$"{prefix}-spearman"] = spear,
+                    [cavKey] = mounted
+                }, smithyLevel: 4);
+                Check(fast.TotalFighters == slow.TotalFighters && Math.Abs(fast.EffectiveCombatPower - slow.EffectiveCombatPower) < 1e-6,
+                    $"Zero-alloc SynthesizeTribeProfile matches FromUnitCounts for {tribe}");
+            }
+        }
     }
 
     private static void CheckLiveMatchInvariants(Action<bool, string> Check)

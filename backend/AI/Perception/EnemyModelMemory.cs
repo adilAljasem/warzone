@@ -12,6 +12,7 @@ internal sealed class EnemyProfileMemory
     public int ObservedWallLevel { get; set; }
     public int CombatSamples { get; set; }
     public double LastUpdatedAt { get; set; }
+    public double LastRatioSampleAt { get; set; } = double.NegativeInfinity;
 }
 
 internal readonly record struct DangerZone(
@@ -274,20 +275,22 @@ internal sealed class EnemyModelMemory
             }
 
             var mem = GetOrCreate(a.OwnerId, elapsed);
-            if (elapsed - mem.LastUpdatedAt >= 6.0 || mem.CombatSamples == 0)
+            if (elapsed - mem.LastRatioSampleAt >= 6.0 || mem.CombatSamples == 0)
             {
                 mem.ObservedMountedRatio = mem.CombatSamples == 0
                     ? prof.MountedRatio
                     : mem.ObservedMountedRatio * 0.70 + prof.MountedRatio * 0.30;
                 mem.CombatSamples++;
+                mem.LastRatioSampleAt = elapsed;
                 mem.LastUpdatedAt = elapsed;
             }
 
-            // Immediate grudge when an enemy marches directly onto our settlement
+            // Immediate grudge when an enemy marches directly onto our settlement (dt-scaled so Easy/Normal/Hard accumulate fairly)
             if (a.Order == "Approaching" && a.TargetId is { } tid
                 && world.Villages.TryGetValue(tid, out var city) && !city.Ruined && city.Village.OwnerId == actorId)
             {
-                AddGrudge(a.OwnerId, 1.5 * personality.GrudgeSensitivity, elapsed);
+                var approachStep = dt > 0.0 ? Math.Min(dt, 4.0) : 0.5;
+                AddGrudge(a.OwnerId, 1.5 * approachStep * personality.GrudgeSensitivity, elapsed);
             }
         }
     }
@@ -303,6 +306,7 @@ internal sealed class EnemyModelMemory
             ? prof.MountedRatio
             : mem.ObservedMountedRatio * 0.55 + prof.MountedRatio * 0.45;
         mem.CombatSamples++;
+        mem.LastRatioSampleAt = elapsed;
         mem.LastUpdatedAt = elapsed;
     }
 

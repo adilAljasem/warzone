@@ -274,4 +274,97 @@ internal sealed class ArmyLifecycleController
             gate.TrySafeRecallHome(army);
         }
     }
+
+    /// <summary>
+    /// Prevents multi-village army-cap freezes (e.g. after conquering 3+ villages and capturing their oases):
+    /// caps stationary unthreatened oasis guards and guarantees free army-slot headroom for active field forces
+    /// by merging excess unthreatened guards back into the nearest safe owned village.
+    /// </summary>
+    public static void ReclaimExcessGuards(
+        Guid actorId,
+        IWorldReadContext world,
+        WorldIntelCache cache,
+        List<VillageEconomy> ownVillages,
+        List<Army> ownArmies,
+        int maxTotalArmies,
+        ArmyCommandGate gate)
+    {
+        if (ownVillages.Count == 0 || ownArmies.Count == 0) return;
+
+        const int MaxStationaryOasisGuards = 4;
+        const int DesiredDispatchHeadroom = 4;
+
+        var totalOwned = ownArmies.Count;
+        var activeField = MilitaryHelpers.CountActiveFieldArmies(ownArmies);
+        var oasisGuardCount = 0;
+
+        for (var i = 0; i < ownArmies.Count; i++)
+        {
+            var a = ownArmies[i];
+            if (a.Order == "Guarding" && a.DefendingSiteId is { } sid && !world.Villages.ContainsKey(sid))
+                oasisGuardCount++;
+        }
+
+        // How many stationary oasis guards must be reclaimed to respect both the guard cap and dispatch headroom
+        var overGuardCap = Math.Max(0, oasisGuardCount - MaxStationaryOasisGuards);
+        var overHeadroom = Math.Max(0, totalOwned - Math.Max(1, maxTotalArmies - DesiredDispatchHeadroom));
+        var emergencyZeroField = activeField == 0 && totalOwned >= maxTotalArmies - 1 ? Math.Max(1, overHeadroom) : 0;
+        var needToReclaim = Math.Max(overGuardCap, Math.Max(overHeadroom, emergencyZeroField));
+        if (needToReclaim <= 0) return;
+
+        var reclaimed = 0;
+        while (reclaimed < needToReclaim)
+        {
+            Army? bestCandidate = null;
+            var bestScore = double.MaxValue;
+
+            for (var i = 0; i < ownArmies.Count; i++)
+            {
+                var army = ownArmies[i];
+                if (gate.IsHandled(army.Id) || army.Routing || world.IsArmyEngaged(army)) continue;
+                if (army.Order != "Guarding" || army.DefendingSiteId is not { } siteId) continue;
+                if (army.SupportedOwnerId != actorId) continue;
+                if (world.Villages.ContainsKey(siteId)) continue; // Village guards handled by HandleConqueredProvinceBootstrap
+                if (world.IsSiteUnderThreat(siteId)) continue;
+
+                var node = cache.ThreatMap.FindNode(siteId);
+                var threatPower = node is not null
+                    ? NodeThreatMap.EvaluateNodeThreat(node, actorId, world).NearbyHostilePower
+                    : 0.0;
+                if (threatPower > 80.0 && emergencyZeroField == 0) continue;
+
+                var fighters = MilitaryHelpers.CountFighters(army);
+                // Reclaim smallest, safest (lowest threat), lowest-level oasis guards first
+                var siteLevel = node?.SiteLevel ?? 0;
+                var candidateScore = threatPower * 10.0 + siteLevel * 50.0 + fighters;
+                if (candidateScore < bestScore)
+                {
+                    bestScore = candidateScore;
+                    bestCandidate = army;
+                }
+            }
+
+            if (bestCandidate is null) break;
+
+            VillageEconomy? nearestSafe = null;
+            var bestDist = double.MaxValue;
+            for (var v = 0; v < ownVillages.Count; v++)
+            {
+                var cand = ownVillages[v];
+                if (cand.Besieged || cand.Relocating) continue;
+                var d = LogisticsWorld.Distance(bestCandidate.Position, cand.Village.Position);
+                if (d < bestDist)
+                {
+                    bestDist = d;
+                    nearestSafe = cand;
+                }
+            }
+
+            var moved = (nearestSafe is not null && gate.TryMergeIntoVillage(bestCandidate, nearestSafe, "ReclaimGuard", 8.0, score: 0.55))
+                || gate.TrySafeRecallHome(bestCandidate);
+            if (!moved) break;
+
+            reclaimed++;
+        }
+    }
 }

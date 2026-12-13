@@ -36,7 +36,7 @@ internal sealed class MilitaryTaskGenerator
         GenerateCastleTasks(actorId, world, cache, in plan, ownVillages, crownRole, tasks);
         GenerateEmergencyDefenseTasks(actorId, world, cache, ownVillages, tasks);
         GenerateAllySupportTasks(actorId, world, cache, tasks);
-        GenerateOasisTasks(actorId, elapsed, in persProfile, in diffProfile, world, cache, blackboard.Memory, in plan, ownVillages, coalitionFocusOwner, crownRole, tasks);
+        GenerateOasisTasks(actorId, elapsed, in persProfile, in diffProfile, world, cache, blackboard.Memory, in plan, ownVillages, ownArmies, coalitionFocusOwner, crownRole, tasks);
 
         if (elapsed >= world.ProtectionUntilSeconds)
         {
@@ -569,6 +569,7 @@ internal sealed class MilitaryTaskGenerator
         EnemyModelMemory memory,
         in StrategicPlan plan,
         List<VillageEconomy> ownVillages,
+        List<Army> ownArmies,
         Guid? coalitionFocusOwner,
         CrownKeepRole crownRole,
         List<MilitaryTask> tasks)
@@ -576,6 +577,15 @@ internal sealed class MilitaryTaskGenerator
         var shieldExpired = elapsed >= world.ProtectionUntilSeconds;
         var ownedOasisCount = cache.GetOwnerOwnedOasisCount(actorId);
         var castleUrgent = world.Castle.Active && !(world.Castle.Controller is { } holder && world.AreAllied(actorId, holder));
+
+        var currentOasisGuards = 0;
+        for (var i = 0; i < ownArmies.Count; i++)
+        {
+            var a = ownArmies[i];
+            if (a.Order == "Guarding" && a.DefendingSiteId is { } sid && !world.Villages.ContainsKey(sid))
+                currentOasisGuards++;
+        }
+        var returnAfterCapture = currentOasisGuards >= 4 || ownArmies.Count >= 10;
 
         var countModifier = ownedOasisCount switch
         {
@@ -694,7 +704,8 @@ internal sealed class MilitaryTaskGenerator
                 MissionTag: mode == OasisMode.Burn ? "BurnOasis" : isHomeReclaim ? "ReclaimOasis" : "Oasis",
                 IgnoreDangerSuppression: isHomeReclaim,
                 AlliedBattleSupport: allySupport.CombinedProfile,
-                TargetOwnerId: oasis.OwnerId));
+                TargetOwnerId: oasis.OwnerId,
+                AfterAttack: mode == OasisMode.Capture && returnAfterCapture ? AfterAttack.Return : AfterAttack.Hold));
         }
     }
 
@@ -866,6 +877,7 @@ internal sealed class MilitaryTaskGenerator
                 tag = "Conquest";
                 conquestBonus = 0.20
                     + (ownVillages.Count == 1 ? 0.08 : 0.0)
+                    + Math.Min(0.12, city.OwnedOases * 0.04)
                     + (persProfile.Archetype == BotArchetype.Conqueror ? 0.06 : 0.0);
             }
             else if (hasCatapults && (plan.Stance == StrategicStance.AllInSiege || persProfile.BasePersonality == BotPersonality.Aggressive || diffProfile.Difficulty == BotDifficulty.Hard || siteEst.IsBrokenTarget))

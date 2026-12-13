@@ -29,7 +29,8 @@ internal sealed record MilitaryTask(
     int BattleRound = 0,
     double BattleSecondsUntilNextRound = 0.0,
     bool IsActiveBattleAssist = false,
-    Guid? TargetOwnerId = null);
+    Guid? TargetOwnerId = null,
+    AfterAttack AfterAttack = AfterAttack.Hold);
 
 /// <summary>
 /// Shared zero-allocation tactical geometry, combat viability, and army-state helpers

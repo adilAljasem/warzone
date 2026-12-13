@@ -188,7 +188,7 @@ internal sealed class MilitaryTaskAssigner
         Guid actorId,
         double elapsed,
         in DifficultyProfile diffProfile,
-        BotPersonality personality,
+        in BotPersonalityProfile persProfile,
         IWorldReadContext world,
         WorldIntelCache cache,
         BotBlackboard blackboard,
@@ -249,7 +249,13 @@ internal sealed class MilitaryTaskAssigner
                 : 1.0;
 
             var purpose = task.PreferredPurpose;
-            var reserve = task.IsEmergency ? 0 : (personality == BotPersonality.Defensive ? 10 : 6);
+            var archetypeReserve = persProfile.Archetype switch
+            {
+                BotArchetype.Fortress => 14,
+                BotArchetype.Merchant or BotArchetype.Boomer or BotArchetype.Opportunist => 8,
+                _ => 4
+            };
+            var reserve = task.IsEmergency ? 0 : archetypeReserve;
             int minFighters;
             int maxFighters;
 

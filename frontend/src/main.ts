@@ -2384,16 +2384,39 @@ function resourceTransfer(cityId: string, ruined: boolean) {
     const total = Object.values(transferDraft).reduce((sum, value) => sum + value, 0);
     return `<section class="resource-transfer"><h3>Send resources</h3><p class="muted">Choose a source village and cargo. Wagons deliver it after travel, then return home.</p>${sources.length ? select("transfer-source", "Source village", sources.map((c, i) => ({ value: c.id, label: `Province ${i + 1} · Level ${c.level}` })), transferSource) : '<small>You need another village to send resources here.</small>'}<div class="transfer-grid">${(["wood", "iron", "stone", "wheat"] as const).map(resource => `<label><span>${icon(resource)}${resource}</span><input id="transfer-${resource}" type="number" inputmode="numeric" min="0" max="1000000" step="1" value="${transferDraft[resource]}" aria-label="${resource} amount"/></label>`).join("")}</div>${button("Send resource shipment", "send-resources", cityId, "primary wide", !running() || ruined || !transferSource || total < 1)}</section>`;
 }
+function villageIndexInfo(villageId: string | null | undefined, ownerId: string | null | undefined) {
+    if (!villageId || !ownerId) return null;
+    const owned = (state?.world?.warfare?.settlements ?? []).filter(c => c.ownerId === ownerId && !c.ruined);
+    const idx = owned.findIndex(c => c.id === villageId);
+    if (idx < 0) return null;
+    return { index: idx + 1, total: owned.length };
+}
 function villagePanel() {
     const city = state!.world?.warfare?.settlements.find(c => c.id === panelId);
     if (!city) return '<p class="empty">This settlement is no longer available.</p>';
+    const isAr = currentLanguage() === "ar";
     const mine = city.ownerId === state!.you, scouted = !mine ? scoutedSiteUnits(city.id, city.position) : null;
+    const vInfo = villageIndexInfo(city.id, city.ownerId);
+    const attachedOases = (state!.world?.oases ?? []).filter(o => o.villageId === city.id && o.ownerId === city.ownerId && (o.burnedRemainingSeconds ?? 0) <= 0);
+    const attachedOasesHtml = `<section class="village-oases" style="margin:8px 0;padding:8px 10px;border-radius:8px;background:rgba(20,54,40,0.45);border:1px solid rgba(217,195,147,0.28);">
+        <div class="stat-line"><h3>${isAr ? '🌴 الواحات التابعة لهذه القرية' : '🌴 Attached Oases'}</h3><b>${attachedOases.length}</b></div>
+        ${attachedOases.length
+            ? `<div style="display:flex;flex-direction:column;gap:5px;margin-top:6px;">${attachedOases.map(o => {
+                const oName = isAr ? t(o.name) : o.name;
+                const lvl = o.level > 0 ? (isAr ? `مستوى ${o.level}` : `Lvl ${o.level}`) : (isAr ? 'مستوى 0' : 'Lvl 0');
+                return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 6px;border-radius:6px;background:rgba(0,0,0,0.22);">
+                    <span style="display:flex;align-items:center;gap:6px;">${icon(o.resource.toLowerCase())}<b>${esc(oName)}</b><small class="muted">${lvl}</small></span>
+                    <button type="button" class="mini-pill" data-action="focus-oasis" data-id="${o.id}">${isAr ? '📍 عرض' : '📍 View'}</button>
+                </div>`;
+            }).join('')}</div>${!mine && !city.ruined ? `<small class="positive" style="display:block;margin-top:6px;">${isAr ? `⚔ عند احتلال هذه القرية، ستنتقل معها هذه الواحات (${attachedOases.length}) تلقائيًا.` : `⚔ Conquering this village transfers these ${attachedOases.length} oasis(es) to you automatically.`}</small>` : ''}`
+            : `<small class="muted">${isAr ? 'لا توجد واحات تابعة لهذه القرية حاليًا.' : 'No oases are currently linked to this village.'}</small>`}
+    </section>`;
     const stationedFormation: Record<string, number> = {};
     for (const a of (state!.world?.armies ?? []).filter(a => a.order === "Guarding" && a.defendingSiteId === city.id))
         for (const [unitId, count] of Object.entries(a.formation ?? {}))
             if (count > 0) stationedFormation[unitId] = (stationedFormation[unitId] ?? 0) + count;
     const stationedHtml = Object.keys(stationedFormation).length
-        ? formationPortraits(stationedFormation, currentLanguage() === "ar" ? "التعزيزات المتمركزة داخل القرية" : "Stationed reinforcements inside village", "friendly")
+        ? formationPortraits(stationedFormation, isAr ? "التعزيزات المتمركزة داخل القرية" : "Stationed reinforcements inside village", "friendly")
         : "";
     const villageActions: string[] = [];
     if (mine) {
@@ -2408,7 +2431,10 @@ function villagePanel() {
         villageActions.push(`<button data-action="plan-camp" data-id="${city.id}" class="action-btn action-camp" ${!running() || city.ruined ? 'disabled' : ''}><span class="btn-icon">⛺</span><span>Camp here</span></button>`);
     }
     const villageGrid = `<div class="panel-action-grid">${villageActions.join('')}</div>`;
-    return `<div class="panel-hero">${buildingArt("MainHall", city.tribe)}<span class="level-seal">${city.level}<small>LEVEL</small></span></div><div class="stat-line"><span>Commander</span><b>${esc(owner(city.ownerId))}</b></div><div class="stat-line"><span>Settlement</span><b>${settlementStage(city.level)}</b></div><small>Town at level 6. City at level 12.</small><div class="stat-line"><span>People</span><b>${city.tribe}</b></div><div class="stat-line"><span>Location</span><b>${Math.round(city.position.x)} : ${Math.round(city.position.y)}</b></div><div class="stat-line"><span>Status</span><b>${city.ruined ? "Ruins" : city.besieged ? "Under siege" : "Independent"}</b></div>${stationedHtml}${scouted ? (Object.keys(scouted).length ? formationPortraits(scouted, "Scouted composition", "hostile") : '<small class="muted">Scouted: no defending troops inside.</small>') : ""}${villageAlliances(city.ownerId)}${!city.ruined ? allianceControls(city.ownerId) : ""}<div class="panel-footer">${!mine && state!.shieldRemainingSeconds > 0 ? `<small>Protection expires in ${time(state!.shieldRemainingSeconds)}</small>` : ""}${villageGrid}</div>${resourceTransfer(city.id, city.ruined)}`;
+    const villageNumRow = vInfo && vInfo.total > 1
+        ? `<div class="stat-line"><span>${isAr ? 'القرية' : 'Province'}</span><b>${isAr ? `#${vInfo.index} من ${vInfo.total}` : `#${vInfo.index} of ${vInfo.total}`}</b></div>`
+        : '';
+    return `<div class="panel-hero">${buildingArt("MainHall", city.tribe)}<span class="level-seal">${city.level}<small>LEVEL</small></span></div><div class="stat-line"><span>Commander</span><b>${esc(owner(city.ownerId))}</b></div>${villageNumRow}<div class="stat-line"><span>Settlement</span><b>${settlementStage(city.level)}</b></div><small>Town at level 6. City at level 12.</small><div class="stat-line"><span>People</span><b>${city.tribe}</b></div><div class="stat-line"><span>Location</span><b>${Math.round(city.position.x)} : ${Math.round(city.position.y)}</b></div><div class="stat-line"><span>Status</span><b>${city.ruined ? "Ruins" : city.besieged ? "Under siege" : "Independent"}</b></div>${attachedOasesHtml}${stationedHtml}${scouted ? (Object.keys(scouted).length ? formationPortraits(scouted, "Scouted composition", "hostile") : '<small class="muted">Scouted: no defending troops inside.</small>') : ""}${villageAlliances(city.ownerId)}${!city.ruined ? allianceControls(city.ownerId) : ""}<div class="panel-footer">${!mine && state!.shieldRemainingSeconds > 0 ? `<small>Protection expires in ${time(state!.shieldRemainingSeconds)}</small>` : ""}${villageGrid}</div>${resourceTransfer(city.id, city.ruined)}`;
 }
 function loadDispatchFormation() {
     formation = {};
@@ -2942,13 +2968,18 @@ function renderDrawer(force = false) {
         const oasis = state?.world?.oases.find(o => o.id === panelId);
         const isAr = currentLanguage() === 'ar';
         title = oasis ? (isAr ? t(oasis.name) : oasis.name) : (isAr ? "واحة" : "Oasis");
+        let linkedVillageLabel: string | undefined;
         if (oasis?.ownerId) {
             const linkedCity = state?.world?.warfare?.settlements.find(c => c.id === oasis.villageId);
-            const vOwner = owner(linkedCity?.ownerId ?? oasis.ownerId);
-            const isMine = (linkedCity?.ownerId ?? oasis.ownerId) === state?.you;
+            const vOwnerId = linkedCity?.ownerId ?? oasis.ownerId;
+            const vOwner = owner(vOwnerId);
+            const isMine = vOwnerId === state?.you;
+            const vInfo = villageIndexInfo(oasis.villageId, vOwnerId);
+            const numTag = vInfo && vInfo.total > 1 ? ` #${vInfo.index}` : '';
             const vName = isMine
-                ? (isAr ? 'قريتك' : 'Your village')
-                : (isAr ? `قرية ${vOwner}` : `${vOwner}'s village`);
+                ? (isAr ? `قريتك${numTag}` : `Your village${numTag}`)
+                : (isAr ? `قرية ${vOwner}${numTag}` : `${vOwner}'s village${numTag}`);
+            linkedVillageLabel = vName;
             kicker = isAr ? `هذه الواحة تابعة لـ ${vName}` : `Linked to ${vName}`;
         } else {
             kicker = isAr ? 'واحة حرة غير محتلة' : 'Unclaimed oasis';
@@ -2991,10 +3022,14 @@ function renderDrawer(force = false) {
         html = oasis && state ? oasisPanel(oasis, state.you, owner(oasis.ownerId), running(), protectedEnemy,
             (state.world?.warfare?.settlements ?? []).filter(c => c.ownerId === state!.you && !c.ruined).length > 1,
             state.world?.warfare?.settlements.find(c => c.id === oasis.villageId)?.position,
-            garrisonView) : '<p class="empty">Oasis not found.</p>';
+            garrisonView,
+            linkedVillageLabel) : '<p class="empty">Oasis not found.</p>';
     }
     else if (panel === "village") {
-        title = owner(state!.world?.warfare?.settlements.find(c => c.id === panelId)?.ownerId) + "'s village";
+        const inspectedCity = state!.world?.warfare?.settlements.find(c => c.id === panelId);
+        const vInfo = villageIndexInfo(inspectedCity?.id, inspectedCity?.ownerId);
+        const numSuffix = vInfo && vInfo.total > 1 ? ` #${vInfo.index}` : '';
+        title = owner(inspectedCity?.ownerId) + `'s village${numSuffix}`;
         kicker = "SETTLEMENT";
         html = villagePanel();
     }
@@ -3719,6 +3754,26 @@ document.addEventListener("click", event => {
     if (action === "locate-army") {
         if (dispatchArmy !== id) { dispatchArmy = id; loadDispatchFormation(); }
         highlightDispatchArmy(true); renderDrawer(true);
+        return;
+    }
+    if (action === "focus-oasis") {
+        const targetOasis = state?.world?.oases.find(o => o.id === id);
+        if (targetOasis) {
+            selection = { ...targetOasis, kind: "oasis" };
+            map.select(selection);
+            map.focus(targetOasis.position);
+            openPanel("oasis", targetOasis.id);
+        }
+        return;
+    }
+    if (action === "focus-village") {
+        const targetCity = state?.world?.warfare?.settlements.find(c => c.id === id);
+        if (targetCity) {
+            selection = { id: targetCity.id, kind: "village", name: owner(targetCity.ownerId), position: targetCity.position, ownerId: targetCity.ownerId };
+            map.select(selection);
+            map.focus(targetCity.position);
+            openPanel("village", targetCity.id);
+        }
         return;
     }
     if (action === "plan-attack") { openDispatch(); return; }

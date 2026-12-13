@@ -255,23 +255,6 @@ internal static class BotPerceptionView
         return baseProfile;
     }
 
-    private static ForceProfile SynthesizeTribeForce(TribeType tribe, int totalFighters, double mountedShare, int smithyLevel)
-    {
-        if (totalFighters <= 0) return ForceProfile.Empty;
-        var prefix = tribe.ToString().ToLowerInvariant();
-        var mountedCount = (int)Math.Round(totalFighters * Math.Clamp(mountedShare, 0.0, 0.8));
-        var footCount = Math.Max(0, totalFighters - mountedCount);
-        var spearCount = footCount / 2;
-        var infCount = footCount - spearCount;
-
-        var counts = new Dictionary<string, int>(3);
-        if (infCount > 0) counts[$"{prefix}-infantry"] = infCount;
-        if (spearCount > 0) counts[$"{prefix}-spearman"] = spearCount;
-        if (mountedCount > 0)
-        {
-            var cavKey = tribe == TribeType.Persians ? "persians-cavalry" : $"{prefix}-lightcavalry";
-            counts[cavKey] = mountedCount;
-        }
-        return CombatEstimator.FromUnitCounts(counts, smithyLevel);
-    }
+    private static ForceProfile SynthesizeTribeForce(TribeType tribe, int totalFighters, double mountedShare, int smithyLevel) =>
+        CombatEstimator.SynthesizeTribeProfile(tribe, totalFighters, mountedShare, smithyLevel);
 }

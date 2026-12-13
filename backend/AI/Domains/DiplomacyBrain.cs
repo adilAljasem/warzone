@@ -3,6 +3,7 @@ using Warzone.AI.Adapters;
 using Warzone.AI.Core;
 using Warzone.AI.Perception;
 using Warzone.AI.Profiles;
+using Warzone.AI.Spatial;
 
 namespace Warzone.AI.Domains;
 
@@ -10,12 +11,16 @@ namespace Warzone.AI.Domains;
 /// Geopolitical Utility-based diplomacy engine for UtilityV2 bots.
 /// Replaces the legacy random/anti-human-coalition ActSocial with fair, symmetric reasoning:
 /// grudge rejection, anti-snowball coalitions against runaway leaders, geographic synergy,
-/// realistic human-like thinking pauses, and calculated endgame betrayal when an ally nears solo victory.
+/// realistic human-like thinking pauses, and power-aware endgame betrayal when an ally nears solo victory.
 /// </summary>
 internal sealed class DiplomacyBrain
 {
+    private readonly HashSet<Guid> activeRequestIds = [];
+    private readonly List<Guid> staleRequestIds = [];
+
     public void Act(
         in BotTurnContext context,
+        WorldIntelCache cache,
         BotBlackboard blackboard,
         in BotPersonalityProfile personality,
         in DifficultyProfile difficulty,
@@ -30,9 +35,9 @@ internal sealed class DiplomacyBrain
         // 1. Evaluate pending incoming alliance invitations (with realistic thinking pause)
         HandleIncomingRequests(player, actorId, elapsed, world, blackboard, in personality, memory, dispatcher);
 
-        // 2. Check calculated endgame betrayal (non-team alliances only, Hard + opportunistic archetypes)
+        // 2. Check calculated power-aware endgame betrayal (non-team alliances only, Hard + opportunistic archetypes)
         if (difficulty.EnableEndgameBetrayal && player.Team == 0 && personality.BetrayalWillingness >= 0.45)
-            EvaluateEndgameBetrayal(player, actorId, elapsed, world, blackboard, in personality, dispatcher);
+            EvaluateEndgameBetrayal(player, actorId, elapsed, world, cache, blackboard, in personality, dispatcher);
 
         // 3. Outgoing geopolitical alliance proposals (rate-limited by player.NextSocialAction)
         if (elapsed < 20.0 || player.NextSocialAction > elapsed) return;
@@ -44,7 +49,7 @@ internal sealed class DiplomacyBrain
         TryProposeGeopoliticalAlliance(player, actorId, elapsed, world, blackboard, in personality, memory, dispatcher);
     }
 
-    private static void HandleIncomingRequests(
+    private void HandleIncomingRequests(
         RoomPlayer player,
         Guid actorId,
         double elapsed,
@@ -57,13 +62,13 @@ internal sealed class DiplomacyBrain
         var pending = world.PendingAllianceRequestsFor(actorId);
         if (player.PendingResponseAt.Count > 0)
         {
-            var activeIds = new HashSet<Guid>(pending.Length);
-            for (var i = 0; i < pending.Length; i++) activeIds.Add(pending[i].Id);
-            List<Guid>? stale = null;
+            activeRequestIds.Clear();
+            staleRequestIds.Clear();
+            for (var i = 0; i < pending.Length; i++) activeRequestIds.Add(pending[i].Id);
             foreach (var key in player.PendingResponseAt.Keys)
-                if (!activeIds.Contains(key)) (stale ??= []).Add(key);
-            if (stale is not null)
-                for (var i = 0; i < stale.Count; i++) player.PendingResponseAt.Remove(stale[i]);
+                if (!activeRequestIds.Contains(key)) staleRequestIds.Add(key);
+            for (var i = 0; i < staleRequestIds.Count; i++)
+                player.PendingResponseAt.Remove(staleRequestIds[i]);
         }
 
         if (pending.Length == 0) return;
@@ -214,6 +219,7 @@ internal sealed class DiplomacyBrain
         Guid actorId,
         double elapsed,
         IWorldReadContext world,
+        WorldIntelCache cache,
         BotBlackboard blackboard,
         in BotPersonalityProfile personality,
         BotCommandDispatcher dispatcher)
@@ -227,6 +233,9 @@ internal sealed class DiplomacyBrain
         var ownScore = 0L;
         for (var i = 0; i < rankings.Length; i++)
             if (rankings[i].PlayerId == actorId) { ownScore = rankings[i].Score; break; }
+
+        var ownPower = ComputeVisiblePower(actorId, world, cache);
+        if (ownPower < 300.0) return; // Never commit suicidal betrayal with almost no fighting force
 
         foreach (var other in world.Players.Values)
         {
@@ -252,8 +261,19 @@ internal sealed class DiplomacyBrain
             }
             if (allyDefendingUs) continue;
 
-            var betrayUtility = personality.BetrayalWillingness + (isCastleWinnerThreat ? 0.35 : 0.18);
-            if (betrayUtility >= 0.72)
+            // Fair allied power comparison: allies share full army/garrison vision — avoid suicidal betrayal!
+            var allyPower = ComputeVisiblePower(other.Id, world, cache);
+            var powerRatio = ownPower / Math.Max(200.0, allyPower);
+            if (!isCastleWinnerThreat && powerRatio < 0.65)
+                continue;
+            if (isCastleWinnerThreat && powerRatio < 0.30 && ownPower < 600.0)
+                continue;
+
+            var powerModifier = Math.Clamp((powerRatio - 0.85) * 0.28, -0.22, 0.25);
+            var betrayUtility = personality.BetrayalWillingness
+                + (isCastleWinnerThreat ? 0.32 : 0.14)
+                + powerModifier;
+            if (betrayUtility >= 0.74)
             {
                 if (dispatcher.BreakAlliance(actorId, other.Id).Accepted)
                 {
@@ -264,6 +284,24 @@ internal sealed class DiplomacyBrain
                 }
             }
         }
+    }
+
+    private static double ComputeVisiblePower(Guid ownerId, IWorldReadContext world, WorldIntelCache cache)
+    {
+        var power = 0.0;
+        foreach (var v in world.Villages.Values)
+        {
+            if (v.Ruined || v.Village.OwnerId != ownerId) continue;
+            power += cache.GetVillageGarrisonProfile(v.Village.Id).EffectiveCombatPower;
+        }
+        var armies = world.Armies;
+        for (var i = 0; i < armies.Count; i++)
+        {
+            var a = armies[i];
+            if (a.OwnerId != ownerId || a.Routing) continue;
+            power += cache.GetArmyProfile(a.Id).EffectiveCombatPower;
+        }
+        return power;
     }
 
     private static void FindLeaderStats(RankSnapshot[] rankings, out Guid leaderId, out long leaderScore, out double avgScore)

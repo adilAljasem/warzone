@@ -39,9 +39,7 @@ internal sealed class CoalitionBlackboard
     private readonly Dictionary<Guid, Guid> previousFocusByPlayer = [];
     private readonly Dictionary<Guid, CrownKeepRole> crownRoleByPlayer = [];
     private readonly List<Guid> playerIdsBuffer = [];
-    private readonly HashSet<Guid> visitedPlayers = [];
-    private readonly List<Guid> componentBuffer = [];
-    private readonly Queue<Guid> bfsQueue = [];
+    private readonly List<Guid> directAlliesBuffer = [];
     private readonly Dictionary<Guid, long> scoreByPlayer = [];
     private readonly HashSet<Guid> countedArmyIds = [];
 
@@ -114,9 +112,8 @@ internal sealed class CoalitionBlackboard
             }
         }
 
-        // 2. Build allied connected components (teams + diplomatic alliances, including human allies)
+        // 2. Compute per-player coalition focus strictly over DIRECT allies (diplomatic alliances are non-transitive!)
         playerIdsBuffer.Clear();
-        visitedPlayers.Clear();
         foreach (var p in world.Players.Values)
             playerIdsBuffer.Add(p.Id);
 
@@ -129,33 +126,23 @@ internal sealed class CoalitionBlackboard
 
         for (var i = 0; i < playerIdsBuffer.Count; i++)
         {
-            var root = playerIdsBuffer[i];
-            if (!visitedPlayers.Add(root)) continue;
-
-            componentBuffer.Clear();
-            bfsQueue.Clear();
-            bfsQueue.Enqueue(root);
-            while (bfsQueue.Count > 0)
+            var actor = playerIdsBuffer[i];
+            directAlliesBuffer.Clear();
+            directAlliesBuffer.Add(actor);
+            for (var j = 0; j < playerIdsBuffer.Count; j++)
             {
-                var cur = bfsQueue.Dequeue();
-                componentBuffer.Add(cur);
-                for (var j = 0; j < playerIdsBuffer.Count; j++)
-                {
-                    var other = playerIdsBuffer[j];
-                    if (visitedPlayers.Contains(other)) continue;
-                    if (world.AreAllied(cur, other))
-                    {
-                        visitedPlayers.Add(other);
-                        bfsQueue.Enqueue(other);
-                    }
-                }
+                var other = playerIdsBuffer[j];
+                if (other != actor && world.AreAllied(actor, other))
+                    directAlliesBuffer.Add(other);
             }
 
-            if (componentBuffer.Count < 2) continue;
+            if (directAlliesBuffer.Count < 2) continue;
 
-            AssignCoalitionFocusTarget(componentBuffer, world);
-            AssignCrownKeepRoles(componentBuffer, world, cache);
+            AssignCoalitionFocusTargetForActor(actor, directAlliesBuffer, world);
         }
+
+        // 3. Assign Crown Keep Anchor / Disruptor roles ONLY to players directly allied with the castle controller
+        AssignCrownKeepRoles(playerIdsBuffer, world, cache);
     }
 
     public TargetAlliedSupport GetAlliedSupport(
@@ -252,40 +239,41 @@ internal sealed class CoalitionBlackboard
         return best is not null ? new AlliedAidCandidate(best, bestWheatCrisis, bestUrgency) : null;
     }
 
-    private void AssignCoalitionFocusTarget(List<Guid> members, IWorldReadContext world)
+    private void AssignCoalitionFocusTargetForActor(Guid actor, List<Guid> directCoalition, IWorldReadContext world)
     {
-        var anchorMember = members[0];
-
-        // Priority 1: Enemy holding active Crown Keep
-        if (world.Castle.Active && world.Castle.Controller is { } castleHolder && !world.AreAllied(anchorMember, castleHolder))
+        // Priority 1: Enemy holding active Crown Keep (strictly non-allied with this actor)
+        if (world.Castle.Active && world.Castle.Controller is { } castleHolder
+            && castleHolder != actor && !world.AreAllied(actor, castleHolder))
         {
-            for (var i = 0; i < members.Count; i++)
-                focusTargetByPlayer[members[i]] = castleHolder;
+            focusTargetByPlayer[actor] = castleHolder;
             return;
         }
 
-        // Priority 2: Enemy actively besieging a coalition member's settlement
+        // Priority 2: Enemy actively besieging this actor or a direct ally's settlement
         var sieges = world.Sieges;
         for (var s = 0; s < sieges.Count; s++)
         {
             var siege = sieges[s];
             if (siege.Status != "Active") continue;
-            if (world.AreAllied(anchorMember, siege.City.Village.OwnerId)
-                && !world.AreAllied(anchorMember, siege.Attacker.OwnerId))
+            var defenderOwner = siege.City.Village.OwnerId;
+            var attackerOwner = siege.Attacker.OwnerId;
+            if ((defenderOwner == actor || world.AreAllied(actor, defenderOwner))
+                && attackerOwner != actor && !world.AreAllied(actor, attackerOwner))
             {
-                for (var i = 0; i < members.Count; i++)
-                    focusTargetByPlayer[members[i]] = siege.Attacker.OwnerId;
+                focusTargetByPlayer[actor] = attackerOwner;
                 return;
             }
         }
 
-        // Priority 3: Highest threat / closest common enemy across the coalition
+        // Priority 3: Highest threat / closest common enemy across this actor's direct allies
         var sumX = 0.0;
         var sumY = 0.0;
         var coalitionCities = 0;
         foreach (var v in world.Villages.Values)
         {
-            if (v.Ruined || !world.AreAllied(anchorMember, v.Village.OwnerId)) continue;
+            if (v.Ruined) continue;
+            var owner = v.Village.OwnerId;
+            if (owner != actor && !world.AreAllied(actor, owner)) continue;
             sumX += v.Village.Position.X;
             sumY += v.Village.Position.Y;
             coalitionCities++;
@@ -293,19 +281,29 @@ internal sealed class CoalitionBlackboard
         if (coalitionCities == 0) return;
         var centroid = new Position(sumX / coalitionCities, sumY / coalitionCities);
 
-        Guid? prevFocus = previousFocusByPlayer.TryGetValue(anchorMember, out var pf) ? pf : null;
+        Guid? prevFocus = previousFocusByPlayer.TryGetValue(actor, out var pf) ? pf : null;
         Guid? bestEnemy = null;
         var bestScore = double.NegativeInfinity;
         foreach (var v in world.Villages.Values)
         {
             if (v.Ruined) continue;
             var enemyId = v.Village.OwnerId;
-            if (world.AreAllied(anchorMember, enemyId)) continue;
+            if (enemyId == actor || world.AreAllied(actor, enemyId)) continue;
+
+            // Bonus when the enemy is also hostile to our direct allies (true shared enemy)
+            var hostileToAllies = 0;
+            for (var m = 0; m < directCoalition.Count; m++)
+            {
+                var ally = directCoalition[m];
+                if (ally != actor && !world.AreAllied(ally, enemyId))
+                    hostileToAllies++;
+            }
 
             var dist = LogisticsWorld.Distance(centroid, v.Village.Position);
             var rankScore = scoreByPlayer.GetValueOrDefault(enemyId, 0L);
             var stickiness = prevFocus == enemyId ? 0.35 : 0.0;
-            var score = rankScore * 0.0015 + v.Village.Level * 0.15 + UtilityCurves.InverseLinear(dist, 400.0, 3400.0) * 1.4 + stickiness;
+            var sharedBonus = hostileToAllies > 0 ? 0.25 : 0.0;
+            var score = rankScore * 0.0015 + v.Village.Level * 0.15 + UtilityCurves.InverseLinear(dist, 400.0, 3400.0) * 1.4 + stickiness + sharedBonus;
             if (score > bestScore)
             {
                 bestScore = score;
@@ -314,17 +312,24 @@ internal sealed class CoalitionBlackboard
         }
 
         if (bestEnemy is { } focusId)
-        {
-            for (var i = 0; i < members.Count; i++)
-                focusTargetByPlayer[members[i]] = focusId;
-        }
+            focusTargetByPlayer[actor] = focusId;
     }
 
-    private void AssignCrownKeepRoles(List<Guid> members, IWorldReadContext world, WorldIntelCache cache)
+    private void AssignCrownKeepRoles(List<Guid> allPlayers, IWorldReadContext world, WorldIntelCache cache)
     {
         var castle = world.Castle;
         if (!castle.Active || castle.Contested || castle.Controller is not { } controller) return;
-        if (!world.AreAllied(members[0], controller)) return;
+
+        // Build direct-ally coalition around the castle controller only (never include non-allied 2-hop players!)
+        directAlliesBuffer.Clear();
+        directAlliesBuffer.Add(controller);
+        for (var i = 0; i < allPlayers.Count; i++)
+        {
+            var p = allPlayers[i];
+            if (p != controller && world.AreAllied(controller, p))
+                directAlliesBuffer.Add(p);
+        }
+        if (directAlliesBuffer.Count < 2) return;
 
         var armies = world.Armies;
         var alliedCastleFighters = 0;
@@ -338,7 +343,7 @@ internal sealed class CoalitionBlackboard
             var prof = cache.GetArmyProfile(a.Id);
             if (prof.TotalFighters < 8) continue;
 
-            if (world.AreAllied(controller, a.OwnerId))
+            if (a.OwnerId == controller || world.AreAllied(controller, a.OwnerId))
             {
                 if (dist <= 65.0 || (a.Order == "Capturing" && dist <= 260.0))
                     alliedCastleFighters += prof.TotalFighters;
@@ -352,13 +357,13 @@ internal sealed class CoalitionBlackboard
 
         if (imminentEnemyChallenger || alliedCastleFighters < 50) return;
 
-        // Pick Anchor: member with heaviest defensive strength on the castle (or overall defensive profile)
+        // Pick Anchor: direct coalition member with heaviest defensive strength on the castle
         var bestAnchor = controller;
         var bestAnchorScore = -1.0;
 
-        for (var m = 0; m < members.Count; m++)
+        for (var m = 0; m < directAlliesBuffer.Count; m++)
         {
-            var memberId = members[m];
+            var memberId = directAlliesBuffer[m];
             var castleDef = 0.0;
             var totalDef = 0.0;
 
@@ -389,9 +394,9 @@ internal sealed class CoalitionBlackboard
             }
         }
 
-        for (var m = 0; m < members.Count; m++)
+        for (var m = 0; m < directAlliesBuffer.Count; m++)
         {
-            var memberId = members[m];
+            var memberId = directAlliesBuffer[m];
             crownRoleByPlayer[memberId] = memberId == bestAnchor ? CrownKeepRole.Anchor : CrownKeepRole.Disruptor;
         }
     }

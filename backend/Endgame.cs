@@ -154,9 +154,51 @@ public sealed partial class LogisticsWorld
                 Note(attacker.OwnerId, now, "Every building has been destroyed. The village has been removed from the map.");
                 Note(former, now, "Your city has been reduced to ruins.");
             }
-            foreach (var oasis in oases.Where(o => o.VillageId == city.Village.Id)) { oasis.OwnerId = null; oasis.VillageId = null; }
+            var transferredOases = new List<ResourceOasis>();
+            if (siege.Objective == AttackObjective.Conquest)
+            {
+                foreach (var oasis in oases.Where(o => o.VillageId == city.Village.Id))
+                {
+                    if (oasis.BurnedUntil > now)
+                    {
+                        oasis.OwnerId = null;
+                        oasis.VillageId = null;
+                        continue;
+                    }
+                    oasis.OwnerId = attacker.OwnerId;
+                    oasis.AutoTransport = true;
+                    transferredOases.Add(oasis);
+                    foreach (var os in oasisSieges.Where(s => s.Status == "Active" && s.Oasis == oasis).ToArray())
+                    {
+                        var alliedSieger = os.Attackers.Any(a => a.OwnerId == attacker.OwnerId || CampAllied(attacker.OwnerId, a.OwnerId));
+                        EndOasisSiege(os, alliedSieger ? "Captured" : "Withdrawn", now, attacker.OwnerId);
+                    }
+                }
+            }
+            else
+            {
+                foreach (var oasis in oases.Where(o => o.VillageId == city.Village.Id))
+                {
+                    oasis.OwnerId = null;
+                    oasis.VillageId = null;
+                    oasis.WallLevel = 0;
+                    oasis.WallHealth = 0;
+                }
+            }
             RefreshOasisBonuses();
             Rehome(former, city, fallback, now);
+            if (transferredOases.Count > 0)
+            {
+                var transferredIds = transferredOases.Select(o => o.Id).ToHashSet();
+                foreach (var g in armies.Where(a => a.DefendingSiteId is { } sid && transferredIds.Contains(sid)
+                    && a.Order is "Guarding" or "Reinforcing"
+                    && a.OwnerId != attacker.OwnerId && !CampAllied(a.OwnerId, attacker.OwnerId)).ToArray())
+                {
+                    Route(g);
+                }
+                Note(attacker.OwnerId, now, $"Your governor also claimed {transferredOases.Count} oasis(es) linked to this village.", "war", targetId: city.Village.Id);
+                Note(former, now, $"{transferredOases.Count} oasis(es) linked to your lost village transferred to the conqueror.", "oasis-loss", targetId: city.Village.Id);
+            }
             if (attacker.OwnerId != former)
             {
                 if (fallback is null)

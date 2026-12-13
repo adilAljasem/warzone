@@ -38,14 +38,14 @@ internal sealed class UtilityV2BotAgent : IBotAgent
         blackboard.Memory.Update(player.Id, context.ReadContext, cache, in persProfile);
 
         // 2. Macro Strategic Stance & Weights (re-evaluated every 3.5s or immediately on home siege/threat)
-        var plan = strategicDirector.Evaluate(in context, cache, blackboard);
+        var plan = strategicDirector.Evaluate(in context, cache, blackboard, in persProfile);
 
         // 3. Utility EconomyBrain steered by StrategicPlan, Counter-Composition, and Profiles (Zero-Allocation)
         var counterHint = blackboard.Memory.GetCounterHint(player.Id, context.ReadContext);
         economyBrain.Act(in context, cache, blackboard, in plan, in diffProfile, in persProfile, in counterHint, dispatcher);
 
-        // 4. Geopolitical Utility DiplomacyBrain (fair coalitions, grudge rejection, realistic pauses, endgame betrayal)
-        diplomacyBrain.Act(in context, blackboard, in persProfile, in diffProfile, dispatcher);
+        // 4. Geopolitical Utility DiplomacyBrain (fair coalitions, grudge rejection, realistic pauses, power-aware endgame betrayal)
+        diplomacyBrain.Act(in context, cache, blackboard, in persProfile, in diffProfile, dispatcher);
 
         // 5. Initialize the single per-turn ArmyCommandGate shared by Micro and MilitaryBrain
         armyGate.BeginTurn(player.Id, context.ReadContext, blackboard, context.Commands);

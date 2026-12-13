@@ -40,7 +40,6 @@ internal sealed class MilitaryBrain
         var world = context.ReadContext;
         var actorId = context.Player.Id;
         var elapsed = world.ElapsedSeconds;
-        var personality = persProfile.BasePersonality;
 
         // Collect owned villages without LINQ allocations
         ownVillages.Clear();
@@ -83,6 +82,9 @@ internal sealed class MilitaryBrain
         var maxTotalArmies = Math.Min(15, 12 + Math.Max(0, ownVillages.Count - 1));
         var dispatchesDone = 0;
 
+        // Reclaim excess stationary unthreatened oasis guards so multi-village empires NEVER hit army-cap freeze!
+        ArmyLifecycleController.ReclaimExcessGuards(actorId, world, cache, ownVillages, ownArmies, maxTotalArmies, gate);
+
         if (ownVillages.Count > 1)
         {
             ownVillages.Sort((a, b) =>
@@ -94,7 +96,7 @@ internal sealed class MilitaryBrain
         if (elapsed >= world.ProtectionUntilSeconds)
         {
             assignedCountThisTurn += waveCoordinator.TryExecuteCoordinatedWave(
-                elapsed, in diffProfile, personality, world, cache, blackboard,
+                elapsed, in diffProfile, in persProfile, world, cache, blackboard,
                 ownVillages, ownArmies, availableArmies, tasks, reservedTargetCounts, gate,
                 maxFieldArmies, maxTotalArmies, ref activeFieldCount, ref dispatchesDone);
         }
@@ -122,7 +124,7 @@ internal sealed class MilitaryBrain
             if (gate.IsVillageDispatched(village.Village.Id)) continue;
             if (ownArmies.Count + dispatchesDone >= maxTotalArmies) break;
             if (MilitaryTaskAssigner.TryDispatchForBestTask(
-                village, actorId, elapsed, in diffProfile, personality, world, cache, blackboard,
+                village, actorId, elapsed, in diffProfile, in persProfile, world, cache, blackboard,
                 ownVillages, tasks, reservedTargetCounts, gate))
             {
                 dispatchesDone++;

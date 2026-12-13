@@ -31,7 +31,8 @@ internal sealed class ArmyMicroController
         var difficulty = context.Difficulty;
 
         // 0. Mongol Nomad Relocation (even if no field armies are deployed yet)
-        if (tribeProfile.CanRelocate && diffProfile.EnableNomadRelocation && elapsed >= blackboard.NextMicroAt)
+        var microDue = elapsed >= blackboard.NextMicroAt;
+        if (tribeProfile.CanRelocate && diffProfile.EnableNomadRelocation && microDue)
             HandleNomadRelocation(actorId, elapsed, world, cache, in plan, gate);
 
         var allArmies = world.Armies;
@@ -40,7 +41,12 @@ internal sealed class ArmyMicroController
             if (allArmies[i].OwnerId == actorId)
                 ownArmiesBuffer.Add(allArmies[i]);
         }
-        if (ownArmiesBuffer.Count == 0) return;
+        if (ownArmiesBuffer.Count == 0)
+        {
+            if (microDue)
+                blackboard.NextMicroAt = elapsed + (difficulty == BotDifficulty.Hard ? 0.5 : 1.0);
+            return;
+        }
 
         // 1. Mid-battle tactical retreat is ALWAYS evaluated immediately on every turn
         HandleMidBattleRetreats(actorId, in diffProfile, elapsed, world, gate);
@@ -218,7 +224,7 @@ internal sealed class ArmyMicroController
         {
             var army = ownArmiesBuffer[i];
             if (gate.IsHandled(army.Id) || army.Routing || world.IsArmyEngaged(army)) continue;
-            if (army.Order is "Returning" or "Merging" or "Scouting" or "Camping" or "Capturing") continue;
+            if (army.Order is "Returning" or "Merging" or "Scouting" or "Camping" or "Camped" or "Capturing") continue;
             if (MilitaryHelpers.IsLockedCastleHolder(army, actorId, world)) continue;
 
             var ownProfile = cache.GetArmyProfile(army.Id);
@@ -823,19 +829,18 @@ internal sealed class ArmyMicroController
         foreach (var v in world.Villages.Values)
             if (!v.Ruined && v.Village.OwnerId == actorId) ownedCount++;
 
-        // 1. Absorb our own village Guarding detachments back into garrison once the village built >= 25 self-fighters
+        // 1. Absorb our own unthreatened village Guarding detachments directly into the village garrison:
+        //    this puts the exact same troops behind walls immediately AND frees the army slot!
         for (var i = 0; i < ownArmiesBuffer.Count; i++)
         {
             var a = ownArmiesBuffer[i];
             if (gate.IsHandled(a.Id) || a.Routing || world.IsArmyEngaged(a)) continue;
             if (a.Order != "Guarding" || a.DefendingSiteId is not { } siteId) continue;
             if (!world.Villages.TryGetValue(siteId, out var defendedCity) || defendedCity.Ruined || defendedCity.Besieged
-                || defendedCity.Village.OwnerId != actorId || world.IsSiteUnderThreat(siteId))
+                || defendedCity.Relocating || defendedCity.Village.OwnerId != actorId || world.IsSiteUnderThreat(siteId))
                 continue;
 
-            var gar = cache.GetVillageGarrisonProfile(siteId);
-            if (gar.TotalFighters - gar.ScoutCount >= 25)
-                gate.TryMergeIntoVillage(a, defendedCity, "AbsorbGuard", 6.0, score: 0.70);
+            gate.TryMergeIntoVillage(a, defendedCity, "AbsorbGuard", 6.0, score: 0.70);
         }
 
         // 2. Secure any newly conquered / undefended owned village (< 25 fighters) with a nearby Idle conquering army
@@ -885,7 +890,7 @@ internal sealed class ArmyMicroController
             {
                 gate.TryMergeIntoVillage(nearestIdle, city, "SecureProvince", 8.0, score: 0.90);
             }
-            else if (FormationPlanner.PlanDetachForVillageGuard(nearestIdle, neededGuard) is { } guardSubset)
+            else if (ownArmiesBuffer.Count < 12 && FormationPlanner.PlanDetachForVillageGuard(nearestIdle, neededGuard) is { } guardSubset)
             {
                 // Original army takes the guard Reinforce order; newly detached surplus remainder stays Idle for MilitaryBrain this turn!
                 gate.TryDetachReinforce(nearestIdle, city.Village.Id, city.Village.Position, guardSubset, "GuardProvince", 10.0);

@@ -361,12 +361,31 @@ export class WorldMap {
       this.landscape.setBoundaries(this.showBoundaries);
     }
     this.players = players; this.viewer = viewer;
-    const signature = JSON.stringify([isLobbyPreview, lobbyCapacity ?? null, viewer, ...players.map(x => [x.id, x.name, x.level, x.relocateTarget ? 'moving' : x.position, !!x.relocateTarget, x.tribe, x.ruined, x.flagColor, x.isBot, x.team, x.effectiveSpawnSlot])]) + JSON.stringify(world.oases.map(x => [x.id,x.position,x.resource,x.ownerId,x.villageId,x.wallLevel,x.wallHealth>0,x.level,(x.burnedRemainingSeconds??0)>0,(x.burningProgress??0)>0]));
+    const signature = JSON.stringify([isLobbyPreview, lobbyCapacity ?? null, viewer, ...players.map(x => [x.id, x.villageId ?? null, x.name, x.level, x.relocateTarget ? 'moving' : x.position, !!x.relocateTarget, x.tribe, x.ruined, x.flagColor, x.isBot, x.team, x.effectiveSpawnSlot])]) + JSON.stringify(world.oases.map(x => [x.id,x.position,x.resource,x.ownerId,x.villageId,x.wallLevel,x.wallHealth>0,x.level,(x.burnedRemainingSeconds??0)>0,(x.burningProgress??0)>0]));
     this.picks = [];
     if (signature !== this.signature) {
       this.signature = signature; this.smoke=[]; this.movingSettlements.clear();
       this.settlements.removeChildren().forEach(child => child.destroy({ children: true })); this.nameplates.removeChildren().forEach(child=>child.destroy({children:true})); this.flags = []; this.oasisRipples = [];
       this.oasisMarkers.clear(); this.secondaryLabels = [];
+
+      // Number villages per owner (#1, #2, ...) and count attached non-burned oases per village so multi-village owners are unmistakable
+      const ownerVillageOrder = new Map<string, string[]>();
+      for (const pl of players) {
+        if (!pl.villageId || pl.ruined) continue;
+        const list = ownerVillageOrder.get(pl.id) ?? [];
+        if (!list.includes(pl.villageId)) list.push(pl.villageId);
+        ownerVillageOrder.set(pl.id, list);
+      }
+      const villageIndexById = new Map<string, { index: number; total: number }>();
+      for (const list of ownerVillageOrder.values()) {
+        list.forEach((vid, idx) => villageIndexById.set(vid, { index: idx + 1, total: list.length }));
+      }
+      const oasisCountByVillage = new Map<string, number>();
+      for (const o of world.oases) {
+        if (o.ownerId && o.villageId && (o.burnedRemainingSeconds ?? 0) <= 0) {
+          oasisCountByVillage.set(o.villageId, (oasisCountByVillage.get(o.villageId) ?? 0) + 1);
+        }
+      }
       players.forEach((player,playerIndex) => {
         if (!player.position || (!isPreview && !player.villageId)) return;
         const root = new Container(); const p = project(player.position); root.position.set(p.x, p.y); root.scale.set(1.5);
@@ -404,17 +423,23 @@ export class WorldMap {
           root.addChild(puff);this.smoke.push({sprite:puff,origin:{x:-12,y:-43},phase:i/3+playerIndex*.17});
         }
         const stage=settlementStage(player.level??1);
-        const plateW = isLobbyPreview ? 140 : relocating ? 132 : 116;
-        const plate = new Container(); plate.position.copyFrom(root.position); plate.scale.set(1.36);
-        plate.addChild(new Graphics().roundRect(-plateW/2,36,plateW,31,5).fill({color:0x173529,alpha:.9}).roundRect(-plateW/2,36,plateW,31,5).stroke({color:relocating?0xf4cf77:player.id===viewer?0xe4c27a:0x9dab83,width:relocating||(player.id===viewer&&isLobbyPreview)?1.6:1,alpha:.8}));
-        const displayName = (player.id === viewer && !isLobbyPreview) ? `YOUR ${stage.toUpperCase()}` : player.name.slice(0, 15);
-        const name = label(displayName, 12); name.anchor.set(.5, 0); name.position.set(0, 39); plate.addChild(name);
+        const vInfo = player.villageId ? villageIndexById.get(player.villageId) : undefined;
+        const multiNumTag = !isLobbyPreview && vInfo && vInfo.total > 1 ? ` #${vInfo.index}` : '';
+        const attachedOasisCount = (!isLobbyPreview && player.villageId) ? (oasisCountByVillage.get(player.villageId) ?? 0) : 0;
+        const oasisBadgeText = attachedOasisCount > 0 ? ` · 🌴${attachedOasisCount}` : '';
+        const displayName = (player.id === viewer && !isLobbyPreview)
+          ? `YOUR ${stage.toUpperCase()}${multiNumTag}`
+          : `${player.name.slice(0, 14)}${multiNumTag}`;
         const isAr = currentLanguage() === 'ar';
         const subText = isLobbyPreview
           ? `${player.isBot ? (isAr ? "بوت" : "Bot") : (player.id === viewer ? (isAr ? "أنت" : "You") : (isAr ? "لاعب" : "Player"))} · ${isAr ? t(player.tribe ?? 'Romans') : (player.tribe ?? 'Romans')}${player.team ? (isAr ? ` · حلف ${player.team}` : ` · T${player.team}`) : ""}`
           : relocating ? `${isAr ? 'قافلة ترحيل' : 'Relocating caravan'} · ${stage}`
-          : player.aiStance ? `${stage} / LV ${player.level} · ${player.aiStance}`
-          : `${stage} / LEVEL ${player.level}`;
+          : player.aiStance ? `${stage} / LV ${player.level}${oasisBadgeText} · ${player.aiStance}`
+          : `${stage} / LV ${player.level}${oasisBadgeText}`;
+        const plateW = Math.max(isLobbyPreview ? 140 : relocating ? 132 : 116, Math.max(displayName.length * 7.5, subText.length * 5.6) + 18);
+        const plate = new Container(); plate.position.copyFrom(root.position); plate.scale.set(1.36);
+        plate.addChild(new Graphics().roundRect(-plateW/2,36,plateW,31,5).fill({color:0x173529,alpha:.9}).roundRect(-plateW/2,36,plateW,31,5).stroke({color:relocating?0xf4cf77:player.id===viewer?0xe4c27a:0x9dab83,width:relocating||(player.id===viewer&&isLobbyPreview)?1.6:1,alpha:.8}));
+        const name = label(displayName, 12); name.anchor.set(.5, 0); name.position.set(0, 39); plate.addChild(name);
         const level=label(subText,9,relocating?0xffe49e:0xd2d6b2);level.anchor.set(.5,0);level.position.set(0,54);plate.addChild(level);
         this.secondaryLabels.push(level);
         this.nameplates.addChild(plate);
@@ -472,8 +497,10 @@ export class WorldMap {
         const isAr = currentLanguage() === 'ar';
         const localizedName = isAr ? t(oasis.name) : oasis.name;
         const levelTag = oasis.level > 0 ? (isAr ? ` (مستوى ${oasis.level})` : ` (Lvl ${oasis.level})`) : '';
+        const linkedVInfo = (!isBurned && oasis.ownerId && oasis.villageId) ? villageIndexById.get(oasis.villageId) : undefined;
+        const villageNumTag = linkedVInfo && linkedVInfo.total > 1 ? (isAr ? ` · قرية #${linkedVInfo.index}` : ` · V#${linkedVInfo.index}`) : '';
         const statusTag = isBurned ? (isAr ? ' 🔥 [محروقة]' : ' 🔥 [Burned]') : isBurning ? (isAr ? ' ⏳ [جاري الحرق]' : ' ⏳ [Burning]') : '';
-        const nameStr = `${localizedName}${levelTag}${statusTag}`;
+        const nameStr = `${localizedName}${levelTag}${villageNumTag}${statusTag}`;
         const plateWidth = Math.max(116, nameStr.length * 8 + 18);
         const plate = new Container(); plate.position.copyFrom(root.position);
         plate.addChild(new Graphics().roundRect(-plateWidth/2,46,plateWidth,24,5).fill({color:isBurned?0x3e1f1a:0x213e32,alpha:.94}).roundRect(-plateWidth/2,46,plateWidth,24,5).stroke({color:isBurned?0xd95a43:0xd9c393,alpha:.6,width:1}));
@@ -1095,6 +1122,55 @@ export class WorldMap {
             }
           }else if (this.selected.kind !== 'oasis') this.selection.ellipse(position.x, position.y + 5, this.selected.kind === "village" || this.selected.kind === "castle" ? 78 : 24, this.selected.kind === "village" || this.selected.kind === "castle" ? 39 : 13)
             .stroke({ color: 0xfff8d1, width: 3 });
+        }
+      }
+      // Draw visual village <-> attached oasis ownership links when hovering or selecting ANY village or owned oasis
+      if (!this.isLobby && this.last?.world) {
+        const focusTarget = (this.hovered && (this.hovered.kind === "village" || this.hovered.kind === "oasis"))
+          ? this.hovered
+          : (this.selected && (this.selected.kind === "village" || this.selected.kind === "oasis"))
+            ? this.selected
+            : null;
+        const drawSelectionLink = (from: Point, to: Point, color: number) => {
+          const dx = to.x - from.x, dy = to.y - from.y;
+          const dist = Math.hypot(dx, dy);
+          if (dist < 10) return;
+          const steps = Math.max(1, Math.floor(dist / 22));
+          for (let s = 0; s < steps; s++) {
+            const t0 = s / steps;
+            const t1 = Math.min(1, (s + 0.55) / steps);
+            this.selection.moveTo(from.x + dx * t0, from.y + dy * t0)
+              .lineTo(from.x + dx * t1, from.y + dy * t1)
+              .stroke({ color, width: 2.6, alpha: 0.85 });
+          }
+        };
+        if (focusTarget?.kind === "village") {
+          const vSettlement = this.last.world.warfare?.settlements.find(s => s.id === focusTarget.id && !s.ruined);
+          if (vSettlement) {
+            const vPt = project(vSettlement.position);
+            const linkColor = this.colorFor(vSettlement.ownerId);
+            for (const o of this.last.world.oases) {
+              if (o.villageId === vSettlement.id && o.ownerId === vSettlement.ownerId && (o.burnedRemainingSeconds ?? 0) <= 0) {
+                const oPt = project(o.position);
+                drawSelectionLink(vPt, oPt, linkColor);
+                this.selection.ellipse(oPt.x, oPt.y + 8, 66, 30).stroke({ color: 0xf6d365, width: 3, alpha: 0.9 });
+                this.selection.ellipse(oPt.x, oPt.y + 8, 72, 34).stroke({ color: linkColor, width: 2, alpha: 0.75 });
+              }
+            }
+          }
+        } else if (focusTarget?.kind === "oasis") {
+          const o = this.last.world.oases.find(x => x.id === focusTarget.id);
+          if (o?.ownerId && o.villageId && (o.burnedRemainingSeconds ?? 0) <= 0) {
+            const vSettlement = this.last.world.warfare?.settlements.find(s => s.id === o.villageId && !s.ruined);
+            if (vSettlement) {
+              const oPt = project(o.position);
+              const vPt = project(vSettlement.position);
+              const linkColor = this.colorFor(o.ownerId);
+              drawSelectionLink(oPt, vPt, linkColor);
+              this.selection.ellipse(vPt.x, vPt.y + 6, 84, 42).stroke({ color: 0xf6d365, width: 3, alpha: 0.88 });
+              this.selection.ellipse(vPt.x, vPt.y + 6, 90, 46).stroke({ color: linkColor, width: 2, alpha: 0.7 });
+            }
+          }
         }
       }
       if (this.tutorialBeacon) {

@@ -110,6 +110,89 @@ internal readonly record struct BattleDurationEstimate(
 /// </summary>
 internal static class CombatEstimator
 {
+    private readonly record struct TribeSyntheticUnits(UnitDefinition? Infantry, UnitDefinition? Spearman, UnitDefinition? Cavalry);
+
+    private static readonly TribeSyntheticUnits[] TribeSynthLookup = BuildTribeSynthLookup();
+
+    private static TribeSyntheticUnits[] BuildTribeSynthLookup()
+    {
+        var values = Enum.GetValues<TribeType>();
+        var maxIdx = 0;
+        for (var i = 0; i < values.Length; i++)
+            if ((int)values[i] > maxIdx) maxIdx = (int)values[i];
+
+        var table = new TribeSyntheticUnits[maxIdx + 1];
+        for (var i = 0; i < values.Length; i++)
+        {
+            var tribe = values[i];
+            var prefix = tribe.ToString().ToLowerInvariant();
+            GameCatalog.Units.TryGetValue($"{prefix}-infantry", out var inf);
+            GameCatalog.Units.TryGetValue($"{prefix}-spearman", out var spear);
+            var cavKey = tribe == TribeType.Persians ? "persians-cavalry" : $"{prefix}-lightcavalry";
+            GameCatalog.Units.TryGetValue(cavKey, out var cav);
+            table[(int)tribe] = new TribeSyntheticUnits(inf, spear, cav);
+        }
+        return table;
+    }
+
+    /// <summary>
+    /// Zero-allocation synthetic force profile for unscouted Fair Fog-of-War estimates
+    /// (avoids per-call Dictionary and string allocations in the hot AI path).
+    /// </summary>
+    public static ForceProfile SynthesizeTribeProfile(TribeType tribe, int totalFighters, double mountedShare, int smithyLevel = 1)
+    {
+        if (totalFighters <= 0) return ForceProfile.Empty;
+        var idx = (int)tribe;
+        if ((uint)idx >= (uint)TribeSynthLookup.Length) return ForceProfile.Empty;
+
+        var units = TribeSynthLookup[idx];
+        var mountedCount = (int)Math.Round(totalFighters * Math.Clamp(mountedShare, 0.0, 0.8));
+        var footCount = Math.Max(0, totalFighters - mountedCount);
+        var spearCount = footCount / 2;
+        var infCount = footCount - spearCount;
+
+        var smithy = SmithyModifier(smithyLevel);
+        var totalAttack = 0.0;
+        var antiInfDef = 0.0;
+        var antiCavDef = 0.0;
+        var attEffDefInf = 0.0;
+        var attEffDefCav = 0.0;
+        var totalHp = 0.0;
+        var mountedFighters = 0;
+        var fighters = 0;
+        var totalUpkeep = 0.0;
+        var minSpeed = double.PositiveInfinity;
+        var rams = 0;
+        var catapults = 0;
+        var governors = 0;
+        var scouts = 0;
+        var wagons = 0;
+
+        if (infCount > 0 && units.Infantry is not null)
+            AccumulateUnit(units.Infantry, infCount, smithy,
+                ref totalAttack, ref antiInfDef, ref antiCavDef,
+                ref attEffDefInf, ref attEffDefCav, ref totalHp,
+                ref mountedFighters, ref fighters, ref totalUpkeep,
+                ref minSpeed, ref rams, ref catapults, ref governors, ref scouts, ref wagons);
+        if (spearCount > 0 && units.Spearman is not null)
+            AccumulateUnit(units.Spearman, spearCount, smithy,
+                ref totalAttack, ref antiInfDef, ref antiCavDef,
+                ref attEffDefInf, ref attEffDefCav, ref totalHp,
+                ref mountedFighters, ref fighters, ref totalUpkeep,
+                ref minSpeed, ref rams, ref catapults, ref governors, ref scouts, ref wagons);
+        if (mountedCount > 0 && units.Cavalry is not null)
+            AccumulateUnit(units.Cavalry, mountedCount, smithy,
+                ref totalAttack, ref antiInfDef, ref antiCavDef,
+                ref attEffDefInf, ref attEffDefCav, ref totalHp,
+                ref mountedFighters, ref fighters, ref totalUpkeep,
+                ref minSpeed, ref rams, ref catapults, ref governors, ref scouts, ref wagons);
+
+        return FinalizeProfile(
+            totalAttack, antiInfDef, antiCavDef, attEffDefInf, attEffDefCav, totalHp,
+            mountedFighters, fighters, totalUpkeep, minSpeed, smithy,
+            rams, catapults, governors, scouts, wagons);
+    }
+
     public static double SmithyModifier(int smithyLevel) =>
         1.0 + 0.05 * Math.Max(0, smithyLevel - 1);
 
@@ -335,8 +418,10 @@ internal static class CombatEstimator
         var attMounted = Math.Clamp(attacker.MountedRatio, 0.0, 1.0);
         var defMounted = Math.Clamp(defender.MountedRatio, 0.0, 1.0);
 
+        var defSmithy = Math.Max(1.0, defender.SmithyModifier);
         var avgDefRawArmor =
-            ((1.0 - attMounted) * defender.AntiInfantryDef + attMounted * defender.AntiCavalryDef)
+            ((1.0 - attMounted) * (defender.AntiInfantryDef / defSmithy)
+             + attMounted * (defender.AntiCavalryDef / defSmithy))
             / Math.Max(1, defender.TotalFighters);
         var defMitigation = 50.0 / (50.0 + Math.Max(0.0, avgDefRawArmor));
         var baseAttackerDps = Math.Max(1e-6, attacker.TotalAttack * defMitigation);

@@ -172,7 +172,19 @@ internal sealed class ArmyCommandGate
             return new(Guid.Empty, false, "village_unavailable", "Village cannot dispatch this turn.");
 
         var res = DispatchRawTaskFromVillage(village, task, planned, difficulty);
-        if (!res.Accepted) return res;
+        if (!res.Accepted)
+        {
+            // If step 1 (DispatchArmy) already spawned a field army before step 2 failed,
+            // mark the village & army as handled and recall the orphaned army so it never leaks or triggers double dispatch.
+            if (res.EntityId is { } orphanedArmyId && orphanedArmyId != Guid.Empty)
+            {
+                dispatchedVillages.Add(village.Village.Id);
+                handledArmies.Add(orphanedArmyId);
+                if (!village.Besieged && !village.Ruined)
+                    RawRecallArmy(orphanedArmyId);
+            }
+            return res;
+        }
 
         dispatchedVillages.Add(village.Village.Id);
         if (res.EntityId is { } newArmyId)
@@ -435,7 +447,7 @@ internal sealed class ArmyCommandGate
                     || RawMoveArmy(army.Id, task.Position).Accepted,
 
             MilitaryTaskKind.CaptureOasis or MilitaryTaskKind.BurnOasis when task.TargetId is { } oasisId =>
-                RawOrderOasis(army.Id, oasisId, task.OasisMode).Accepted,
+                RawOrderOasis(army.Id, oasisId, task.OasisMode, task.AfterAttack).Accepted,
 
             MilitaryTaskKind.InterceptConvoy when task.TargetId is { } convoyId =>
                 RawInterceptConvoy(army.Id, convoyId).Accepted,
@@ -480,7 +492,7 @@ internal sealed class ArmyCommandGate
                 RawDispatchArmy(village.Village.Id, planned.Units, task.Position),
 
             MilitaryTaskKind.CaptureOasis or MilitaryTaskKind.BurnOasis when task.TargetId is { } oasisId =>
-                RawDispatchArmy(village.Village.Id, planned.Units, task.Position, destinationId: oasisId, oasisMode: task.OasisMode),
+                RawDispatchArmy(village.Village.Id, planned.Units, task.Position, destinationId: oasisId, oasisMode: task.OasisMode, afterAttack: task.AfterAttack),
 
             MilitaryTaskKind.RaidVillage or MilitaryTaskKind.SiegeVillage when task.TargetId is { } cityId =>
                 RawDispatchArmy(village.Village.Id, planned.Units, task.Position, destinationId: cityId, objective: task.AttackObjective),

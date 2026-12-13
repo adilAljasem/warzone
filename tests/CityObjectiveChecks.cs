@@ -128,6 +128,42 @@ internal static class CityObjectiveChecks
         var harvestedWood=harvest.Cargo!.Value.Wood;collection.Recall(collectorBlocker);
         collection.Until(()=>!collection.View.Convoys.Any(c=>c.Kind==ConvoyKind.Oasis));
         Check(collection.B.Resources.Wood==wood+harvestedWood,"Oasis cargo is delivered after relief without duplication or loss");
+
+        // Conquering a village transfers ONLY that village's attached oases directly to the conqueror (while Raze neutralizes them)
+        {
+            var conq = new Realm();
+            // Give player B a second village (C) so we can verify ONLY conquered village B's oases transfer while C's oasis stays with B!
+            conq.C.ChangeOwner(conq.B.Village.OwnerId, null);
+            var oasesSorted = conq.World.ReadOases.OrderBy(o => LogisticsWorld.Distance(o.Position, conq.B.Village.Position)).ToArray();
+            var bOasis1 = oasesSorted[0];
+            var bOasis2 = oasesSorted[1];
+            var cOasis = oasesSorted[2];
+            bOasis1.OwnerId = conq.B.Village.OwnerId; bOasis1.VillageId = conq.B.Village.Id;
+            bOasis2.OwnerId = conq.B.Village.OwnerId; bOasis2.VillageId = conq.B.Village.Id;
+            cOasis.OwnerId = conq.B.Village.OwnerId; cOasis.VillageId = conq.C.Village.Id;
+            // Station a guard of B on bOasis1 to verify it gets routed home to C after conquest
+            conq.World.Apply(conq.B.Village.OwnerId, new(Guid.NewGuid(), CommandKind.DispatchArmy, conq.B.Village.Id,
+                Formation: new Dictionary<string, int> { ["greeks-infantry"] = 5 }, Wagons: 0, DestinationId: bOasis1.Id, Reinforcement: true), conq.Now, 0);
+            conq.Tick(40);
+            var conqArmy = conq.Send(AttackObjective.Conquest, governor: true, troops: 90);
+            conq.Until(() => conq.B.Village.OwnerId == conq.A.Village.OwnerId, 1600);
+            Check(bOasis1.OwnerId == conq.A.Village.OwnerId && bOasis1.VillageId == conq.B.Village.Id
+                && bOasis2.OwnerId == conq.A.Village.OwnerId && bOasis2.VillageId == conq.B.Village.Id,
+                "Conquering village B transfers B's attached oases directly to conqueror A");
+            Check(cOasis.OwnerId == conq.B.Village.OwnerId == false && cOasis.VillageId == conq.C.Village.Id && cOasis.OwnerId == conq.C.Village.OwnerId,
+                "Oases belonging to the defender's other village C remain with the defender");
+            Check(conq.B.OwnedOases == 2, $"Conquered village immediately retains its 2 oasis bonuses for conqueror (got {conq.B.OwnedOases})");
+
+            // Verify Raze still neutralizes attached oases (since the village is destroyed to ruins)
+            var razeRealm = new Realm();
+            var razeOasis = razeRealm.World.ReadOases[0];
+            razeOasis.OwnerId = razeRealm.B.Village.OwnerId;
+            razeOasis.VillageId = razeRealm.B.Village.Id;
+            razeRealm.Send(AttackObjective.Raze, catapult: true, troops: 90);
+            razeRealm.Until(() => razeRealm.B.Ruined, 2500);
+            Check(razeOasis.OwnerId is null && razeOasis.VillageId is null,
+                "Razing a village to ruins still neutralizes its attached oases");
+        }
         return checks;
     }
 }
