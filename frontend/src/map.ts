@@ -56,7 +56,8 @@ function resourceBadge(resource: string): Container {
   root.addChild(g); return root;
 }
 
-interface MovingNode { root: Container; from: Point; to: Point; dest?: Point; at: number; duration: number; label: Text; kind: "army" | "convoy"; artworkKey?: string; party?: Container; partyY?: number; dust?: Graphics; dustPuffs?: Sprite[]; flags?: Graphics[]; marching?: boolean; battleSide?: -1 | 0 | 1; hitFlashUntil?: number; dustTint?: number; figures?:{sprite:Sprite;y:number}[]; lastSoldiers?: number; lastEscorts?: number; wasFighting?: boolean; }
+interface MovingFigure { sprite: Sprite; x: number; y: number; baseScaleX: number; baseScaleY: number; isHeavy: boolean }
+interface MovingNode { root: Container; from: Point; to: Point; dest?: Point; at: number; duration: number; label: Text; kind: "army" | "convoy"; artworkKey?: string; party?: Container; partyY?: number; dust?: Graphics; dustPuffs?: Sprite[]; flags?: Graphics[]; marching?: boolean; battleSide?: -1 | 0 | 1; hitFlashUntil?: number; dustTint?: number; figures?: MovingFigure[]; lastSoldiers?: number; lastEscorts?: number; wasFighting?: boolean; }
 interface MovingSettlement { id: string; root: Container; plate: Container; wagons: { sprite: Sprite; baseY: number }[]; dust: Graphics; from: Point; to: Point; dest?: Point; at: number; duration: number; moving: boolean; }
 interface LossIndicator { root: Container; caption: Text; at: number; duration: number; startX: number; startY: number; jitterX: number; targetArmyId?: string; }
 export class WorldMap {
@@ -111,6 +112,7 @@ export class WorldMap {
   private terrainSignature = "";
   private lastRegionsRef: BiomeRegion[] | undefined;
   private lastSnapshotAt = 0;
+  private lastFrameAt = 0;
   private lastWorldElapsed = -1;
   private snapshotIntervalMs = 550;
   private scale = 1;
@@ -793,7 +795,9 @@ export class WorldMap {
           const sh = makeContactShadow(sprite.width * 0.62, sprite.width * 0.24, 0.52);
           sh.position.set(point.x + 2, point.y + 1);
           shadowLayer.addChild(sh);
-          sprite.label='army-unit';party.addChild(sprite);node!.figures!.push({sprite,y:point.y});
+          sprite.label='army-unit';party.addChild(sprite);
+          const isHeavy = id.endsWith('-catapult') || id.endsWith('-ram') || id.endsWith('-siegetower');
+          node!.figures!.push({ sprite, x: point.x, y: point.y, baseScaleX: sprite.scale.x, baseScaleY: sprite.scale.y, isHeavy });
         });
         wagonSprites.forEach((wagonId, i) => {
           const supply=unitSprite(wagonId,isArmy?40:55);
@@ -1193,11 +1197,14 @@ export class WorldMap {
   private animate() {
     try {
       const now = performance.now();
+      const dt = this.lastFrameAt > 0 ? Math.min(0.05, Math.max(0.001, (now - this.lastFrameAt) / 1000)) : 0.016;
+      this.lastFrameAt = now;
+      const smoothAlpha = 1 - Math.exp(-dt * 11);
       for (const node of this.moving.values()) {
         if (node.root.destroyed) continue;
         const duration = Math.max(250, node.duration);
         let t = (now - node.at) / duration;
-        if (t > 1) t = 1 + Math.min(0.4, t - 1);
+        if (t > 1) t = 1 + Math.min(0.35, t - 1);
         let nx = node.from.x + (node.to.x - node.from.x) * t;
         let ny = node.from.y + (node.to.y - node.from.y) * t;
         if (t > 1 && node.dest) {
@@ -1215,36 +1222,67 @@ export class WorldMap {
             }
           }
         }
-        node.root.position.set(nx, ny);
+        const jumpDist = Math.hypot(nx - node.root.x, ny - node.root.y);
+        if (jumpDist > 180 || jumpDist < 0.05) {
+          node.root.position.set(nx, ny);
+        } else {
+          node.root.position.set(
+            node.root.x + (nx - node.root.x) * smoothAlpha,
+            node.root.y + (ny - node.root.y) * smoothAlpha
+          );
+        }
         const animateMotion = !this.reduced && !document.hidden;
         const fighting = (node.battleSide ?? 0) !== 0;
         const flashActive = animateMotion && (node.hitFlashUntil ?? 0) > now;
-        node.figures?.forEach(({ sprite, y }, i) => {
+        node.figures?.forEach((fig, i) => {
+          const { sprite, x, y, baseScaleX, baseScaleY, isHeavy } = fig;
           if (sprite.destroyed) return;
           if (node.marching && animateMotion) {
-            const stride = now / 105 + i * 1.65;
-            sprite.y = y - Math.abs(Math.sin(stride)) * 2.4;
-            sprite.rotation = Math.sin(stride) * 0.055;
+            // Calm, smooth marching cadence with subtle weight transfer — no pogo-bouncing or cardboard rocking.
+            const stride = now / 245 + i * 0.85;
+            const step = 0.5 - 0.5 * Math.cos(stride * 2);
+            sprite.x = x;
+            sprite.y = y - step * (isHeavy ? 0.45 : 1.45);
+            sprite.rotation = 0;
+            const stretch = isHeavy ? 0.01 : 0.028;
+            sprite.scale.set(
+              baseScaleX * (1 - (step - 0.5) * stretch * 0.7),
+              baseScaleY * (1 + (step - 0.5) * stretch)
+            );
           } else if (fighting && animateMotion) {
-            const thrust = Math.max(0, Math.sin(now / 155 + i * 0.7));
-            sprite.y = y - thrust * 1.6;
-            sprite.rotation = thrust * 0.085;
+            // Staggered forward melee step (golden-ratio phase so soldiers strike naturally, not in lockstep).
+            const phase = (now / 540 + i * 0.6180339) % 1;
+            const strike = phase < 0.42 ? Math.sin((phase / 0.42) * Math.PI) : 0;
+            if (isHeavy) {
+              sprite.x = x - strike * 1.3;
+              sprite.y = y;
+              sprite.scale.set(baseScaleX * (1 - strike * 0.02), baseScaleY * (1 + strike * 0.02));
+            } else {
+              sprite.x = x + strike * 2.8;
+              sprite.y = y - strike * 0.6;
+              sprite.scale.set(baseScaleX * (1 + strike * 0.025), baseScaleY * (1 - strike * 0.018));
+            }
+            sprite.rotation = 0;
           } else {
+            // Calm, grounded idle breathing
+            const breath = animateMotion && !isHeavy ? Math.sin(now / 1250 + i * 0.75) * 0.012 : 0;
+            sprite.x = x;
             sprite.y = y;
             sprite.rotation = 0;
+            sprite.scale.set(baseScaleX * (1 - breath * 0.5), baseScaleY * (1 + breath));
           }
           sprite.tint = flashActive ? 0xffd2be : 0xffffff;
         });
         if (node.party && !node.party.destroyed) {
-          const lunge = fighting && animateMotion ? Math.pow(Math.max(0, Math.sin(now / 260)), 3) * 5.2 * (node.battleSide === -1 ? 1 : -1) : 0;
-          node.party.x = lunge;
-          node.party.y = (node.partyY ?? 0) + (animateMotion ? (node.marching ? Math.sin(now / 105) * 1.0 : Math.sin(now / 950) * .35) : 0);
+          // Keep the formation container grounded so shadows and banner poles never hop off the earth.
+          node.party.x = 0;
+          node.party.y = node.partyY ?? 0;
         }
         if (animateMotion) {
           node.flags?.forEach((flag, i) => {
             if (!flag.destroyed) {
-              flag.scale.x = .94 + Math.sin(now / 420 + i * .75) * .07;
-              flag.skew.y = Math.sin(now / 360 + i * .9) * .06;
+              flag.scale.x = .95 + Math.sin(now / 520 + i * .75) * .05;
+              flag.skew.y = Math.sin(now / 460 + i * .9) * .04;
             }
           });
         }
@@ -1255,13 +1293,13 @@ export class WorldMap {
           node.dustPuffs.forEach((puff, i) => {
             if (puff.destroyed) return;
             if (node.marching && animateMotion) {
-              const phase = (now / 950 + i / node.dustPuffs!.length) % 1;
+              const phase = (now / 1150 + i / node.dustPuffs!.length) % 1;
               puff.visible = true;
               puff.tint = tint;
-              puff.position.set(-dir * (6 + phase * 26), 6 + (i % 2 === 0 ? -2 : 3) - phase * 6);
-              const sc = 0.22 + phase * 0.42;
+              puff.position.set(-dir * (8 + phase * 24), 7 + (i % 2 === 0 ? -2 : 3) - phase * 4);
+              const sc = 0.20 + phase * 0.36;
               puff.scale.set(sc * 1.25, sc * 0.85);
-              puff.alpha = Math.sin(phase * Math.PI) * 0.42;
+              puff.alpha = Math.sin(phase * Math.PI) * 0.34;
             } else {
               puff.visible = false;
             }
