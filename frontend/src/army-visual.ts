@@ -3,6 +3,102 @@ export function armyFigureCount(soldiers: number): number {
     return soldiers > 0 ? Math.ceil(soldiers / 10) : 0;
 }
 
+// Each army flies 1 banner plus 1 additional banner per 250 soldiers (capped at 12 per army).
+export function armyFlagCount(soldiers: number): number {
+    return Math.min(12, 1 + Math.floor(Math.max(0, soldiers) / 250));
+}
+
+export interface CombinedArmyMember {
+    id: string;
+    ownerId: string;
+    tribe: string;
+    color: number;
+    soldiers: number;
+    wagons: number;
+    escorts?: number;
+    isConvoy?: boolean;
+    formation: Record<string, number> | null;
+    mapFigures?: Record<string, number> | null;
+}
+
+export interface CombinedBattleSide {
+    figures: string[];
+    wagons: string[];
+    escorts: string[];
+    flagColors: number[];
+    totalSoldiers: number;
+    totalWagons: number;
+    totalEscorts: number;
+    memberCount: number;
+}
+
+/**
+ * Merges all armies/convoys fighting on the same side of an active battle or siege into one
+ * unified visual formation: preserves the exact unit figures of every reinforcing force and
+ * combines every army's exact banner count in each army's own flag color.
+ */
+export function combineBattleSide(members: CombinedArmyMember[], maxFlags = 18): CombinedBattleSide {
+    const figures: string[] = [];
+    const wagons: string[] = [];
+    const escorts: string[] = [];
+    let totalSoldiers = 0;
+    let totalWagons = 0;
+    let totalEscorts = 0;
+
+    const perMemberFlags: { color: number; count: number }[] = [];
+
+    for (const member of members) {
+        const tribe = (member.tribe || 'Romans').toLowerCase();
+        if (!member.isConvoy) {
+            totalSoldiers += Math.max(0, member.soldiers);
+            figures.push(...armyFigures(member.soldiers, tribe, member.formation, member.mapFigures));
+        } else {
+            const eCount = Math.max(0, member.escorts ?? 0);
+            totalEscorts += eCount;
+            const escortFigs = armyFigureCount(eCount);
+            for (let i = 0; i < escortFigs; i++) escorts.push(`${tribe}-infantry`);
+        }
+
+        const wCount = Math.max(0, member.wagons);
+        totalWagons += wCount;
+        const wagonFigs = armyFigureCount(wCount);
+        for (let i = 0; i < wagonFigs; i++) wagons.push(`${tribe}-wagon`);
+
+        perMemberFlags.push({
+            color: member.color,
+            count: member.isConvoy ? 1 : armyFlagCount(member.soldiers),
+        });
+    }
+
+    // Round-robin across participating armies so the lead army takes the primary corner slot and
+    // every reinforcing army's color flag is prominently represented across the expanded formation.
+    const cap = Math.max(perMemberFlags.length, maxFlags);
+    const flagColors: number[] = [];
+    const remaining = perMemberFlags.map(entry => ({ ...entry }));
+    while (flagColors.length < cap) {
+        let added = false;
+        for (const entry of remaining) {
+            if (entry.count > 0 && flagColors.length < cap) {
+                flagColors.push(entry.color);
+                entry.count--;
+                added = true;
+            }
+        }
+        if (!added) break;
+    }
+
+    return {
+        figures,
+        wagons,
+        escorts,
+        flagColors,
+        totalSoldiers,
+        totalWagons,
+        totalEscorts,
+        memberCount: members.length,
+    };
+}
+
 export function armyFigures(soldiers:number, tribe:string, formation:Record<string,number>|null, mapFigures?:Record<string,number>|null):string[] {
     if(soldiers<=0)return [];
     const useMap = !!mapFigures && Object.keys(mapFigures).length > 0;

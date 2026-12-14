@@ -1,5 +1,6 @@
 import { Container, Graphics, Sprite } from 'pixi.js';
 import { buildingSprite, terrainSprite } from './art';
+import { groundBlendTexture, makeContactShadow, warmGlowTexture } from './visual-fx';
 
 export const settlementStage = (level: number) => level >= 12 ? 'City' : level >= 6 ? 'Town' : 'Village';
 
@@ -39,19 +40,32 @@ export function settlementArt(tribe: string, level: number, own: boolean) {
   const baseRadius = stage === 'Village' ? 45 : stage === 'Town' ? 58 : 71;
   const radius = baseRadius + milestones.length * 4;
 
-  root.addChild(
-    new Graphics()
-      .ellipse(0, 7, radius + 10, radius * .46).fill({ color: 0x99895e, alpha: .12 })
-      .ellipse(0, 9, radius, radius * .42).stroke({ color: own ? 0xe5d292 : 0xb8ae88, width: 1.5, alpha: own ? .65 : .12 })
-  );
+  // Soft tribe-themed feathered ground pad blends the settlement seamlessly into the terrain.
+  const tribeKey = (['Romans', 'Germans', 'Greeks', 'Mongols', 'Persians'].includes(tribe) ? tribe : 'Romans') as
+    'Romans' | 'Germans' | 'Greeks' | 'Mongols' | 'Persians';
+  const groundPad = new Sprite(groundBlendTexture(tribeKey));
+  groundPad.anchor.set(0.5);
+  groundPad.position.set(0, 7);
+  groundPad.width = (radius + 26) * 2;
+  groundPad.height = (radius + 26) * 0.96;
+  groundPad.alpha = 0.85;
+  root.addChild(groundPad);
 
-  const pieces: { sprite: Sprite; y: number }[] = [];
-  const push = (sprite: Sprite) => pieces.push({ sprite, y: sprite.y });
+  // Warm ambient ground ring & subtle inner courtyard path lines.
+  const plaza = new Graphics()
+    .ellipse(0, 9, radius + 3, radius * .44).stroke({ color: own ? 0xf2dc94 : 0xc6bc96, width: own ? 1.8 : 1.1, alpha: own ? .72 : .18 });
+  if (stage !== 'Village') {
+    plaza.ellipse(0, 6, radius * 0.52, radius * 0.23).fill({ color: 0xe6d6ad, alpha: 0.14 });
+  }
+  root.addChild(plaza);
+
+  const pieces: { sprite: Sprite; y: number; width: number; building?: string }[] = [];
+  const push = (sprite: Sprite, building?: string) => pieces.push({ sprite, y: sprite.y, width: sprite.width, building });
 
   for (const slot of milestones) {
     const sprite = buildingSprite(slot.building, tribe, slot.width);
     sprite.position.set(slot.x, slot.y);
-    push(sprite);
+    push(sprite, slot.building);
   }
 
   if (stage === 'Village') {
@@ -62,7 +76,7 @@ export function settlementArt(tribe: string, level: number, own: boolean) {
   } else {
     const hall = buildingSprite('MainHall', tribe, stage === 'Town' ? 100 : 123);
     hall.position.set(0, -3);
-    push(hall);
+    push(hall, 'MainHall');
     push(cottage(tribe, -44, 15, .75));
     push(cottage(tribe, 44, 12, .72));
     if (stage === 'City') {
@@ -70,13 +84,33 @@ export function settlementArt(tribe: string, level: number, own: boolean) {
       push(cottage(tribe, 45, -19, .65));
       const wall = buildingSprite('Wall', tribe, 99);
       wall.position.set(1, 34);
-      push(wall);
+      push(wall, 'Wall');
     } else {
       push(terrainSprite(6, 43, 41, 28));
     }
   }
 
   pieces.sort((a, b) => a.y - b.y);
-  for (const piece of pieces) root.addChild(piece.sprite);
+  // Render unified cast contact shadows beneath every building first so buildings sit firmly on the earth.
+  const shadows = new Container();
+  for (const piece of pieces) {
+    const shadow = makeContactShadow(piece.width * 0.96, piece.width * 0.36, 0.44);
+    shadow.position.set(piece.sprite.x + piece.width * 0.06, piece.sprite.y + 1);
+    shadows.addChild(shadow);
+  }
+  root.addChild(shadows);
+
+  for (const piece of pieces) {
+    root.addChild(piece.sprite);
+    if (piece.building === 'Smithy') {
+      const forgeGlow = new Sprite(warmGlowTexture());
+      forgeGlow.anchor.set(0.5);
+      forgeGlow.position.set(piece.sprite.x - 2, piece.sprite.y - 10);
+      forgeGlow.width = 40;
+      forgeGlow.height = 30;
+      forgeGlow.alpha = 0.45;
+      root.addChild(forgeGlow);
+    }
+  }
   return root;
 }

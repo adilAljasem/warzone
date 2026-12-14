@@ -4,7 +4,7 @@ import ts from '../frontend/node_modules/typescript/lib/typescript.js';
 
 const source=await readFile(new URL('../frontend/src/army-visual.ts',import.meta.url),'utf8');
 const js=ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ES2022}}).outputText;
-const {armyFigureCount,armyFigures,armyFigureLayout,armyFlagSlots,isDemolishing,isSmoking}=await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+const {armyFigureCount,armyFigures,armyFigureLayout,armyFlagCount,armyFlagSlots,combineBattleSide,isDemolishing,isSmoking}=await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
 
 assert.deepEqual([0,1,4,9,10,11,20,25,100,400,1024,100000].map(armyFigureCount),[0,1,1,1,1,2,2,3,10,40,103,10000]);
 for(let count=1;count<=2000;count++){
@@ -48,4 +48,29 @@ const {settlementMilestoneBuildings}=await import(`data:text/javascript;base64,$
 for(let level=1;level<=30;level++){
     assert.equal(settlementMilestoneBuildings(level).length,Math.floor(level/5),`Main Hall level ${level} adds one exterior building every 5 levels`);
 }
-console.log('Passed map visual rules: one figure per ten of each role, partial groups, uncapped balanced layouts, casualties, public figures, distributed flags, 5-level village milestones and demolition/smoke lifecycle.');
+
+// Multi-army battle side merging: exact figure addition & per-army multi-color flag combination
+assert.deepEqual([10,249,250,500,3000].map(armyFlagCount),[1,1,2,3,12]);
+const mergedSide = combineBattleSide([
+    { id: 'a1', ownerId: 'p1', tribe: 'Romans', color: 0xe11d48, soldiers: 120, wagons: 10, formation: { 'romans-infantry': 100, 'romans-archer': 20 } },
+    { id: 'a2', ownerId: 'p2', tribe: 'Persians', color: 0x2563eb, soldiers: 300, wagons: 20, formation: { 'persians-cavalry': 300 } },
+    { id: 'a3', ownerId: 'p3', tribe: 'Germans', color: 0x10b981, soldiers: 55, wagons: 0, formation: { 'germans-swordsman': 55 } },
+]);
+assert.equal(mergedSide.figures.length, 10 + 2 + 30 + 6, 'Combined battle side contains exact sum of figures from every participating army');
+assert.equal(mergedSide.figures.filter(f => f === 'persians-cavalry').length, 30, 'Reinforcing Persian units retain their exact sprite role');
+assert.equal(mergedSide.figures.filter(f => f === 'germans-swordsman').length, 6, 'Reinforcing German units retain their exact sprite role');
+assert.equal(mergedSide.wagons.length, 1 + 2, 'Combined wagons equal exact sum of each army wagon figures');
+assert.deepEqual(mergedSide.flagColors, [0xe11d48, 0x2563eb, 0x10b981, 0x2563eb], 'Combined flags preserve exact count per army in round-robin color order');
+assert.equal(mergedSide.totalSoldiers, 475);
+assert.equal(mergedSide.memberCount, 3);
+
+const convoyPlusRelief = combineBattleSide([
+    { id: 'c1', ownerId: 'p1', tribe: 'Greeks', color: 0xfacc15, soldiers: 0, wagons: 15, escorts: 25, isConvoy: true, formation: null },
+    { id: 'a4', ownerId: 'p2', tribe: 'Mongols', color: 0x9333ea, soldiers: 40, wagons: 0, formation: { 'mongols-lightcavalry': 40 } },
+]);
+assert.equal(convoyPlusRelief.escorts.length, 3, 'Ambushed convoy escorts are preserved');
+assert.equal(convoyPlusRelief.wagons.length, 2, 'Ambushed convoy wagons are preserved');
+assert.equal(convoyPlusRelief.figures.length, 4, 'Relief army figures join the ambushed convoy side');
+assert.deepEqual(convoyPlusRelief.flagColors, [0xfacc15, 0x9333ea], 'Both convoy and relief army flags appear');
+
+console.log('Passed map visual rules: one figure per ten of each role, partial groups, uncapped balanced layouts, casualties, public figures, distributed flags, merged battle-side reinforcements, 5-level village milestones and demolition/smoke lifecycle.');

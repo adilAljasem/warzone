@@ -1,4 +1,4 @@
-import { armyFigureCount, armyFigures, armyFigureLayout, armyFlagSlots, isDemolishing, isSmoking } from './army-visual';
+import { armyFigureCount, armyFigures, armyFigureLayout, armyFlagCount, armyFlagSlots, combineBattleSide, isDemolishing, isSmoking, type CombinedArmyMember } from './army-visual';
 import { BattleClash } from './battle-clash';
 import { combatAudibility, type CombatSound } from './audio-events';
 import { VillageFire, VillageSmoke } from './village-fire';
@@ -9,9 +9,10 @@ import { settlementArt, settlementStage } from "./settlements";
 import { t, currentLanguage } from "./locale";
 import type { Muster, Report, Cargo } from "./intelligence";
 import type { MarketOffer } from "./market";
-import { Application, Container, Graphics, Sprite, Text } from "pixi.js";
+import { Application, ColorMatrixFilter, Container, Graphics, Sprite, Text } from "pixi.js";
 import { loadUnitArt, unitSprite } from './unit-art';
 import { loadArt, oasisSprite } from "./art";
+import { biomeDustColor, buildAtmosphereOverlay, dustPuffTexture, groundBlendTexture, makeContactShadow, oasisBiomeTint, warmGlowTexture } from './visual-fx';
 
 export interface Point { x: number; y: number }
 export interface MapPlayer { tribe?: string; id: string; name: string; villageId: string | null; position: Point | null; level: number | null; ruined?: boolean; flagColor?: string; isBot?: boolean; team?: number; spawnSlot?: number | null; effectiveSpawnSlot?: number | null; relocateTarget?: Point | null; aiStance?: string | null }
@@ -55,7 +56,7 @@ function resourceBadge(resource: string): Container {
   root.addChild(g); return root;
 }
 
-interface MovingNode { root: Container; from: Point; to: Point; dest?: Point; at: number; duration: number; label: Text; kind: "army" | "convoy"; artworkKey?: string; party?: Container; partyY?: number; dust?: Graphics; flags?: Graphics[]; marching?: boolean; figures?:{sprite:Sprite;y:number}[]; lastSoldiers?: number; lastEscorts?: number; wasFighting?: boolean; }
+interface MovingNode { root: Container; from: Point; to: Point; dest?: Point; at: number; duration: number; label: Text; kind: "army" | "convoy"; artworkKey?: string; party?: Container; partyY?: number; dust?: Graphics; dustPuffs?: Sprite[]; flags?: Graphics[]; marching?: boolean; battleSide?: -1 | 0 | 1; hitFlashUntil?: number; dustTint?: number; figures?:{sprite:Sprite;y:number}[]; lastSoldiers?: number; lastEscorts?: number; wasFighting?: boolean; }
 interface MovingSettlement { id: string; root: Container; plate: Container; wagons: { sprite: Sprite; baseY: number }[]; dust: Graphics; from: Point; to: Point; dest?: Point; at: number; duration: number; moving: boolean; }
 interface LossIndicator { root: Container; caption: Text; at: number; duration: number; startX: number; startY: number; jitterX: number; targetArmyId?: string; }
 export class WorldMap {
@@ -80,6 +81,8 @@ export class WorldMap {
   private effects: Container[] = [];
   private selection = new Graphics();
   private sky = new Container();
+  private atmosphere = new Container();
+  private atmosphereSprite: Sprite | null = null;
   private clouds: Container[] = [];
   private flags: Graphics[] = [];
   private ownerColors=new Map<string,number>();
@@ -95,6 +98,8 @@ export class WorldMap {
   private smoke: {sprite:Graphics; origin:Point; phase:number}[]=[];
   private celebrations: {root:Container; at:number; ring:Graphics; caption:Text}[]=[];
   private moving = new Map<string, MovingNode>();
+  private mergedHostByEntityId = new Map<string, string>();
+  private entityStrength = new Map<string, { count: number; wasFighting: boolean }>();
   private movingSettlements = new Map<string, MovingSettlement>();
   private picks: MapSelection[] = [];
   private players: MapPlayer[] = [];
@@ -138,7 +143,8 @@ export class WorldMap {
     this.host.appendChild(this.app.canvas);
     this.app.canvas.setAttribute("aria-label", "Interactive world map. Drag to pan, scroll to zoom, click to select. Arrow keys pan; plus and minus zoom.");
     this.app.canvas.tabIndex = 0;
-    this.app.stage.addChild(this.sky, this.world);
+    this.app.stage.addChild(this.sky, this.world, this.atmosphere);
+    this.atmosphere.eventMode = 'none';
     this.lossLayer.eventMode = 'none';
     this.world.addChild(this.terrain, this.camps, this.paths, this.lobbyRings, this.settlements, this.castleLayer, this.selection, this.units, this.fireLayer, this.warfare, this.nameplates, this.battleLayer, this.lossLayer);
     this.settlements.sortableChildren = true; this.units.sortableChildren=true;
@@ -198,6 +204,12 @@ export class WorldMap {
       cloud.addChild(new Graphics().ellipse(0, 5, 35, 10).circle(-17, 0, 13).circle(3, -5, 18).circle(22, 1, 12).fill({ color: 0xffffff, alpha: .7 }));
       this.sky.addChild(cloud); this.clouds.push(cloud);
     }
+    if (this.atmosphereSprite && !this.atmosphereSprite.destroyed) {
+      this.atmosphereSprite.destroy({ texture: true, textureSource: true });
+    }
+    this.atmosphere.removeChildren();
+    this.atmosphereSprite = buildAtmosphereOverlay(width, height);
+    this.atmosphere.addChild(this.atmosphereSprite);
   }
   refreshLanguage() { this.signature = ""; this.terrainSignature = ""; const view = this.last; if(view)this.update(view.world,view.players,view.viewer,view.lobbyCapacity); }
   zoom(delta: number) {
@@ -227,6 +239,7 @@ export class WorldMap {
     if (this.selected?.kind === "army" && this.selected.ownerId === this.viewer && !this.selectedArmyIds.has(this.selected.id)) {
       this.selected = null;
     }
+    this.updateDetail();
   }
   setTutorialBeacon(target: { id?: string; position?: Point } | null) { this.tutorialBeacon = target; }
   setInteractionHandlers(handlers: { onHover?: (target: MapSelection | null, client: Point | null) => void; onRightClick?: (target: MapSelection, client: Point) => void; onCameraMove?: () => void }) {
@@ -247,9 +260,26 @@ export class WorldMap {
     });
   }
   toggleBoundaries() { this.showBoundaries = !this.showBoundaries; this.landscape?.setBoundaries(this.showBoundaries); return this.showBoundaries; }
+  private resolveMovingNode(id: string | undefined): MovingNode | undefined {
+    if (!id) return undefined;
+    return this.moving.get(id) ?? this.moving.get(this.mergedHostByEntityId.get(id) ?? '');
+  }
+  private isEntityFocused(hostId: string): boolean {
+    if (this.selected?.id === hostId || this.hovered?.id === hostId || this.selectedArmyIds.has(hostId)) return true;
+    for (const [memberId, mappedHost] of this.mergedHostByEntityId) {
+      if (mappedHost !== hostId) continue;
+      if (this.selected?.id === memberId || this.hovered?.id === memberId || this.selectedArmyIds.has(memberId)) return true;
+    }
+    return false;
+  }
   private updateDetail() {
     this.landscape?.setDetail(this.scale);
     this.secondaryLabels.forEach(text => { text.visible = this.isLobby || this.scale >= .55; });
+    for (const [id, node] of this.moving) {
+      if (node.label && !node.label.destroyed) {
+        node.label.visible = this.scale >= 0.44 || this.isEntityFocused(id);
+      }
+    }
     for (const [id, marker] of this.oasisMarkers) {
       const selected = this.selected?.id === id, hovered = this.hovered?.id === id;
       marker.plate.visible = this.scale >= .58 || selected || hovered;
@@ -443,7 +473,7 @@ export class WorldMap {
           root.addChild(s);
           wagons.push({ sprite: s, baseY: pt.y });
         });
-        this.flag(root,color);
+        this.flag(root, color);
         for(let i=0;i<3;i++){
           const puff=new Graphics().circle(0,0,4).fill(0xe5ddbd);puff.alpha=0;
           root.addChild(puff);this.smoke.push({sprite:puff,origin:{x:-12,y:-43},phase:i/3+playerIndex*.17});
@@ -502,24 +532,65 @@ export class WorldMap {
       for (const oasis of world.oases) {
         const root = new Container(); const p = project(oasis.position); root.position.set(p.x, p.y);
         root.zIndex = p.y;
-        const ring = new Graphics(); root.addChild(ring);
-        root.addChild(oasisSprite(oasis.resource??'Wood',137));
         const isBurned = (oasis.burnedRemainingSeconds ?? 0) > 0;
         const isBurning = (oasis.burningProgress ?? 0) > 0;
-        if(oasis.wallLevel>0){
-          const wall=new Graphics();
-          wall.ellipse(0,12,69,30).stroke({color:oasis.wallHealth>0?0x9b8b70:0x655c4a,width:oasis.wallHealth>0?7:3,alpha:.95});
-          if(oasis.wallHealth>0)for(let i=0;i<13;i++){const a=i/13*Math.PI*2;wall.rect(Math.cos(a)*69-4,Math.sin(a)*30+6,8,10).fill(0xc6b89a);}
-          root.addChild(wall);const level=label(''+oasis.wallLevel,11);level.position.set(-61,17);root.addChild(level);
+
+        // Soft feathered biome-adapted ground-blend pad + contact shadow integrate the oasis naturally into any biome.
+        const oasisBiome = world.regions?.length ? biomeAt(world.regions, oasis.position)?.kind : undefined;
+        const blend = new Sprite(groundBlendTexture('oasis'));
+        blend.anchor.set(0.5);
+        blend.position.set(0, 8);
+        blend.width = 186;
+        blend.height = 92;
+        blend.alpha = isBurned ? 0.35 : 0.85;
+        blend.tint = isBurned ? 0x5c4438 : oasisBiomeTint(oasisBiome);
+        root.addChild(blend);
+
+        const shadow = makeContactShadow(146, 64, isBurned ? 0.62 : 0.50);
+        shadow.position.set(6, 10);
+        root.addChild(shadow);
+
+        const ring = new Graphics(); root.addChild(ring);
+        const oasisArtSprite = oasisSprite(oasis.resource ?? 'Wood', 137);
+        // Deterministically mirror half of oases so neighboring same-resource oases feel organic, not stamped clones.
+        const mirrorSeed = Math.abs(Math.round(oasis.position.x * 13 + oasis.position.y * 7)) % 2;
+        if (mirrorSeed === 1) oasisArtSprite.scale.x *= -1;
+        if (isBurned) {
+          const charred = new ColorMatrixFilter();
+          charred.desaturate();
+          charred.brightness(0.46, true);
+          oasisArtSprite.filters = [charred];
+          oasisArtSprite.tint = 0x7b5c50;
+        }
+        root.addChild(oasisArtSprite);
+        if (oasis.wallLevel > 0) {
+          const wall = new Graphics();
+          const intact = oasis.wallHealth > 0;
+          wall.ellipse(2, 15, 71, 32).stroke({ color: 0x221e16, width: intact ? 9 : 4, alpha: .35 });
+          wall.ellipse(0, 12, 69, 30).stroke({ color: intact ? 0x8f8065 : 0x5a5243, width: intact ? 7.5 : 3.2, alpha: .96 });
+          if (intact) {
+            wall.ellipse(0, 11, 69, 30).stroke({ color: 0xddd0b0, width: 1.6, alpha: .65 });
+            for (let i = 0; i < 14; i++) {
+              const a = i / 14 * Math.PI * 2;
+              const bx = Math.cos(a) * 69, by = Math.sin(a) * 30 + 10;
+              wall.roundRect(bx - 4.5, by - 5, 9, 10, 1.5).fill(0xaba084).stroke({ color: 0x453c2e, width: 1 });
+              wall.rect(bx - 3.5, by - 4, 7, 3).fill(0xe4d9ba);
+            }
+          }
+          root.addChild(wall); const level = label('' + oasis.wallLevel, 11); level.position.set(-61, 17); root.addChild(level);
         }
         if (isBurned) {
           const burnedOverlay = new Graphics();
-          burnedOverlay.ellipse(0, 15, 60, 26).fill({ color: 0x1f100c, alpha: 0.75 }).stroke({ color: 0xd94426, width: 2, alpha: 0.85 });
+          burnedOverlay.ellipse(0, 15, 62, 27).stroke({ color: 0xe6532e, width: 2, alpha: 0.72 });
           root.addChild(burnedOverlay);
         }
-        const ripple=new Graphics();ripple.position.set(0,8);root.addChild(ripple);this.oasisRipples.push(ripple);
+        // Position pond shimmer directly over the blue water pool at the front-bottom of oases-v5.png.
+        const ripple = new Graphics(); ripple.position.set(0, 18); root.addChild(ripple);
+        if (!isBurned) this.oasisRipples.push(ripple);
         const badge = resourceBadge(oasis.resource ?? 'Wood'); badge.position.set(48, 14); root.addChild(badge);
-        if(oasis.ownerId && !isBurned)this.flag(root,this.colorFor(oasis.ownerId),18,56);
+        if (oasis.ownerId && !isBurned) {
+          this.flag(root, this.colorFor(oasis.ownerId), 18, 56);
+        }
         const isAr = currentLanguage() === 'ar';
         const localizedName = isAr ? t(oasis.name) : oasis.name;
         const levelTag = oasis.level > 0 ? (isAr ? ` (مستوى ${oasis.level})` : ` (Lvl ${oasis.level})`) : '';
@@ -551,7 +622,9 @@ export class WorldMap {
     for (const oasis of world.oases) this.picks.push({ ...oasis, kind: "oasis" });
     const oasisIds = new Set(world.oases.map(o => o.id));
     const villageIds = new Set((world.warfare?.settlements ?? []).map(s => s.id));
-    const live = new Set<string>(); this.paths.clear(); this.camps.clear();
+    const liveNodes = new Set<string>();
+    const liveEntities = new Set<string>();
+    this.paths.clear(); this.camps.clear();
     for (const city of world.warfare?.settlements ?? []) {
       const ms = this.movingSettlements.get(city.id);
       if (ms && city.relocateTarget) {
@@ -570,13 +643,66 @@ export class WorldMap {
       }
     }
     for(const army of world.armies)if(army.campRadius){const p=project(army.position);drawCamp(this.camps,p.x,p.y,army.campRadius,this.colorFor(army.ownerId));}
+
+    // Collect visible armies & convoys, then group armies fighting on the same side of an active battle/siege
+    // so reinforcements visually merge into one larger formation carrying every army's exact units and flags.
+    const visibleEntities: (ArmyView | ConvoyView)[] = [];
+    const visibleById = new Map<string, ArmyView | ConvoyView>();
     for (const entity of [...world.armies, ...world.convoys]) {
       const isArmy = "soldiers" in entity;
       if (isArmy && entity.order === "Guarding" && entity.defendingSiteId && (oasisIds.has(entity.defendingSiteId) || villageIds.has(entity.defendingSiteId))) continue;
       if (isArmy && entity.ownerId !== viewer && entity.order === "Scouting") continue;
+      visibleEntities.push(entity);
+      visibleById.set(entity.id, entity);
+      liveEntities.add(entity.id);
+    }
+
+    this.mergedHostByEntityId.clear();
+    const mergedGroupByHost = new Map<string, (ArmyView | ConvoyView)[]>();
+    const absorbedIds = new Set<string>();
+    const registerMergedSide = (rawIds: (string | undefined)[]) => {
+      const uniqueIds = [...new Set(rawIds.filter((id): id is string => !!id && visibleById.has(id) && !absorbedIds.has(id) && !mergedGroupByHost.has(id)))];
+      if (uniqueIds.length <= 1) return;
+      const hostId = uniqueIds[0]!;
+      const group = uniqueIds.map(id => visibleById.get(id)!);
+      mergedGroupByHost.set(hostId, group);
+      for (let i = 1; i < uniqueIds.length; i++) {
+        absorbedIds.add(uniqueIds[i]!);
+        this.mergedHostByEntityId.set(uniqueIds[i]!, hostId);
+      }
+    };
+    for (const battle of world.warfare?.battles ?? []) {
+      if (battle.status !== "Active") continue;
+      registerMergedSide(battle.attackerArmyIds?.length ? battle.attackerArmyIds : [battle.attackerId]);
+      registerMergedSide(battle.defenderArmyIds?.length ? battle.defenderArmyIds : [battle.defenderId]);
+    }
+    for (const siege of world.warfare?.sieges ?? []) {
+      if (siege.status !== "Active") continue;
+      registerMergedSide(siege.armyIds?.length ? siege.armyIds : [siege.armyId]);
+    }
+    for (const oSiege of world.oasisSieges ?? []) {
+      registerMergedSide(oSiege.armyIds?.length ? oSiege.armyIds : [oSiege.armyId]);
+    }
+
+    const currentWorld = world;
+    const entityFighting = (entity: ArmyView | ConvoyView): boolean => {
+      const isArmy = "soldiers" in entity;
+      return isArmy ? (
+        entity.order === "Battle" || entity.order === "Sieging" ||
+        (currentWorld.warfare?.battles.some(b => b.status === "Active" && (b.attackerArmyIds?.includes(entity.id) || b.defenderArmyIds?.includes(entity.id) || b.attackerId === entity.id || b.defenderId === entity.id)) ?? false) ||
+        (currentWorld.warfare?.sieges.some(s => s.status === "Active" && (s.armyIds?.includes(entity.id) || s.armyId === entity.id)) ?? false) ||
+        (currentWorld.oasisSieges?.some(s => s.armyIds?.includes(entity.id) || s.armyId === entity.id) ?? false)
+      ) : (entity as ConvoyView).inBattle;
+    };
+
+    for (const entity of visibleEntities) {
+      if (absorbedIds.has(entity.id)) continue;
+      const isArmy = "soldiers" in entity;
+      const group = mergedGroupByHost.get(entity.id);
+      const isMerged = !!group && group.length > 1;
       const kind = isArmy ? "army" : "convoy";
       const color = this.colorFor(entity.ownerId);
-      live.add(entity.id);
+      liveNodes.add(entity.id);
       const position = isArmy ? this.armyLayout.position(entity, world) : this.armyLayout.convoyPosition(entity.id, entity.position, world);
       let node = this.moving.get(entity.id);
       const interpDuration = Math.max(480, Math.min(1250, this.snapshotIntervalMs));
@@ -595,71 +721,154 @@ export class WorldMap {
       } else {
         node.dest = destPoint;
       }
-      const tribe=(isArmy ? entity.tribe : players.find(p=>p.id===entity.ownerId)?.tribe ?? 'Romans').toLowerCase();
-      const formation=isArmy?armyFigures(entity.soldiers,tribe,entity.formation,entity.mapFigures):[];
-      const wagonCount=armyFigureCount(entity.wagons),escortCount=!isArmy?armyFigureCount(entity.escorts):0;
-      const flagCount=isArmy?Math.min(12,1+Math.floor(Math.max(0,entity.soldiers)/250)):1;
-      const artworkKey=formation.join(',')+`|${tribe}|${wagonCount}|${escortCount}|${color}|${isArmy&&entity.campRadius?'camp':''}|f${flagCount}`;
+
+      let formation: string[];
+      let wagonSprites: string[];
+      let escortSprites: string[];
+      let flagColors: number[];
+      let totalSoldiers = isArmy ? entity.soldiers : 0;
+      let totalWagons = entity.wagons;
+      let totalEscorts = !isArmy ? entity.escorts : 0;
+
+      if (isMerged && group) {
+        const members: CombinedArmyMember[] = group.map(member => {
+          const mIsArmy = "soldiers" in member;
+          const mTribe = (mIsArmy ? member.tribe : players.find(p => p.id === member.ownerId)?.tribe ?? 'Romans').toLowerCase();
+          return {
+            id: member.id,
+            ownerId: member.ownerId,
+            tribe: mTribe,
+            color: this.colorFor(member.ownerId),
+            soldiers: mIsArmy ? member.soldiers : 0,
+            wagons: member.wagons,
+            escorts: !mIsArmy ? member.escorts : 0,
+            isConvoy: !mIsArmy,
+            formation: mIsArmy ? member.formation : null,
+            mapFigures: mIsArmy ? member.mapFigures : null,
+          };
+        });
+        const combined = combineBattleSide(members);
+        formation = combined.figures;
+        wagonSprites = combined.wagons;
+        escortSprites = combined.escorts;
+        flagColors = combined.flagColors;
+        totalSoldiers = combined.totalSoldiers;
+        totalWagons = combined.totalWagons;
+        totalEscorts = combined.totalEscorts;
+      } else {
+        const tribe = (isArmy ? entity.tribe : players.find(p => p.id === entity.ownerId)?.tribe ?? 'Romans').toLowerCase();
+        formation = isArmy ? armyFigures(entity.soldiers, tribe, entity.formation, entity.mapFigures) : [];
+        const wagonCount = armyFigureCount(entity.wagons);
+        const escortCount = !isArmy ? armyFigureCount(entity.escorts) : 0;
+        wagonSprites = Array(wagonCount).fill(`${tribe}-wagon`);
+        escortSprites = Array(escortCount).fill(`${tribe}-infantry`);
+        const flagCount = isArmy ? armyFlagCount(entity.soldiers) : 1;
+        flagColors = Array(flagCount).fill(color);
+      }
+
+      const artworkKey = formation.join(',') + `|w:${wagonSprites.join(',')}|e:${escortSprites.join(',')}|f:${flagColors.join(',')}|${isArmy && entity.campRadius && !isMerged ? 'camp' : ''}`;
       if (node.artworkKey !== artworkKey) {
         node.artworkKey=artworkKey;
         node.root.removeChildren().forEach(child=>{if(child!==node!.label)child.destroy(WorldMap.DESTROY_OPTS);});
         const party=new Container(),dust=new Graphics(),layout=armyFigureLayout(formation.length);
+        const dustLayer = new Container();
+        const dustPuffs: Sprite[] = [];
+        for (let d = 0; d < 4; d++) {
+          const puff = new Sprite(dustPuffTexture());
+          puff.anchor.set(0.5);
+          puff.alpha = 0;
+          dustLayer.addChild(puff);
+          dustPuffs.push(puff);
+        }
         node.figures=[];
-        const wagonLayout=armyFigureLayout(wagonCount);
-        const flagSlots=armyFlagSlots(flagCount,layout.points,layout.rows,layout.columns,wagonLayout.columns);
-        party.addChild(new Graphics().ellipse(0,5-Math.max(0,layout.rows-1)*8,Math.max(26,layout.columns*13),12+layout.rows*7).fill({color,alpha:.12}));
+        const wagonLayout=armyFigureLayout(wagonSprites.length);
+        const flagSlots=armyFlagSlots(flagColors.length,layout.points,layout.rows,layout.columns,wagonLayout.columns);
+        const shadowLayer = new Container();
+        party.addChild(shadowLayer);
         // Camped troops stand in the middle of the perimeter rather than above its centre point.
-        node.partyY=isArmy&&entity.campRadius?Math.max(0,layout.rows-1)*8.5+16:0;
+        node.partyY=isArmy&&entity.campRadius&&!isMerged?Math.max(0,layout.rows-1)*8.5+16:0;
         for(const slot of flagSlots)this.unitFlagShaft(party,slot.top,slot.base,slot.x);
         formation.forEach((id,index)=>{
           const point=layout.points[index]!,sprite=unitSprite(id,layout.width);sprite.position.set(point.x,point.y);
+          const sh = makeContactShadow(sprite.width * 0.62, sprite.width * 0.24, 0.52);
+          sh.position.set(point.x + 2, point.y + 1);
+          shadowLayer.addChild(sh);
           sprite.label='army-unit';party.addChild(sprite);node!.figures!.push({sprite,y:point.y});
         });
-        for(let i=0;i<wagonCount;i++){
-          const supply=unitSprite(`${tribe}-wagon`,isArmy?40:55);
+        wagonSprites.forEach((wagonId, i) => {
+          const supply=unitSprite(wagonId,isArmy?40:55);
           const point=wagonLayout.points[i]!;
-          supply.position.set(point.x,point.y+Math.max(0,wagonLayout.rows-1)*17+(formation.length?22:0));supply.label='army-wagon';party.addChild(supply);
-        }
-        for(let i=0;i<escortCount;i++){const escort=unitSprite(`${tribe}-infantry`,36);escort.position.set((i-(escortCount-1)/2)*22,18);party.addChild(escort);}
-        node.flags=flagSlots.map(slot=>this.unitFlagPennant(party,color,slot.top,slot.x));
-        node.party=party;node.dust=dust;node.label.y=(formation.length&&wagonCount?42:27)+Math.max(0,wagonLayout.rows-1)*17+node.partyY;node.root.addChild(dust,party,node.label);
+          const wy = point.y+Math.max(0,wagonLayout.rows-1)*17+(formation.length?22:0);
+          supply.position.set(point.x,wy);supply.label='army-wagon';
+          const sh = makeContactShadow(supply.width * 0.72, supply.width * 0.28, 0.48);
+          sh.position.set(point.x + 2, wy + 1);
+          shadowLayer.addChild(sh);
+          party.addChild(supply);
+        });
+        escortSprites.forEach((escortId, i) => {
+          const ex = (i-(escortSprites.length-1)/2)*22;
+          const escort=unitSprite(escortId,36);escort.position.set(ex,18);
+          const sh = makeContactShadow(22, 9, 0.48);
+          sh.position.set(ex + 1.5, 19);
+          shadowLayer.addChild(sh);
+          party.addChild(escort);
+        });
+        node.flags=flagSlots.map((slot, i)=>this.unitFlagPennant(party, flagColors[i] ?? color, slot.top, slot.x));
+        node.party=party;node.dust=dust;node.dustPuffs=dustPuffs;node.label.y=(formation.length&&wagonSprites.length?42:27)+Math.max(0,wagonLayout.rows-1)*17+node.partyY;node.root.addChild(dustLayer,dust,party,node.label);
       }
       node.root.zIndex = position.y;
       const battleSide = this.armyLayout.activeBattleSide(entity.id, world);
+      node.battleSide = battleSide;
+      const biomeKind = world.regions?.length ? biomeAt(world.regions, entity.position)?.kind : undefined;
+      node.dustTint = biomeDustColor(biomeKind);
       node.marching = battleSide === 0 && Math.hypot(entity.position.x - entity.destination.x, entity.position.y - entity.destination.y) > 4;
       if (node.party) {
         if (battleSide !== 0) node.party.scale.x = battleSide === -1 ? 1 : -1;
         else if (node.marching) node.party.scale.x = entity.destination.x < entity.position.x ? -1 : 1;
       }
-      const ownerName = players.find(p => p.id === entity.ownerId)?.name ?? t("Settlement");
-      const baseStatus = t(isArmy ? entity.order === "Camping" ? "Establishing camp" : entity.campRadius ? "Camped" : entity.order === "Guarding" ? "Guarding" : entity.order === "Reinforcing" ? "Reinforcing" : entity.order === "Merging" ? "Merging" : `${entity.soldiers + entity.wagons} units` : entity.inBattle ? "AMBUSH" : entity.returning ? "Returning" : entity.kind === "Oasis" ? "Oasis collection" : entity.kind === "Trade" ? "Trade" : entity.kind === "Shipment" ? "Resource shipment" : "Supply");
-      const statusText = isArmy && entity.aiMission ? `${baseStatus} [${entity.aiMission}]` : baseStatus;
-      node.label.text = isArmy ? (entity.ownerId === viewer ? statusText : `${ownerName.slice(0, 12)} · ${statusText}`) : `${ownerName.slice(0, 12)} · ${statusText}`;
-      const isFighting = isArmy ? (
-        entity.order === "Battle" || entity.order === "Sieging" ||
-        (world.warfare?.battles.some(b => b.status === "Active" && (b.attackerArmyIds?.includes(entity.id) || b.defenderArmyIds?.includes(entity.id) || b.attackerId === entity.id || b.defenderId === entity.id)) ?? false) ||
-        (world.warfare?.sieges.some(s => s.status === "Active" && (s.armyIds?.includes(entity.id) || s.armyId === entity.id)) ?? false) ||
-        (world.oasisSieges?.some(s => s.armyIds?.includes(entity.id) || s.armyId === entity.id) ?? false)
-      ) : (entity as ConvoyView).inBattle;
 
-      if (isArmy && node.lastSoldiers !== undefined) {
-        const diff = node.lastSoldiers - entity.soldiers;
-        if (diff > 0 && (isFighting || node.wasFighting)) {
-          this.showLoss(entity.id, position, diff);
-        }
-      } else if (!isArmy && node.lastEscorts !== undefined) {
-        const diff = node.lastEscorts - entity.escorts;
-        if (diff > 0 && (isFighting || node.wasFighting)) {
-          this.showLoss(entity.id, position, diff);
-        }
-      }
-      if (isArmy) {
-        node.lastSoldiers = entity.soldiers;
+      const ownerName = players.find(p => p.id === entity.ownerId)?.name ?? t("Settlement");
+      if (isMerged && group) {
+        const isAr = currentLanguage() === 'ar';
+        const totalAll = totalSoldiers + totalWagons + totalEscorts;
+        const unitStr = isAr ? `${totalAll} وحدة` : `${totalAll} units`;
+        const armiesTag = isAr ? `${group.length} جيوش` : `${group.length} armies`;
+        const viewerIncluded = group.some(m => m.ownerId === viewer);
+        node.label.text = viewerIncluded
+          ? `${unitStr} · ${armiesTag}`
+          : `${ownerName.slice(0, 12)} +${group.length - 1} · ${unitStr}`;
       } else {
-        node.lastEscorts = entity.escorts;
+        const baseStatus = t(isArmy ? entity.order === "Camping" ? "Establishing camp" : entity.campRadius ? "Camped" : entity.order === "Guarding" ? "Guarding" : entity.order === "Reinforcing" ? "Reinforcing" : entity.order === "Merging" ? "Merging" : `${entity.soldiers + entity.wagons} units` : entity.inBattle ? "AMBUSH" : entity.returning ? "Returning" : entity.kind === "Oasis" ? "Oasis collection" : entity.kind === "Trade" ? "Trade" : entity.kind === "Shipment" ? "Resource shipment" : "Supply");
+        const statusText = isArmy && entity.aiMission ? `${baseStatus} [${entity.aiMission}]` : baseStatus;
+        node.label.text = isArmy ? (entity.ownerId === viewer ? statusText : `${ownerName.slice(0, 12)} · ${statusText}`) : `${ownerName.slice(0, 12)} · ${statusText}`;
       }
-      node.wasFighting = isFighting;
-      this.picks.push({ id: entity.id, kind, name: isArmy ? "Expedition" : "Supply convoy", position: entity.position, ownerId: entity.ownerId });
+
+      // Track casualties across every member in this formation (single or merged battle side)
+      const trackedMembers = group ?? [entity];
+      let combinedLoss = 0;
+      let anyFighting = false;
+      for (const member of trackedMembers) {
+        const mIsArmy = "soldiers" in member;
+        const curCount = mIsArmy ? member.soldiers : member.escorts;
+        const mFighting = entityFighting(member);
+        if (mFighting) anyFighting = true;
+        const prev = this.entityStrength.get(member.id);
+        if (prev !== undefined) {
+          const diff = prev.count - curCount;
+          if (diff > 0 && (mFighting || prev.wasFighting)) combinedLoss += diff;
+        }
+        this.entityStrength.set(member.id, { count: curCount, wasFighting: mFighting });
+      }
+      if (combinedLoss > 0) {
+        this.showLoss(entity.id, position, combinedLoss);
+      }
+      if (isArmy) node.lastSoldiers = totalSoldiers;
+      else node.lastEscorts = totalEscorts;
+      node.wasFighting = anyFighting;
+
+      const pickTarget = (isMerged && group ? group.find(m => m.ownerId === viewer) ?? entity : entity);
+      const pickIsArmy = "soldiers" in pickTarget;
+      this.picks.push({ id: pickTarget.id, kind: pickIsArmy ? "army" : "convoy", name: pickIsArmy ? "Expedition" : "Supply convoy", position: pickTarget.position, ownerId: pickTarget.ownerId });
       const friendly = (ownerId: string | null | undefined) => ownerId === viewer || !!ownerId && this.alliedOwners.has(ownerId);
       const attackingFriendly = isArmy && !friendly(entity.ownerId) && (
         world.threats?.some(th => th.armyId === entity.id) ||
@@ -689,16 +898,20 @@ export class WorldMap {
         this.dash(position, project(entity.destination), lineColor);
       }
     }
-    this.armyLayout.retain(world, live);
-    for (const [id, node] of this.moving) if (!live.has(id)) {
+    this.armyLayout.retain(world, liveEntities);
+    for (const [id, prev] of this.entityStrength) if (!liveEntities.has(id)) {
       const stillAlive = world.armies.some(a => a.id === id && a.soldiers > 0);
-      if (node.wasFighting && (node.lastSoldiers ?? 0) > 0 && !stillAlive) {
-        this.showLoss(undefined, { x: node.root.x, y: node.root.y }, node.lastSoldiers!);
+      const existingNode = this.moving.get(id);
+      if (prev.wasFighting && prev.count > 0 && !stillAlive && existingNode && !existingNode.root.destroyed) {
+        this.showLoss(undefined, { x: existingNode.root.x, y: existingNode.root.y }, prev.count);
       }
+      this.entityStrength.delete(id);
+    }
+    for (const [id, node] of this.moving) if (!liveNodes.has(id)) {
       node.root.destroy(WorldMap.DESTROY_OPTS); this.moving.delete(id);
     }
     if (!isPreview && this.selected) {
-      if ((this.selected.kind === "army" || this.selected.kind === "convoy") && !live.has(this.selected.id)) {
+      if ((this.selected.kind === "army" || this.selected.kind === "convoy") && !liveEntities.has(this.selected.id)) {
         this.selected = null;
       } else if (this.selected.kind === "village" && !players.some(p => p.villageId === this.selected!.id)) {
         this.selected = null;
@@ -766,19 +979,55 @@ export class WorldMap {
     if (war?.castle.active) {
       const root = new Container(); const p = project(war.castle.position); root.position.set(p.x, p.y);
       const color = war.castle.controllerId ? this.colorFor(war.castle.controllerId) : 0xe4b758;
+
+      // Grounded 2.5D citadel shadow + warm golden capture aura
+      const aura = new Sprite(warmGlowTexture());
+      aura.anchor.set(0.5);
+      aura.position.set(0, 16);
+      aura.width = 250;
+      aura.height = 132;
+      aura.alpha = war.castle.contested ? 0.45 : 0.62;
+      aura.tint = war.castle.contested ? 0xff7b54 : 0xffe48c;
+      root.addChild(aura);
+
+      const keepShadow = makeContactShadow(212, 94, 0.56);
+      keepShadow.position.set(10, 22);
+      root.addChild(keepShadow);
+
       const g = new Graphics()
-        .ellipse(0, 14, 58, 28).fill({ color: 0xffe58c, alpha: .48 }).stroke({ color: 0xf7d788, width: 2.2, alpha: .9 })
-        .rect(-38, -26, 76, 42).fill(0xece6cb).stroke({ color: 0x3b3528, width: 1.5 });
-      for (const x of [-42, 26]) {
-        g.rect(x, -46, 16, 62).fill(0xc9d4ce).stroke({ color: 0x3b3528, width: 1.5 })
-          .poly([x - 4, -46, x + 8, -66, x + 20, -46]).fill(color).stroke({ color: 0x20271d, width: 1.4 });
+        // Stepped stone courtyard terrace
+        .ellipse(0, 16, 64, 30).fill({ color: 0xa49675, alpha: .92 }).stroke({ color: 0x4b4230, width: 1.8 })
+        .ellipse(0, 13, 56, 25).fill({ color: 0xd6c8a2, alpha: .95 }).stroke({ color: 0xf4e4b5, width: 1.2, alpha: .7 })
+        // Main shaded curtain wall & sunlit left face
+        .roundRect(-40, -28, 80, 44, 3).fill(0xdccfa9).stroke({ color: 0x3b3326, width: 1.6 })
+        .rect(0, -27, 39, 42).fill({ color: 0x262015, alpha: .12 })
+        .rect(-38, -26, 76, 6).fill({ color: 0xf6ebd0, alpha: .75 });
+      // Crenellations along main wall
+      for (let cx = -34; cx <= 28; cx += 11) {
+        g.rect(cx, -33, 6, 6).fill(0xebe0be).stroke({ color: 0x3b3326, width: 1 });
       }
-      g.roundRect(-12, -10, 24, 28, 10).fill(0x5b503b)
-        .rect(-9, -58, 18, 34).fill(0xf3eed6).stroke({ color: 0x3b3528, width: 1.5 })
-        .poly([-14, -58, 0, -80, 14, -58]).fill(color).stroke({ color: 0x20271d, width: 1.5 });
-      g.scale.set(1.75);
+      // Corner stone bastion towers with shaded right halves & conical royal roofs
+      for (const x of [-45, 27]) {
+        g.roundRect(x, -50, 18, 66, 2).fill(0xcfc4a6).stroke({ color: 0x3b3326, width: 1.5 })
+          .rect(x + 9, -49, 8, 64).fill({ color: 0x262015, alpha: .14 })
+          .rect(x + 2, -38, 4, 8).fill(0x3a2f22)
+          .poly([x - 5, -50, x + 9, -72, x + 23, -50]).fill(color).stroke({ color: 0x1e251c, width: 1.5 })
+          .poly([x - 4, -50, x + 9, -71, x + 9, -50]).fill({ color: 0xffffff, alpha: .18 });
+      }
+      // Arched portcullis gateway & warm golden keystone
+      g.roundRect(-13, -12, 26, 28, 11).fill(0x3a2e20).stroke({ color: 0x6f6148, width: 1.8 });
+      for (let gx = -8; gx <= 8; gx += 4) g.moveTo(gx, -10).lineTo(gx, 15).stroke({ color: 0x736756, width: 1.1 });
+      g.moveTo(-11, 2).lineTo(11, 2).stroke({ color: 0x736756, width: 1.1 });
+      // Central grand keep spire & royal roof
+      g.roundRect(-14, -64, 28, 40, 2).fill(0xe9dfc0).stroke({ color: 0x3b3326, width: 1.6 })
+        .rect(0, -63, 13, 38).fill({ color: 0x262015, alpha: .12 })
+        .roundRect(-4, -52, 8, 12, 3).fill(0x403324)
+        .poly([-19, -64, 0, -90, 19, -64]).fill(color).stroke({ color: 0x1e251c, width: 1.6 })
+        .poly([-18, -64, 0, -89, 0, -64]).fill({ color: 0xffffff, alpha: .22 })
+        .circle(0, -92, 3.2).fill(0xffe184).stroke({ color: 0x3b3326, width: 1 });
+      g.scale.set(1.68);
       root.addChild(g);
-      if (war.castle.controllerId) this.flag(root, color, 52, 24);
+      if (war.castle.controllerId) this.flag(root, color, 58, 24);
       const isAr = currentLanguage() === 'ar';
       const titleText = war.castle.contested
         ? (isAr ? "قلعة التاج · متنازع عليها" : "CROWN KEEP · CONTESTED")
@@ -845,10 +1094,14 @@ export class WorldMap {
     if (effect.root.destroyed) return;
     const collectNodes = (ids: string[] | undefined, fallbackId: string | undefined) => {
       const ordered = [...new Set([...(ids ?? []), ...(fallbackId ? [fallbackId] : [])])];
+      const seenHosts = new Set<MovingNode>();
       const nodes: Point[] = [];
       for (const id of ordered) {
-        const node = this.moving.get(id);
-        if (node && !node.root.destroyed) nodes.push({ x: node.root.x, y: node.root.y });
+        const node = this.resolveMovingNode(id);
+        if (node && !node.root.destroyed && !seenHosts.has(node)) {
+          seenHosts.add(node);
+          nodes.push({ x: node.root.x, y: node.root.y });
+        }
       }
       return nodes;
     };
@@ -869,6 +1122,7 @@ export class WorldMap {
         ? defenderNodes.map(pos => ({ x: pos.x - defenderSide * 56, y: pos.y - 23 }))
         : [{ x: effect.root.x - attackerSide * 32, y: effect.root.y + 2 }];
       effect.setRoleBadges(attackerBadges, defenderBadges);
+      effect.setCombatStyle(Math.hypot(attacker.x - defender.x, attacker.y - defender.y) * 0.45, false);
       pick.position = { x: effect.root.x, y: effect.root.y / .65 };
     } else if (siege) {
       const world = this.last?.world ?? undefined;
@@ -882,6 +1136,7 @@ export class WorldMap {
         : [{ x: effect.root.x + siegeSide * 32, y: effect.root.y + 2 }];
       const defenderBadges = [{ x: effect.root.x - siegeSide * 32, y: effect.root.y + 2 }];
       effect.setRoleBadges(attackerBadges, defenderBadges);
+      effect.setCombatStyle(Math.hypot(leadAttacker.x - villagePos.x, leadAttacker.y - villagePos.y) * 0.48, siege.phase !== 'Blockading');
       pick.position = { x: effect.root.x, y: effect.root.y / .65 };
     }
   }
@@ -895,6 +1150,10 @@ export class WorldMap {
   }
   showLoss(armyId: string | undefined, pos: Point, count: number) {
     if (!this.ready || document.hidden || count <= 0) return;
+    if (armyId) {
+      const hitNode = this.resolveMovingNode(armyId);
+      if (hitNode) hitNode.hitFlashUntil = performance.now() + 170;
+    }
     const root = new Container();
     root.eventMode = 'none';
     const jitterX = (Math.random() - 0.5) * 16;
@@ -957,14 +1216,57 @@ export class WorldMap {
           }
         }
         node.root.position.set(nx, ny);
-        node.figures?.forEach(({sprite,y},i)=>{
-          if (!sprite.destroyed) {
-            sprite.y=y+(node.marching&&!this.reduced&&!document.hidden?Math.sin(now/110+i*1.7)*1.5:0);
+        const animateMotion = !this.reduced && !document.hidden;
+        const fighting = (node.battleSide ?? 0) !== 0;
+        const flashActive = animateMotion && (node.hitFlashUntil ?? 0) > now;
+        node.figures?.forEach(({ sprite, y }, i) => {
+          if (sprite.destroyed) return;
+          if (node.marching && animateMotion) {
+            const stride = now / 105 + i * 1.65;
+            sprite.y = y - Math.abs(Math.sin(stride)) * 2.4;
+            sprite.rotation = Math.sin(stride) * 0.055;
+          } else if (fighting && animateMotion) {
+            const thrust = Math.max(0, Math.sin(now / 155 + i * 0.7));
+            sprite.y = y - thrust * 1.6;
+            sprite.rotation = thrust * 0.085;
+          } else {
+            sprite.y = y;
+            sprite.rotation = 0;
           }
+          sprite.tint = flashActive ? 0xffd2be : 0xffffff;
         });
-        if(node.party && !node.party.destroyed)node.party.y=(node.partyY??0)+(!this.reduced&&!document.hidden?(node.marching?Math.sin(now/110)*1.1:Math.sin(now/1000)*.3):0);
-        if(!this.reduced&&!document.hidden)node.flags?.forEach((flag,i)=>{if(!flag.destroyed)flag.scale.x=.96+Math.sin(now/500+i*.7)*.04;});
-        if(node.dust && !node.dust.destroyed){node.dust.clear();if(node.marching&&!this.reduced&&!document.hidden)for(let i=0;i<3;i++){const phase=(now/1100+i/3)%1;node.dust.ellipse(-phase*22,8+phase*5,2+phase*4,1+phase*2).fill({color:0xdac48e,alpha:(1-phase)*.22});}}
+        if (node.party && !node.party.destroyed) {
+          const lunge = fighting && animateMotion ? Math.pow(Math.max(0, Math.sin(now / 260)), 3) * 5.2 * (node.battleSide === -1 ? 1 : -1) : 0;
+          node.party.x = lunge;
+          node.party.y = (node.partyY ?? 0) + (animateMotion ? (node.marching ? Math.sin(now / 105) * 1.0 : Math.sin(now / 950) * .35) : 0);
+        }
+        if (animateMotion) {
+          node.flags?.forEach((flag, i) => {
+            if (!flag.destroyed) {
+              flag.scale.x = .94 + Math.sin(now / 420 + i * .75) * .07;
+              flag.skew.y = Math.sin(now / 360 + i * .9) * .06;
+            }
+          });
+        }
+        if (node.dust && !node.dust.destroyed) node.dust.clear();
+        if (node.dustPuffs) {
+          const dir = (node.party?.scale.x ?? 1) < 0 ? -1 : 1;
+          const tint = node.dustTint ?? 0xdac48e;
+          node.dustPuffs.forEach((puff, i) => {
+            if (puff.destroyed) return;
+            if (node.marching && animateMotion) {
+              const phase = (now / 950 + i / node.dustPuffs!.length) % 1;
+              puff.visible = true;
+              puff.tint = tint;
+              puff.position.set(-dir * (6 + phase * 26), 6 + (i % 2 === 0 ? -2 : 3) - phase * 6);
+              const sc = 0.22 + phase * 0.42;
+              puff.scale.set(sc * 1.25, sc * 0.85);
+              puff.alpha = Math.sin(phase * Math.PI) * 0.42;
+            } else {
+              puff.visible = false;
+            }
+          });
+        }
       }
       for (const ms of this.movingSettlements.values()) {
         if (ms.root.destroyed) continue;
@@ -1017,11 +1319,24 @@ export class WorldMap {
         });
         this.oasisRipples.forEach((ripple,i)=>{
           if (!ripple.destroyed) {
-            const phase=(now/4400+i*.27)%1;ripple.clear().ellipse(0,0,5+phase*12,2+phase*5).stroke({color:0xd9eed4,width:1,alpha:Math.sin(phase*Math.PI)*.25});
+            const phase=(now/3600+i*.27)%1;
+            const glint = Math.max(0, Math.sin(now / 520 + i * 2.1));
+            ripple.clear()
+              .ellipse(0, 0, 5 + phase * 15, 2.2 + phase * 6.5).stroke({ color: 0xe3f8ea, width: 1.2, alpha: Math.sin(phase * Math.PI) * .36 });
+            if (glint > 0.4) {
+              const ga = (glint - 0.4) * 1.1;
+              ripple.circle(-7 + (i % 3) * 6, -2 + (i % 2) * 3, 1.5).fill({ color: 0xfffce3, alpha: ga * 0.78 });
+              ripple.circle(9 - (i % 2) * 5, 2, 1.2).fill({ color: 0xd8f8ff, alpha: ga * 0.65 });
+            }
           }
         });
         this.effects.forEach((effect, i) => { if (!effect.destroyed) effect.scale.set(1 + Math.sin(now / 160 + i) * .12); });
-        this.flags.forEach((flag, i) => { if (!flag.destroyed) flag.scale.x = .96 + Math.sin(now / 500 + i) * .04; });
+        this.flags.forEach((flag, i) => {
+          if (!flag.destroyed) {
+            flag.scale.x = .94 + Math.sin(now / 440 + i) * .07;
+            flag.skew.y = Math.sin(now / 380 + i * 1.1) * .055;
+          }
+        });
         this.clouds.forEach((cloud, i) => { if (!cloud.destroyed) { cloud.x += .04 + i * .01; if (cloud.x > this.host.clientWidth + 50) cloud.x = -50; } });
       }
       if(!document.hidden)for(const fire of this.burningVillages.values())fire.animate(now,this.reduced);
@@ -1058,7 +1373,7 @@ export class WorldMap {
         loss.root.scale.set(scale);
 
         const floatOffset = this.reduced ? 10 : 40 * Math.pow(Math.min(1, progress), 0.7);
-        const armyNode = loss.targetArmyId ? this.moving.get(loss.targetArmyId) : null;
+        const armyNode = loss.targetArmyId ? this.resolveMovingNode(loss.targetArmyId) : null;
         const baseX = (armyNode && !armyNode.root.destroyed ? armyNode.root.x : loss.startX) + loss.jitterX;
         const baseY = (armyNode && !armyNode.root.destroyed ? armyNode.root.y - 38 : loss.startY) - floatOffset;
         loss.root.position.set(baseX, baseY);
@@ -1068,8 +1383,11 @@ export class WorldMap {
       this.lobbyRings.clear();
       const drawnSelected = new Set<string>();
       const drawArmyRing = (armyId: string, color: number, width = 3) => {
-        const moving = this.moving.get(armyId);
+        const moving = this.resolveMovingNode(armyId);
         if (!moving || moving.root.destroyed) return;
+        const hostId = this.mergedHostByEntityId.get(armyId) ?? armyId;
+        if (drawnSelected.has(hostId)) return;
+        drawnSelected.add(hostId);
         drawnSelected.add(armyId);
         const pos = { x: moving.root.x, y: moving.root.y };
         if (moving.party && !moving.party.destroyed) {
@@ -1147,9 +1465,9 @@ export class WorldMap {
             .ellipse(pt.x, pt.y + 5, 74, 35).stroke({ color: 0xfff3b0, width: 1.5 });
         }
       }
-      if (!this.isLobby && this.selected && !drawnSelected.has(this.selected.id)) {
+      if (!this.isLobby && this.selected && !drawnSelected.has(this.selected.id) && !drawnSelected.has(this.mergedHostByEntityId.get(this.selected.id) ?? '')) {
         const isMobileEntity = this.selected.kind === "army" || this.selected.kind === "convoy";
-        const moving = this.moving.get(this.selected.id);
+        const moving = this.resolveMovingNode(this.selected.id);
         const position = isMobileEntity
           ? (moving && !moving.root.destroyed ? { x: moving.root.x, y: moving.root.y } : null)
           : this.selected.kind === "village" && this.selected.position
@@ -1165,6 +1483,30 @@ export class WorldMap {
             }
           }else if (this.selected.kind !== 'oasis') this.selection.ellipse(position.x, position.y + 5, this.selected.kind === "village" || this.selected.kind === "castle" ? 78 : 24, this.selected.kind === "village" || this.selected.kind === "castle" ? 39 : 13)
             .stroke({ color: 0xfff8d1, width: 3 });
+        }
+      }
+      // Show a clean ground highlight ring beneath an army or convoy ONLY while hovered by the pointer.
+      if (!this.isLobby && this.hovered && (this.hovered.kind === "army" || this.hovered.kind === "convoy") && !drawnSelected.has(this.hovered.id) && !drawnSelected.has(this.mergedHostByEntityId.get(this.hovered.id) ?? '') && this.selected?.id !== this.hovered.id) {
+        const hoverMoving = this.resolveMovingNode(this.hovered.id);
+        if (hoverMoving && !hoverMoving.root.destroyed) {
+          const pos = { x: hoverMoving.root.x, y: hoverMoving.root.y };
+          const ownerColor = this.hovered.ownerId ? this.colorFor(this.hovered.ownerId) : 0xffe8a3;
+          if (hoverMoving.party && !hoverMoving.party.destroyed) {
+            try {
+              const bounds = hoverMoving.party.getLocalBounds(), w = bounds.width * hoverMoving.root.scale.x, d = Math.max(18, (bounds.height - 35) * hoverMoving.root.scale.y);
+              this.selection.ellipse(pos.x, pos.y - d / 2 + 12, w / 2 + 6, d / 2 + 12)
+                .fill({ color: ownerColor, alpha: 0.14 })
+                .stroke({ color: 0xffe8a3, width: 2.2, alpha: 0.88 });
+            } catch {
+              this.selection.ellipse(pos.x, pos.y + 5, 26, 14)
+                .fill({ color: ownerColor, alpha: 0.14 })
+                .stroke({ color: 0xffe8a3, width: 2.2, alpha: 0.88 });
+            }
+          } else {
+            this.selection.ellipse(pos.x, pos.y + 5, 26, 14)
+              .fill({ color: ownerColor, alpha: 0.14 })
+              .stroke({ color: 0xffe8a3, width: 2.2, alpha: 0.88 });
+          }
         }
       }
       // Draw visual village <-> attached oasis ownership links when hovering or selecting ANY village or owned oasis
@@ -1217,7 +1559,7 @@ export class WorldMap {
         }
       }
       if (this.tutorialBeacon) {
-        const moving = this.tutorialBeacon.id ? this.moving.get(this.tutorialBeacon.id) : undefined;
+        const moving = this.tutorialBeacon.id ? this.resolveMovingNode(this.tutorialBeacon.id) : undefined;
         const pos = moving && !moving.root.destroyed
           ? { x: moving.root.x, y: moving.root.y }
           : this.tutorialBeacon.position ? project(this.tutorialBeacon.position) : null;
@@ -1244,7 +1586,7 @@ export class WorldMap {
   private pickAt(p: Point): MapSelection | undefined {
     let selected: MapSelection | undefined, best = 1;
     for (const pick of this.picks) {
-      const moving = this.moving.get(pick.id);
+      const moving = this.resolveMovingNode(pick.id);
       const point = (moving && !moving.root.destroyed) ? moving.root.position : pick.position ? project(pick.position) : null;
       if (!point) continue;
       const dx = p.x - point.x, dy = p.y - point.y;
@@ -1430,7 +1772,7 @@ export class WorldMap {
         }
         const rect = canvas.getBoundingClientRect(), p = this.world.toLocal({x:event.clientX-rect.left,y:event.clientY-rect.top});
         const target = this.pickAt(p) ?? null;
-        const hover=target?this.moving.get(target.id):undefined;
+        const hover = target ? this.resolveMovingNode(target.id) : undefined;
         if(hover?.artworkKey)canvas.dataset.unit=hover.artworkKey.split('|')[0]?.split(',')[0]??'';else delete canvas.dataset.unit;
         if (target?.id !== this.hovered?.id) { this.hovered = target; this.updateDetail(); }
         canvas.style.cursor = this.dragging?.moved ? 'grabbing' : target ? 'pointer' : 'grab';
