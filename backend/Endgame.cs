@@ -316,9 +316,11 @@ public sealed partial class LogisticsWorld
         if (!castleAwakenedAnnounced && castleUnlockSeconds > 0)
         {
             castleAwakenedAnnounced = true;
+            var announcement = quickMatch ? "Crown Keep is open! Hold it uncontested for 10 points per second."
+                : "Crown Keep has opened! Hold the center for 5 minutes to claim victory!";
             foreach (var player in statistics.Keys)
-                Note(player, now, "Crown Keep has opened! Hold the center for 5 minutes to claim victory!", "war", targetId: castle.Id);
-            OnWorldEvent?.Invoke("CastleAwakened", "Crown Keep has opened! Hold the center for 5 minutes to claim victory!");
+                Note(player, now, announcement, "war", targetId: castle.Id);
+            OnWorldEvent?.Invoke("CastleAwakened", announcement);
         }
         var present = armies.Where(x => Distance(x.Position, castle.Position) < 45 && !x.Routing && x.Order != "Returning" && Fighters(x) > 0).ToArray();
         var owners = present.Select(x => x.OwnerId).Distinct().ToArray();
@@ -353,8 +355,10 @@ public sealed partial class LogisticsWorld
         if (castle.Controller != owner)
         {
             castle.Controller = owner; castle.Claimant = owner; castle.TransferTo(owner); castle.Progress = 0;
-            foreach (var player in statistics.Keys) Note(player, now, "The central castle has a new ruler. Hold it for 5 continuous minutes to win the match.");
-            OnWorldEvent?.Invoke("CastleClaimed", $"{CommanderName(owner)} seized Crown Keep! Stop them before 5:00!");
+            var claimed = quickMatch ? $"{CommanderName(owner)} controls Crown Keep! +10 points per second."
+                : $"{CommanderName(owner)} seized Crown Keep! Stop them before 5:00!";
+            foreach (var player in statistics.Keys) Note(player, now, quickMatch ? claimed : "The central castle has a new ruler. Hold it for 5 continuous minutes to win the match.");
+            OnWorldEvent?.Invoke("CastleClaimed", claimed);
         }
         castle.Progress = Math.Min(300, castle.Progress + seconds);
         statistics[owner].CastleSeconds += seconds;

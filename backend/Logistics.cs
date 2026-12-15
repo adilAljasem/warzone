@@ -25,8 +25,10 @@ public sealed partial class LogisticsWorld
     private long noticeId;
     private long nextOwnershipOrder;
     private readonly BiomeRegion[] regions;
-    public LogisticsWorld(IEnumerable<VillageEconomy> villages, int? terrainSeed = null, double castleUnlockSeconds = 1800)
+    private readonly bool quickMatch;
+    public LogisticsWorld(IEnumerable<VillageEconomy> villages, int? terrainSeed = null, double castleUnlockSeconds = 1800, bool quickMatch = false)
     {
+        this.quickMatch = quickMatch;
         this.castleUnlockSeconds = Math.Max(0, castleUnlockSeconds);
         economies = villages.ToDictionary(x => x.Village.OwnerId);
         this.villages = economies.Values.ToDictionary(x => x.Village.Id);
@@ -35,7 +37,18 @@ public sealed partial class LogisticsWorld
         InitializeWarfare();
         foreach (var economy in economies.Values)
             economy.OnEvent = (kind, text, at, ends) => Note(economy.Village.OwnerId, at, text, kind, ends);
-        oases.AddRange(ResourceOasis.Generate(this.villages.Values.Select(v => v.Village.Position).ToArray(), terrainSeed ?? 731));
+        if (quickMatch)
+        {
+            // Equal travel distances to each opening oasis, with two shared sites near the keep.
+            foreach (var city in this.villages.Values)
+            {
+                var home = city.Village.Position;
+                oases.Add(new(new(home.X, MapCenter + (home.Y - MapCenter) / 2), ResourceType.Wheat));
+            }
+            oases.Add(new(new(MapCenter - 420, MapCenter), ResourceType.Iron));
+            oases.Add(new(new(MapCenter + 420, MapCenter), ResourceType.Iron));
+        }
+        else oases.AddRange(ResourceOasis.Generate(this.villages.Values.Select(v => v.Village.Position).ToArray(), terrainSeed ?? 731));
     }
     public VillageEconomy? Primary(Guid actor) => villages.Values
         .Where(x => x.Village.OwnerId == actor && !x.Ruined)

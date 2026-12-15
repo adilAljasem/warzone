@@ -1,59 +1,80 @@
-import { t } from './locale';
 import type { Point } from './map';
+import { unitArtwork } from './unit-art';
 
-interface ProgressTarget { id:string; name:string; kind:string; level:number; unlocked:boolean; trainingBuilding?:string }
+interface ProgressTarget { id:string; name:string; kind:string; level:number; unlocked:boolean; trainingBuilding?:string; unitId?:string; trainedCount:number }
 interface ProgressState {
     id:string; you:string;
     economy:{villageId:string;targets:ProgressTarget[]}|null;
-    world:{notices:{id:number;text:string;kind:string;endsAt:number|null}[];
+    world:{
         warfare?:{settlements:{id:string;position:Point}[]}}|null;
 }
-interface Achievement { title:string; text:string; glyph:string }
+
+// Anchor outside the scrolling strip so the rising artwork isn't clipped.
+function buildingEffect(building: string, unitId?: string, quantity = 0) {
+    const deck = document.getElementById('command-deck');
+    const strip = document.getElementById('building-strip');
+    if (!deck || !strip || document.hidden || !deck.offsetWidth) return;
+    const card = strip.querySelector<HTMLElement>(`[data-building-name="${CSS.escape(building)}"]`);
+    if (!card) return;
+    if (!unitId) {
+        deck.querySelectorAll<HTMLElement>('.upgrade-arrows').forEach(previous => {
+            if (previous.dataset.building === building) previous.remove();
+        });
+    }
+    const effect = document.createElement('span');
+    effect.className = 'building-effect ' + (unitId ? 'recruits-ready' : 'upgrade-arrows');
+    effect.setAttribute('aria-hidden', 'true');
+    effect.dataset.noTranslate = '';
+    effect.dataset.building = building;
+    effect.dir = 'ltr';
+    if (unitId) {
+        effect.innerHTML = unitArtwork(unitId);
+        effect.append('+' + quantity);
+    } else {
+        effect.innerHTML = '<svg viewBox="0 0 40 42" width="40" height="42"><path d="M3 16 20 2l17 14v9L20 12 3 25Z"/><path d="M3 31 20 17l17 14v9L20 27 3 40Z"/></svg>';
+    }
+    const follow = () => {
+        if (!effect.isConnected) return;
+        const bounds = deck.getBoundingClientRect(), scale = bounds.width / deck.offsetWidth;
+        const rect = card.getBoundingClientRect(), clip = strip.getBoundingClientRect();
+        const x = rect.left + rect.width / 2;
+        if (!rect.width || !scale || x < clip.left || x > clip.right || document.hidden) {
+            effect.remove();
+            return;
+        }
+        effect.style.left = (x - bounds.left) / scale + 'px';
+        effect.style.top = (rect.top - bounds.top) / scale + 'px';
+        requestAnimationFrame(follow);
+    };
+    deck.append(effect);
+    effect.onanimationend = () => effect.remove();
+    window.setTimeout(() => effect.remove(), 2000);
+    follow();
+}
 
 export class ProgressFeedback {
-    private box:HTMLElement;
-    private queue:Achievement[]=[];
-    private timer=0;
-    constructor(private celebrate:(position:Point,message:string)=>void){
-        this.box=document.createElement('aside');this.box.className='achievement';this.box.hidden=true;
-        this.box.setAttribute('role','status');this.box.setAttribute('aria-live','polite');
-        document.body.append(this.box);
-    }
-    private enqueue(item:Achievement){
-        if(document.hidden)return;
-        this.queue.push(item);if(this.queue.length>4)this.queue.shift();
-        if(this.box.hidden)this.showNext();
-    }
-    private showNext(){
-        clearTimeout(this.timer);const item=this.queue.shift();this.box.replaceChildren();
-        this.box.hidden=!item;if(!item)return;
-        const glyph=document.createElement('span'),body=document.createElement('div'),title=document.createElement('strong'),detail=document.createElement('p'),close=document.createElement('button');
-        glyph.textContent=item.glyph;glyph.setAttribute('aria-hidden','true');title.textContent=t(item.title);detail.textContent=t(item.text);
-        close.textContent='×';close.setAttribute('aria-label',t('Dismiss'));close.onclick=()=>this.showNext();
-        body.append(title,detail);this.box.append(glyph,body,close);
-        this.timer=window.setTimeout(()=>this.showNext(),5500);
-    }
+    constructor(private celebrate:(position:Point,message:string)=>void) {}
     update(previous:ProgressState|null,next:ProgressState|null){
-        if(!next||previous?.id!==next.id){this.queue=[];clearTimeout(this.timer);this.box.hidden=true;return;}
+        if(previous?.id!==next?.id || previous?.economy?.villageId!==next?.economy?.villageId)
+            document.querySelectorAll('.building-effect').forEach(node=>node.remove());
+        if (!next || previous?.id !== next.id) return;
         if(!previous?.world||!next.world)return;
         const before=previous.economy,after=next.economy;
         const home=next.world.warfare?.settlements.find(c=>c.id===after?.villageId);
         if(before&&after&&before.villageId===after.villageId){
-            for(const target of after.targets.filter(u=>u.kind==='Building')){
-                const old=before.targets.find(u=>u.id===target.id);if(!old||old.level>=target.level)continue;
-                const unlocked=after.targets.filter(u=>u.kind==='Training'&&u.trainingBuilding===target.name&&u.unlocked&&before.targets.some(p=>p.id===u.id&&!p.unlocked));
-                const title=`${target.name} · Level ${target.level}`;
-                this.enqueue({title,text:unlocked.length?`${t('New units unlocked')}: ${unlocked.map(u=>t(u.name)).join(' · ')}`:'Your village is growing.',glyph:'✦'});
+            const prior = new Map(before.targets.map(target => [target.id, target]));
+            for(const target of after.targets){
+                const old=prior.get(target.id);
+                if (!old) continue;
+                if (target.kind === 'Training' && target.trainingBuilding && target.unitId) {
+                    const ready = target.trainedCount - old.trainedCount;
+                    if (ready > 0) buildingEffect(target.trainingBuilding, target.unitId, ready);
+                }
+                if(target.kind!=='Building'||old.level>=target.level)continue;
+                buildingEffect(target.name);
                 document.querySelector(`[data-action="building"][data-id="${target.id}"]`)?.closest('.building-card')?.classList.add('level-up');
                 if(home)this.celebrate(home.position,`Level ${target.level}`);
             }
-        }
-        const known=new Set(previous.world.notices.map(n=>n.id));
-        for(const event of next.world.notices.filter(n=>!known.has(n.id))){
-            if(event.kind==='train'&&event.endsAt===null&&event.text.includes('ready for duty')){
-                this.enqueue({title:'Recruits ready',text:event.text,glyph:'⚔'});
-            }
-            if(event.text.includes('now supports its occupying village'))this.enqueue({title:'Oasis secured',text:event.text,glyph:'⚑'});
         }
     }
 }

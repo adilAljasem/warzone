@@ -33,6 +33,67 @@ CommandResult Command(GameRoom room, CommandKind kind, Guid target, int quantity
 void Advance(GameRoom room, int seconds) { for (var i = 0; i < seconds * 4; i++) room.Advance(.25); }
 
 GameCatalog.Validate();
+if (args.Length == 0 || args.Contains("--training-effects"))
+{
+    foreach (var facility in new[] { "Barracks", "Stable", "SiegeWorkshop" })
+    {
+        var city = new VillageEconomy(Guid.NewGuid(), TribeType.Romans, new(500, 500));
+        var unit = city.Snapshot().Targets.First(t => t.TrainingBuilding == facility && t.Unlocked);
+        int Completed() => city.Snapshot().Targets.Single(t => t.Id == unit.Id).TrainedCount;
+        city.Apply(new(Guid.NewGuid(), CommandKind.Train, unit.Id, Quantity: 2), 0);
+        city.Apply(new(Guid.NewGuid(), CommandKind.SetAutoQueue, unit.Id), 0);
+        var end = city.Snapshot().Jobs.Single().CompletesAt;
+        Check(Completed() == 0, $"{facility} does not count queued units");
+        city.Advance(end, end, 1);
+        Check(Completed() == 2, $"{facility} counts manual training once");
+        var autoEnd = city.Snapshot().Jobs.Single().CompletesAt;
+        city.Advance(autoEnd - end, autoEnd, 1);
+        Check(Completed() == 2 + unit.AutoBatchSize, $"{facility} counts automatic training");
+    }
+    if (args.Contains("--training-effects")) { Console.WriteLine($"Passed {checks} training feedback checks."); return; }
+}
+if (args.Length == 0 || args.Contains("--quick"))
+{
+    var quickServer = new GameServer(new ManualTime(), NullLogger<GameServer>.Instance);
+    var commander = Guid.NewGuid();
+    quickServer.Connect("quick", commander);
+    var sprint = quickServer.StartQuickMatch(commander, "Starter", TribeType.Romans);
+    Check(sprint.IsQuickMatch && sprint.Status == RoomStatus.Running && sprint.RemainingSeconds == 420
+        && sprint.Players.Count(p => p.IsBot) == 3 && sprint.ShieldRemainingSeconds == 120, "Instant four-player practice");
+    Check(quickServer.ListRooms().Length == 0 && quickServer.Resume(commander)?.Id == sprint.Id, "Private practice resumes");
+    Reject(() => quickServer.Spectate(Guid.NewGuid(), sprint.Id, "Viewer"), "private");
+    Reject(() => sprint.Settings.Validate(), "settings");
+    foreach (var tribe in Enum.GetValues<TribeType>())
+    {
+        var next = quickServer.StartQuickMatch(commander, "Starter", tribe);
+        var troops = next.Economy!.Targets.Single(t => t.UnitId?.EndsWith("-infantry") == true);
+        Check(next.Id != sprint.Id && next.Economy.Garrison[troops.UnitId!] >= 10 && troops.Unlocked
+            && quickServer.Resume(commander)?.Id == next.Id, $"Replay and opening infantry for {tribe}");
+    }
+    var practice = new GameRoom(commander, "Starter", TribeType.Romans, DateTimeOffset.UtcNow);
+    WorldSnapshot World(GameRoom room) => room.Snapshot(commander, _ => true).World!;
+    var start = Economy(practice);
+    var infantry = start.Targets.Single(x => x.UnitId == "romans-infantry");
+    Check(start.Resources.Wheat == 2500 && infantry.TrainingSeconds <= 2, "Practice accelerates training and starts stocked");
+    var origin = World(practice).Warfare.Settlements.Single(x => x.OwnerId == commander).Position;
+    var nearby = World(practice).Oases.MinBy(o => LogisticsWorld.Distance(origin, o.Position))!;
+    Check(World(practice).Oases.Length == 6 && LogisticsWorld.Distance(origin, nearby.Position) == 300, "Short opening march");
+    Check(Command(practice, CommandKind.Upgrade, start.Targets.Single(t => t.Name == "MainHall").Id).Accepted, "Upgrade starter hall");
+    Check(practice.Execute(commander, new(Guid.NewGuid(), CommandKind.DispatchArmy, start.VillageId,
+        Quantity: 10, UnitId: "romans-infantry", Wagons: 0, DestinationId: nearby.Id)).Accepted, "Practice opening order");
+    Check(Command(practice, CommandKind.Train, infantry.Id, 10).Accepted, "Train first reinforcements");
+    Advance(practice, 60);
+    Check(Economy(practice).OwnedOases == 1 && !World(practice).Warfare.Castle.Active, "First-minute oasis");
+    Advance(practice, 60);
+    Check(World(practice).Warfare.Castle.Active && practice.Snapshot(commander, _ => true).ShieldRemainingSeconds == 0, "Practice keep opens at two minutes");
+    Check(practice.Execute(commander, new(Guid.NewGuid(), CommandKind.DispatchArmy, start.VillageId,
+        Formation: new Dictionary<string,int> { ["romans-infantry"] = 20 }, Wagons: 0,
+        DestinationId: World(practice).Warfare.Castle.Id)).Accepted, "March to the open keep");
+    Advance(practice, 300);
+    Check(practice.Status == RoomStatus.Finished && practice.ElapsedSeconds <= 420 && practice.Result != null
+        && (practice.EndReason == "Domination" || practice.ElapsedSeconds == 420), "Practice ends within seven minutes");
+}
+if (args.Contains("--quick")) { Console.WriteLine($"Passed {checks} quick match checks."); return; }
 if (args.Contains("--ai"))
 {
     checks += AiCoreChecks.Run();

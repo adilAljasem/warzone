@@ -1,3 +1,4 @@
+import { motionTimestamp, marchPosition, reconcileMarch, type March } from './march';
 import { drawFocus, drawUpgrade, MarchRoutes } from './map-effects';
 import { armyFigureCount, armyFigures, armyFigureLayout, armyFlagCount, armyFlagSlots, combineBattleSide, isDemolishing, isSmoking, type CombinedArmyMember } from './army-visual';
 import { BattleClash } from './battle-clash';
@@ -58,7 +59,7 @@ function resourceBadge(resource: string): Container {
 }
 
 interface MovingFigure { sprite: Sprite; x: number; y: number; baseScaleX: number; baseScaleY: number; isHeavy: boolean }
-interface MovingNode { root: Container; from: Point; to: Point; dest?: Point; at: number; duration: number; label: Text; kind: "army" | "convoy"; artworkKey?: string; party?: Container; partyY?: number; dust?: Graphics; dustPuffs?: Sprite[]; flags?: Graphics[]; marching?: boolean; battleSide?: -1 | 0 | 1; hitFlashUntil?: number; dustTint?: number; figures?: MovingFigure[]; lastSoldiers?: number; lastEscorts?: number; wasFighting?: boolean; }
+interface MovingNode { root: Container; march: March; label: Text; kind: "army" | "convoy"; artworkKey?: string; party?: Container; partyY?: number; dust?: Graphics; dustPuffs?: Sprite[]; flags?: Graphics[]; marching?: boolean; battleSide?: -1 | 0 | 1; hitFlashUntil?: number; dustTint?: number; figures?: MovingFigure[]; lastSoldiers?: number; lastEscorts?: number; wasFighting?: boolean; }
 interface MovingSettlement { id: string; root: Container; plate: Container; wagons: { sprite: Sprite; baseY: number }[]; dust: Graphics; from: Point; to: Point; dest?: Point; at: number; duration: number; moving: boolean; }
 interface LossIndicator { root: Container; caption: Text; at: number; duration: number; startX: number; startY: number; jitterX: number; targetArmyId?: string; }
 export class WorldMap {
@@ -114,7 +115,7 @@ export class WorldMap {
   private terrainSignature = "";
   private lastRegionsRef: BiomeRegion[] | undefined;
   private lastSnapshotAt = 0;
-  private lastFrameAt = 0;
+  private motionAt = 0;
   private lastWorldElapsed = -1;
   private snapshotIntervalMs = 550;
   private scale = 1;
@@ -134,7 +135,7 @@ export class WorldMap {
   private rightClickHandler?: (target: MapSelection, client: Point) => void;
   private cameraMoveHandler?: () => void;
   private pendingFocus: { point: Point; zoom: number } | null = null;
-  private last: { world: WorldView | null; players: MapPlayer[]; viewer: string; lobbyCapacity?: number } | null = null;
+  private last: { world: WorldView | null; players: MapPlayer[]; viewer: string; lobbyCapacity?: number; elapsed?: number; rate: number } | null = null;
   private dragging: { x: number; y: number; panX: number; panY: number; moved: boolean; pointerId: number; longPressTimer: number; longPressed: boolean } | null = null;
   private activeTouchPointers = new Map<number, { x: number; y: number; at: number }>();
   private pinch: { startDist: number; startZoom: number; anchorWorld: Point } | null = null;
@@ -160,7 +161,7 @@ export class WorldMap {
     new ResizeObserver(() => this.fit()).observe(this.host);
     this.app.ticker.add(() => this.animate());
     this.fit();
-    if (pending) this.update(pending.world, pending.players, pending.viewer, pending.lobbyCapacity);
+    if (pending) this.update(pending.world, pending.players, pending.viewer, pending.lobbyCapacity, pending.elapsed, pending.rate);
     if (this.pendingFocus) {
       const target = this.pendingFocus;
       this.pendingFocus = null;
@@ -220,7 +221,7 @@ export class WorldMap {
     this.atmosphereSprite = buildAtmosphereOverlay(width, height);
     this.atmosphere.addChild(this.atmosphereSprite);
   }
-  refreshLanguage() { this.signature = ""; this.terrainSignature = ""; const view = this.last; if(view)this.update(view.world,view.players,view.viewer,view.lobbyCapacity); }
+  refreshLanguage() { this.signature = ""; this.terrainSignature = ""; const view = this.last; if(view)this.update(view.world,view.players,view.viewer,view.lobbyCapacity,view.elapsed,view.rate); }
   zoom(delta: number) {
     this.flight = undefined;
     const prevZoom = this.zoomFactor;
@@ -373,8 +374,8 @@ export class WorldMap {
     flag.position.set(x, top); root.addChild(flag);
     return flag;
   }
-  update(world: WorldView | null, players: MapPlayer[], viewer: string, lobbyCapacity?: number, worldElapsedSeconds?: number) {
-    this.last = { world, players, viewer, lobbyCapacity };
+  update(world: WorldView | null, players: MapPlayer[], viewer: string, lobbyCapacity?: number, worldElapsedSeconds?: number, rate = 1) {
+    this.last = { world, players, viewer, lobbyCapacity, elapsed: worldElapsedSeconds, rate };
     if (!this.ready) return;
     try {
     const isPreview = !world;
@@ -411,6 +412,7 @@ export class WorldMap {
           this.snapshotIntervalMs = this.snapshotIntervalMs * 0.7 + gap * 0.3;
         }
       }
+      this.motionAt = motionTimestamp(this.motionAt, nowMs, this.lastWorldElapsed, worldElapsedSeconds, rate, longSnapshotGap);
       this.lastSnapshotAt = nowMs;
       if (worldElapsedSeconds !== undefined) this.lastWorldElapsed = worldElapsedSeconds;
     }
@@ -730,21 +732,27 @@ export class WorldMap {
       liveNodes.add(entity.id);
       const position = isArmy ? this.armyLayout.position(entity, world) : this.armyLayout.convoyPosition(entity.id, entity.position, world);
       let node = this.moving.get(entity.id);
-      const interpDuration = Math.max(480, Math.min(1250, this.snapshotIntervalMs));
-      const destPoint = entity.destination ? project(entity.destination) : undefined;
+      const distance = Math.hypot(entity.destination.x - entity.position.x, entity.destination.y - entity.position.y);
+      const end = project(entity.destination);
+      const prior = node?.march;
+      // An army can stop at the edge of an occupied site with its destination still set.
+      const held = prior && prior.start.x === position.x && prior.start.y === position.y
+        && prior.end.x === end.x && prior.end.y === end.y && (!sameWorldTick || !prior.duration);
+      const moving = distance > 0 && !held && !entityFighting(entity) && rate > 0 && entity.speed > 0;
+      const march: March = {
+        start: position, end, at: prior?.duration ? this.motionAt : Math.min(this.motionAt, nowMs),
+        duration: moving ? distance * 1000 / (entity.speed * rate) : 0
+      };
       if (!node) {
         const root = new Container();
         root.position.set(position.x, position.y);
         const text = label(isArmy ? `${entity.soldiers} troops` : "Supply", 11); text.anchor.set(.5, 0); text.position.set(0, 26); root.addChild(text);
         root.scale.set(1.25);
-        node = { root, from: position, to: position, dest: destPoint, at: nowMs, duration: interpDuration, label: text, kind, lastSoldiers: isArmy ? entity.soldiers : undefined, lastEscorts: !isArmy ? entity.escorts : undefined }; this.moving.set(entity.id, node); this.units.addChild(root);
-      } else if (!sameWorldTick || Math.hypot(node.to.x - position.x, node.to.y - position.y) > 2) {
-        if (longSnapshotGap) {
-          node.root.position.set(position.x, position.y);
-        }
-        node.from = { x: node.root.x, y: node.root.y }; node.to = position; node.dest = destPoint; node.at = nowMs; node.duration = interpDuration;
+        node = { root, march, label: text, kind, lastSoldiers: isArmy ? entity.soldiers : undefined, lastEscorts: !isArmy ? entity.escorts : undefined }; this.moving.set(entity.id, node); this.units.addChild(root);
       } else {
-        node.dest = destPoint;
+        if (longSnapshotGap) node.root.position.set(position.x, position.y);
+        else reconcileMarch(node.march, march, nowMs);
+        node.march = march;
       }
 
       let formation: string[];
@@ -848,7 +856,7 @@ export class WorldMap {
       node.battleSide = battleSide;
       const biomeKind = world.regions?.length ? biomeAt(world.regions, entity.position)?.kind : undefined;
       node.dustTint = biomeDustColor(biomeKind);
-      node.marching = battleSide === 0 && Math.hypot(entity.position.x - entity.destination.x, entity.position.y - entity.destination.y) > 4;
+      node.marching = battleSide === 0 && moving && distance > 4;
       if (node.party) {
         if (battleSide !== 0) node.party.scale.x = battleSide === -1 ? 1 : -1;
         else if (node.marching) node.party.scale.x = entity.destination.x < entity.position.x ? -1 : 1;
@@ -1212,42 +1220,12 @@ export class WorldMap {
   private animate() {
     try {
       const now = performance.now();
-      const dt = this.lastFrameAt > 0 ? Math.min(0.05, Math.max(0.001, (now - this.lastFrameAt) / 1000)) : 0.016;
-      this.lastFrameAt = now;
       if (this.flight) this.advanceCamera(now);
       this.paths.animate(now, this.scale, this.reduced);
-      const smoothAlpha = 1 - Math.exp(-dt * 11);
       for (const node of this.moving.values()) {
         if (node.root.destroyed) continue;
-        const duration = Math.max(250, node.duration);
-        let t = (now - node.at) / duration;
-        if (t > 1) t = 1 + Math.min(0.35, t - 1);
-        let nx = node.from.x + (node.to.x - node.from.x) * t;
-        let ny = node.from.y + (node.to.y - node.from.y) * t;
-        if (t > 1 && node.dest) {
-          const dx = node.to.x - node.from.x, dy = node.to.y - node.from.y;
-          const remainX = node.dest.x - node.to.x, remainY = node.dest.y - node.to.y;
-          if (dx * remainX + dy * remainY <= 0) {
-            nx = node.to.x; ny = node.to.y;
-          } else {
-            const maxOvershoot = Math.hypot(remainX, remainY);
-            const curOvershoot = Math.hypot(nx - node.to.x, ny - node.to.y);
-            if (curOvershoot > maxOvershoot && curOvershoot > 0.001) {
-              const ratio = maxOvershoot / curOvershoot;
-              nx = node.to.x + (nx - node.to.x) * ratio;
-              ny = node.to.y + (ny - node.to.y) * ratio;
-            }
-          }
-        }
-        const jumpDist = Math.hypot(nx - node.root.x, ny - node.root.y);
-        if (jumpDist > 180 || jumpDist < 0.05) {
-          node.root.position.set(nx, ny);
-        } else {
-          node.root.position.set(
-            node.root.x + (nx - node.root.x) * smoothAlpha,
-            node.root.y + (ny - node.root.y) * smoothAlpha
-          );
-        }
+        const { x: nx, y: ny } = marchPosition(node.march, now);
+        node.root.position.set(nx, ny);
         const animateMotion = !this.reduced && !document.hidden;
         const fighting = (node.battleSide ?? 0) !== 0;
         const flashActive = animateMotion && (node.hitFlashUntil ?? 0) > now;

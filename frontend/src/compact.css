@@ -272,11 +272,3 @@ html.is-mobile-landscape .tutorial-coach#tutorial-coach {
     max-height: calc(100dvh - 152px);
 }
 html.is-mobile-landscape .is-running .toast { top: 50px; bottom: auto }
-html.is-mobile-landscape body:has(.has-drawer) .achievement {
-    left: 10px;
-    transform: none;
-    max-width: 32vw;
-}
-@media (min-width: 1100px) {
-    html:not(.is-mobile-landscape) .achievement { top: 224px; width: 236px; padding: 9px; gap: 6px }
-}

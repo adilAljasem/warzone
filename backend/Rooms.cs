@@ -28,7 +28,7 @@ public sealed record RoomSnapshot(string Id, string Name, Guid HostId, Guid You,
     RoomSettings Settings, double ElapsedSeconds, double RemainingSeconds, double ShieldRemainingSeconds,
     string Phase, string? EndReason, PlayerSnapshot[] Players, EconomySnapshot? Economy, WorldSnapshot? World, MatchResult? Result,
     ChatMessageSnapshot[] Chat, AllianceSnapshot[] Alliances, AllianceRequestSnapshot[] AllianceRequests,
-    bool IsSpectator = false, SpectatorSnapshot[]? Spectators = null, double SpeedMultiplier = 1, bool MaskBots = false);
+    bool IsSpectator = false, SpectatorSnapshot[]? Spectators = null, double SpeedMultiplier = 1, bool MaskBots = false, bool IsQuickMatch = false);
 
 public interface IGameCommands
 {
@@ -93,6 +93,7 @@ public sealed partial class GameRoom : IGameCommands
     public bool KeepAliveWhenEmpty { get; private set; }
     public bool MaskBots { get; private set; }
     public bool IsAmbient { get; private set; }
+    public bool IsQuickMatch { get; }
     public double SpeedMultiplier { get; private set; } = 1;
     public IEnumerable<Guid> HumanIds => players.Values.Where(x => !x.IsBot).Select(x => x.Id);
     public IEnumerable<Guid> ViewerIds => HumanIds.Concat(spectators.Keys);
@@ -115,6 +116,19 @@ public sealed partial class GameRoom : IGameCommands
         LastOccupiedAt = now;
         Join(hostId, playerName, tribe);
         SyncBots(reservedNames);
+    }
+
+    // This preset never goes through the configurable lobby or the matchmaking queue.
+    internal GameRoom(Guid hostId, string playerName, TribeType? tribe, DateTimeOffset now)
+    {
+        Name = "Sunmeadow Sprint";
+        IsQuickMatch = true;
+        Settings = new(Capacity: 4, DurationMinutes: 7, ShieldMinutes: 2, ResourceSpeed: 3,
+            BotCount: 3, BotDifficulty: BotDifficulty.Easy, CastleUnlockMinutes: 2);
+        LastOccupiedAt = now;
+        Join(hostId, playerName, tribe);
+        players[hostId].Ready = true;
+        Start(hostId, _ => true);
     }
 
     private GameRoom(string name, RoomSettings settings, DateTimeOffset now, double speedMultiplier, bool isAmbient = false, bool maskBots = false, HashSet<string>? reservedNames = null)
@@ -283,6 +297,7 @@ public sealed partial class GameRoom : IGameCommands
 
     public void JoinSpectator(Guid id, string name)
     {
+        if (IsQuickMatch) throw new GameRuleException("private", "This practice match is private.");
         if (id == Guid.Empty) throw new GameRuleException("player", "Invalid spectator.");
         if (Status == RoomStatus.Faulted) throw new GameRuleException("faulted", "This room has stopped due to an error.");
         if (players.ContainsKey(id)) return;
@@ -475,8 +490,11 @@ public sealed partial class GameRoom : IGameCommands
         return ordered;
     }
 
-    private static Position SlotPosition(int slot, int ringSize)
+    private Position SlotPosition(int slot, int ringSize)
     {
+        if (IsQuickMatch)
+            return new(LogisticsWorld.MapCenter + (slot is 0 or 3 ? 600 : -600),
+                LogisticsWorld.MapCenter + (slot < 2 ? 600 : -600));
         var angle = slot * Math.Tau / ringSize;
         return new(
             LogisticsWorld.MapCenter + LogisticsWorld.SettlementRadius * Math.Cos(angle),
@@ -638,11 +656,12 @@ public sealed partial class GameRoom : IGameCommands
         foreach (var player in orderedPlayers)
         {
             player.Economy = new(player.Id, player.Tribe, SlotPosition(lobbySlots[player.Id], ringSize));
+            if (IsQuickMatch) player.Economy.EnableQuickStart();
             player.NextSocialAction = 20 + Random.Shared.NextDouble() * 90;
         }
         botOrchestrator.InitializeSchedule(orderedPlayers, Settings.BotDifficulty);
 
-        world = new(orderedPlayers.Select(x => x.Economy!), Random.Shared.Next(), Settings.CastleUnlockMinutes * 60);
+        world = new(orderedPlayers.Select(x => x.Economy!), Random.Shared.Next(), Settings.CastleUnlockMinutes * 60, IsQuickMatch);
         worldReadContext = new RoomWorldReadContext(this, world);
         world.ConfigureWorldEvents(
             id => players.TryGetValue(id, out var p) ? p.Name : "Commander",
@@ -805,7 +824,9 @@ public sealed partial class GameRoom : IGameCommands
         var running = Status != RoomStatus.Lobby;
         var remaining = Math.Max(0, Settings.DurationMinutes * 60 - ElapsedSeconds);
         var castleUnlockSeconds = Settings.CastleUnlockMinutes * 60;
-        var phase = Status != RoomStatus.Running ? Status.ToString() : ElapsedSeconds >= castleUnlockSeconds || remaining <= 900 ? "Finale" : ElapsedSeconds < 600 ? "Foundation" : "Expansion";
+        var phase = Status != RoomStatus.Running ? Status.ToString()
+            : IsQuickMatch ? ElapsedSeconds < 60 ? "Foundation" : ElapsedSeconds < castleUnlockSeconds ? "Expansion" : "Finale"
+            : ElapsedSeconds >= castleUnlockSeconds || remaining <= 900 ? "Finale" : ElapsedSeconds < 600 ? "Foundation" : "Expansion";
         var lobbySlots = world is null ? ResolveLobbySlots() : null;
         var ringSize = Math.Max(players.Count, Settings.Capacity);
         var orderedPlayers = MaskBots
@@ -830,7 +851,7 @@ public sealed partial class GameRoom : IGameCommands
             isSpectator,
             spectators.OrderBy(s => s.Value).Select(s => new SpectatorSnapshot(s.Key, s.Value)).ToArray(),
             SpeedMultiplier,
-            MaskBots);
+            MaskBots, IsQuickMatch);
     }
 }
 

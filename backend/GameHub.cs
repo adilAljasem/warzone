@@ -33,6 +33,15 @@ public sealed class GameHub(GameServer server) : Hub
         throw new GameRuleException("player", "Invalid player or tribe.");
     }
 
+    public async Task<RoomSnapshot> StartQuickMatch(string playerName, string tribe)
+    {
+        var previous = server.RoomIdFor(Actor);
+        var snapshot = server.StartQuickMatch(Actor, playerName, ParseTribe(tribe));
+        if (previous is not null) await BroadcastRoomAsync(previous);
+        await BroadcastRoomAsync(snapshot.Id, Context.ConnectionId);
+        return snapshot;
+    }
+
     public async Task<RoomSnapshot> CreateRoom(string playerName, string tribe, string roomName, RoomSettings settings)
     {
         var previousRoomId = server.RoomIdFor(Actor);

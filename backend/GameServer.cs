@@ -206,7 +206,7 @@ public sealed class GameServer(TimeProvider time, ILogger<GameServer> logger)
         {
             lock (room.SyncRoot)
             {
-                if (room.Status is RoomStatus.Lobby or RoomStatus.Running)
+                if (!room.IsQuickMatch && room.Status is (RoomStatus.Lobby or RoomStatus.Running))
                     result.Add(room.Summary());
             }
         }
@@ -252,6 +252,19 @@ public sealed class GameServer(TimeProvider time, ILogger<GameServer> logger)
             }
         }
         return names;
+    }
+
+    public RoomSnapshot StartQuickMatch(Guid actor, string playerName, TribeType? tribe)
+    {
+        lock (gate)
+        {
+            var room = new GameRoom(actor, playerName, tribe, time.GetUtcNow());
+            matchmakingQueue.RemoveAll(entry => entry.PlayerId == actor);
+            if (memberships.ContainsKey(actor)) LeaveLocked(actor);
+            rooms.Add(room.Id, room);
+            memberships.Add(actor, room.Id);
+            return room.Snapshot(actor, Online);
+        }
     }
 
     public RoomSnapshot Create(Guid actor, string playerName, TribeType? tribe, string name, RoomSettings settings)

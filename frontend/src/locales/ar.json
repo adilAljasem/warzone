@@ -1120,6 +1120,8 @@
     ["^(.*?) eliminated (.*?)'s kingdom!$", "أسقط $1 مملكة $2 وأخرجه من المعركة!"],
     ["^(.*?) conquered a province from (.*?)!$", "انتزع $1 مقاطعة من $2!"],
     ["^(.*?) razed (.*?)'s settlement to ruins!$", "أحرق $1 قرية $2 وسوّاها بالأرض!"],
+    ["^Crown Keep is open! Hold it uncontested for 10 points per second[.]$", "فُتحت قلعة التاج! انفرد بها لتكسب 10 نقاط كل ثانية."],
+    ["^(.*?) controls Crown Keep! [+]10 points per second[.]$", "يسيطر $1 على قلعة التاج ويكسب 10 نقاط كل ثانية."],
     ["^Crown Keep has opened! Hold the center for 5 minutes to claim victory!$", "فتحت قلعة التاج في قلب الوادي! سيطر عليها 5 دقائق لحسم النصر!"],
     ["^(.*?) seized Crown Keep! Stop them before 5:00!$", "استولى $1 على قلعة التاج! أوقفوه قبل اكتمال الـ 5 دقائق!"],
     ["^Alliance broken: your stationed reinforcements are returning home\\.$", "نُقض التحالف: قوات تعزيزك المتمركزة في طريقها للعودة إلى قريتك."],

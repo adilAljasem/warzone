@@ -1,0 +1,59 @@
+#welcome-actions #quick-play {
+    grid-column: 1/-1;
+    display: grid;
+    place-content: center;
+    gap: 2px;
+    min-height: 56px;
+    background: linear-gradient(165deg,#fff1b7,#edc476 60%,#d4a054);
+    box-shadow: inset 0 1px #fff7d1, 0 4px 16px #07180f66;
+    color: #202d20;
+    border: 1px solid #ffdf94;
+    font-size: 17px;
+    line-height: 1.25;
+    text-shadow: none;
+}
+#welcome-actions #quick-play small { font-size: 12px; font-weight: 600; color: #394629 }
+#welcome-actions #quick-play:hover { filter: brightness(1.08) }
+#welcome.away #quick-play, #game.has-drawer #quick-coach { display: none }
+#welcome-actions #find-match {
+    min-height: 36px;
+    background: #173930;
+    color: #ffe1a6;
+    border: 1px solid #e6bf7666;
+    box-shadow: none;
+    font-size: 14px;
+}
+#quick-coach {
+    position: absolute;
+    z-index: 15;
+    top: 76px;
+    right: 14px;
+    width: min(266px, 44vw);
+    color: #fff2ce;
+    border: 1px solid #e0b87088;
+    background: linear-gradient(145deg,#173b32f7,#0b1e1cf5);
+    border-radius: 14px;
+    box-shadow: 0 6px 25px #00161155;
+    text-align: start;
+    font-size: 15px;
+}
+#quick-coach button { width: 100%; min-height: 32px; font-size: 13px }
+#quick-coach [data-action=quick-toggle] {
+    display: flex;
+    justify-content: space-between;
+    padding: 5px 11px;
+    font-size: 12px;
+    color: #f6d895;
+    background: transparent;
+    box-shadow: none;
+    border: 0;
+}
+#quick-coach > div { padding: 0 11px 10px }
+#quick-coach p { margin: 4px 0 8px; color: #dce8dc; font-size: 13px; line-height: 1.45 }
+#quick-coach small, #quick-coach bdi { color: #ffda88; font-variant-numeric: tabular-nums }
+@media (max-height: 550px), (max-width: 700px) {
+    #welcome-actions #quick-play { min-height: 43px; font-size: 15px; padding: 3px }
+    #quick-coach { top: 66px; right: 6px; width: min(218px,48vw); font-size: 13px }
+    #quick-coach p, #quick-coach button { font-size: 12px }
+    #quick-coach [data-action=quick-toggle] { min-height: 26px; padding: 4px 8px; font-size: 11px }
+}

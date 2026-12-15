@@ -253,7 +253,6 @@ html.is-mobile-landscape .drawer,
 html.is-mobile-landscape .work-queue,
 html.is-mobile-landscape .command-deck,
 html.is-mobile-landscape .spectator-bar,
-html.is-mobile-landscape .achievement,
 html.is-mobile-landscape .toast,
 html.is-mobile-landscape .welcome-card,
 html.is-mobile-landscape .unit-tooltip,
@@ -464,42 +463,6 @@ html.is-mobile-landscape .important-alert strong {
 html.is-mobile-landscape .important-alert strong small {
     font-size: 9px;
     margin-top: 1px;
-}
-
-/* Progression / Achievement Notification: sleek compact pill, never huge */
-html.is-mobile-landscape .achievement {
-    top: calc(var(--top-hud-offset, 46px) + var(--events-offset, 0px) + 4px);
-    left: 50%;
-    transform: translateX(-50%);
-    width: max-content;
-    max-width: min(320px, calc(100vw / var(--eff-scale) - 24px));
-    grid-template-columns: 26px 1fr 22px;
-    gap: 8px;
-    padding: 7px 10px;
-    border-radius: 10px;
-    align-items: center;
-}
-
-html.is-mobile-landscape .achievement > span {
-    width: 26px;
-    height: 26px;
-    font-size: 15px;
-}
-
-html.is-mobile-landscape .achievement strong {
-    font-size: 11.5px;
-}
-
-html.is-mobile-landscape .achievement p {
-    font-size: 10px;
-    line-height: 1.35;
-    margin-top: 2px;
-}
-
-html.is-mobile-landscape .achievement button {
-    width: 22px;
-    height: 22px;
-    font-size: 16px;
 }
 
 /* Left Column: Alliance Invites, Scoreboard, Compact Zoom Strip & Chat Pill */

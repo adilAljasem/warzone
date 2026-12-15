@@ -31,6 +31,7 @@ import { initMobileShell, isMobilePhone } from "./mobile-shell";
 import "./mobile.css";
 import "./compact.css";
 import "./realm-menu.css";
+import "./quick-match.css";
 interface Resources {
     wood: number;
     iron: number;
@@ -43,6 +44,7 @@ interface Target {
     requiredBuildingLevel: number;
     unlocked: boolean;
     trainingSpeedBonusPercent: number;
+    trainedCount: number;
     id: string;
     name: string;
     kind: string;
@@ -135,6 +137,7 @@ interface Snapshot {
         rankings: RankView[];
     } | null;
     isSpectator?: boolean;
+    isQuickMatch?: boolean;
     spectators?: SpectatorInfo[];
     speedMultiplier?: number;
     maskBots?: boolean;
@@ -300,6 +303,11 @@ try { returnedToMenu = sessionStorage.getItem('warzone.returned-to-menu') === 't
 const resumeMatch = document.createElement('section'); resumeMatch.id = 'resume-match'; resumeMatch.hidden = true;
 resumeMatch.innerHTML = '<p class="menu-note">Your match is still running. Return whenever you are ready.</p><button id="resume-game" class="primary wide">Resume match</button>';
 el('find-match').before(resumeMatch);
+const quickPlay = document.createElement("button");
+quickPlay.id = "quick-play";
+quickPlay.type = "button";
+quickPlay.dataset.noTranslate = "";
+el("find-match").before(quickPlay);
 let searchingMatch = false, matchReadyState = false, searchStartedAt = 0, searchTimerId = 0, matchReadyTimerId = 0;
 let pendingReadySnapshot: Snapshot | null = null;
 function formatSearchTimer(seconds: number): string {
@@ -321,9 +329,10 @@ function syncLiveGamesBadge() {
 function syncWelcomeMatchmakingUi() {
     const isAr = currentLanguage() === "ar";
     const findLabel = document.getElementById("find-match-label");
-    if (findLabel) findLabel.textContent = isAr ? "ابحث عن مباراة · 30 دقيقة" : "Find a match · 30 min";
+    if (findLabel) findLabel.textContent = isAr ? "مباراة كلاسيكية · 30 دقيقة" : "Classic match · 30 min";
+    quickPlay.innerHTML = `<strong>${isAr ? "العب الآن · 7 دقائق" : "Play now · 7 min"}</strong><small>${isAr ? "جولة إرشادية ضد 3 بوتات سهلة" : "Guided match against 3 easy bots"}</small>`;
     const tagline = document.getElementById("welcome-tagline");
-    if (tagline) tagline.textContent = isAr ? "مباريات حاسمة في 30 دقيقة · 5 حضارات · تحالفات وخيانات" : "30-Min Fast Battles · 5 Civilizations · Alliances & Betrayals";
+    if (tagline) tagline.textContent = isAr ? "اختر حضارتك، طوّر قريتك ونافس على التاج" : "Choose your civilization, build your village and compete for the crown";
     const title = document.getElementById("matchmaking-title");
     const sub = document.getElementById("matchmaking-sub");
     if (matchReadyState) {
@@ -626,6 +635,10 @@ function syncWorldBroadcast(snapshot: Snapshot | null) {
     if (!activeBroadcast && broadcastQueue.length > 0) showNextBroadcast();
 }
 
+function keepProgress(seconds: number) {
+    if (!state?.isQuickMatch) return `${time(seconds)} / 5:00`;
+    return currentLanguage() === "ar" ? "10 نقاط/ث" : "10 pts/s";
+}
 function renderLiveStandingsHud() {
     const box = document.getElementById("live-standings-hud");
     if (!box) return;
@@ -648,7 +661,7 @@ function renderLiveStandingsHud() {
     const keepTimer = !keep.active
         ? time(Math.max(0, unlockSeconds - now()))
         : keep.controllerId
-            ? `${time(keep.captureProgress)} / 5:00`
+            ? keep.contested && state.isQuickMatch ? "—" : keepProgress(keep.captureProgress)
             : (isAr ? "هاجم الآن" : "Claim now");
     const keepPct = keep.active ? Math.min(100, (keep.captureProgress / 300) * 100) : Math.min(100, (now() / Math.max(1, unlockSeconds)) * 100);
     const keepCls = keep.contested ? "contested" : keep.active ? "active" : "";
@@ -679,7 +692,7 @@ function renderLiveStandingsHud() {
     patchHtml(box, `<div class="lsh-head">
         <button type="button" class="lsh-keep-btn ${keepCls}" data-action="focus-castle" title="${isAr ? "اضغط لعرض قلعة التاج" : "Click to inspect Crown Keep"}">
             <span class="lsh-keep-top"><strong>${esc(keepLabel)}</strong><b dir="ltr">${esc(keepTimer)}</b></span>
-            <span class="lsh-keep-bar"><i style="width:${keepPct.toFixed(1)}%"></i></span>
+            ${state.isQuickMatch && keep.active ? "" : `<span class="lsh-keep-bar"><i style="width:${keepPct.toFixed(1)}%"></i></span>`}
         </button>
         <button type="button" class="lsh-toggle" data-action="toggle-live-hud" aria-label="${isAr ? "طي أو توسيع الترتيب" : "Collapse or expand standings"}" title="${isAr ? "طي / توسيع" : "Minimize / Expand"}">${liveHudCollapsed ? "+" : "−"}</button>
     </div>${rowsHtml}`);
@@ -1139,10 +1152,15 @@ function buildTutorialContext(): TutorialContext | null {
     };
 }
 function syncTutorial() {
+    if (state?.isQuickMatch) return;
     if (state?.isSpectator) { gameTutorial.stop(); return; }
     gameTutorial.sync(buildTutorialContext());
 }
-const gameGuide: GameGuide = new GameGuide(() => { gameTutorial.replay(buildTutorialContext()); });
+function replayGuide() {
+    if (state?.isQuickMatch) { coachCollapsed = false; renderQuickCoach(); }
+    else gameTutorial.replay(buildTutorialContext());
+}
+const gameGuide: GameGuide = new GameGuide(replayGuide);
 const gameTutorial: GameTutorial = new GameTutorial(
     beacon => map.setTutorialBeacon(beacon),
     () => { gameGuide.setTribe(currentTribe()); gameGuide.open(); }
@@ -1167,7 +1185,7 @@ const gameMenu = new GameMenu(gameAudio, () => state?.status ?? null, async () =
     gameGuide.setTribe(currentTribe());
     gameGuide.open();
 }, () => {
-    gameTutorial.replay(buildTutorialContext());
+    replayGuide();
 }, {
     isOpen: () => debugOverlay.isOpen(),
     toggle: () => debugOverlay.toggle()
@@ -1603,6 +1621,8 @@ function renderVictoryOverlay(snapshot: Snapshot | null) {
     const isAr = currentLanguage() === "ar";
     const names = snapshot.result.winnerIds.map(owner).join(isAr ? " و " : " & ") || (isAr ? "لا يوجد" : "None");
     const youWon = snapshot.result.winnerIds.includes(snapshot.you);
+    const rank = snapshot.result.rankings.findIndex(row => row.playerId === snapshot.you);
+    const personal = snapshot.result.rankings[rank];
     const reasonText = snapshot.result.reason === "CrownKeep"
         ? (isAr ? "السيطرة المتواصلة على قلعة التاج" : "Crown Keep held for 5 continuous minutes")
         : snapshot.result.reason === "Domination"
@@ -1620,7 +1640,11 @@ function renderVictoryOverlay(snapshot: Snapshot | null) {
             <span class="victory-kicker">${youWon ? (isAr ? "مبارك لك الانتصار!" : "VICTORY ACHIEVED!") : (isAr ? "نهاية المعركة" : "MATCH COMPLETE")}</span>
             <h1 class="victory-winner-title">${isAr ? (snapshot.result.winnerIds.length > 1 ? `الفائزون: ${esc(names)}` : `الفائز: ${esc(names)}`) : (snapshot.result.winnerIds.length > 1 ? `Winners: ${esc(names)}` : `Winner: ${esc(names)}`)}</h1>
             <p class="victory-reason">${esc(reasonText)}</p>
+            ${snapshot.isQuickMatch && personal ? `<p>${isAr
+                ? `مركزك ${rank + 1} من 4 · ${personal.score} نقطة · سيطرت على التاج ${time(personal.castleSeconds)}`
+                : `Rank ${rank + 1} of 4 · ${personal.score} points · Crown held ${time(personal.castleSeconds)}`}</p>` : ""}
             <div class="victory-actions">
+                ${snapshot.isQuickMatch ? button(isAr ? "جولة أخرى · 7 دقائق" : "Play again · 7 min", "quick-replay", "", "primary") : ""}
                 <button type="button" class="primary" data-action="victory-standings">${isAr ? "عرض جدول الترتيب" : "View standings"}</button>
                 <button type="button" class="quiet" data-action="dismiss-victory">${isAr ? "إغلاق" : "Close"}</button>
                 <button type="button" class="quiet" data-action="leave">${isAr ? "مغادرة الروم" : "Leave realm"}</button>
@@ -1638,6 +1662,7 @@ function render(snapshot: Snapshot | null) {
         return;
     } const previous = state; state = snapshot; if (snapshot && returnedToMenu) setReturnedToMenu(false); gameAudio.update(snapshot); mobileShell.setMatchActive(snapshot?.status === "Running"); clockReceived = performance.now(); el("welcome").hidden = !!snapshot || panel === "rooms" || panel === "online-players"; if (!snapshot) {
             pendingSnapshot = null;
+            renderQuickCoach();
             selectedArmies = []; oasisUnitSelection = null; focusedMatchId = ""; dismissedVictoryMatchId = ""; renderVictoryOverlay(null);
             closeRadial(); renderCursorBadge(el("map-cursor-badge"), "none", null); map.setSelectedArmies([], []);
             patchHtml(el('resources'), ''); el('muster-hud').hidden = true; el('village-biome').hidden = true;
@@ -1666,7 +1691,7 @@ function render(snapshot: Snapshot | null) {
             chatOpen = false;
             lastReadChatId = snapshot.chat?.at(-1)?.id;
             if (snapshot.isSpectator) notice(currentLanguage() === "ar" ? "دخلت المباراة بوضع المشاهدة 👁" : "Joined match in Spectator mode 👁");
-            else if (GameTutorial.isDone()) notice(t("Select your village to manage buildings. Capture oases to increase production."));
+            else if (!snapshot.isQuickMatch && GameTutorial.isDone()) notice(t("Select your village to manage buildings. Capture oases to increase production."));
         } if (snapshot.status === "Lobby") {
             focusedMatchId = ""; dismissedVictoryMatchId = "";
             if (panel !== "lobby") openPanel("lobby");
@@ -1749,7 +1774,7 @@ function render(snapshot: Snapshot | null) {
         try {
             map.setAlliances(snapshot.alliances ?? [], snapshot.you);
             syncMapSelections();
-            map.update(snapshot.world, snapshot.players, snapshot.you, snapshot.status === "Lobby" ? snapshot.settings.capacity : undefined, snapshot.elapsedSeconds);
+            map.update(snapshot.world, snapshot.players, snapshot.you, snapshot.status === "Lobby" ? snapshot.settings.capacity : undefined, snapshot.elapsedSeconds, snapshot.status === "Running" ? snapshot.speedMultiplier ?? 1 : 0);
         } catch (err) {
             console.error("Map update error:", err);
         }
@@ -2308,13 +2333,108 @@ async function executeRtsOrder(actionId: RadialActionId, target: MapSelection) {
         notice(isAr ? "الجيوش المحددة لا تحتوي على وحدات كشافة." : "None of the selected armies contain scouts.", true);
     }
 }
+let coachMatch = "", coachCollapsed = false;
+let quickOrder: { key: string; run: () => Promise<void> } | null = null;
+function renderQuickCoach() {
+    const card = el("quick-coach");
+    const match = state, eco = match?.economy, world = match?.world, war = world?.warfare;
+    const me = war?.rankings.find(r => r.playerId === match?.you);
+    quickOrder = null;
+    if (!match?.isQuickMatch || match.status !== "Running" || !eco || !world || !war || me?.eliminated) {
+        if (coachMatch) { map.setTutorialBeacon(null); coachMatch = ""; card.hidden = true; }
+        return;
+    }
+    if (coachMatch !== match.id) {
+        gameTutorial.stop();
+        coachMatch = match.id;
+        coachCollapsed = false;
+    }
+    const ar = currentLanguage() === "ar";
+    const say = (en: string, arabic: string) => ar ? arabic : en;
+    const keep = war.castle;
+    const home = ownedVillages().find(v => v.id === eco.villageId);
+    const hall = eco.targets.find(t => t.name === "MainHall");
+    const troop = eco.targets.find(t => t.unitId && role(t.unitId) === "infantry");
+    const unit = troop?.unitId;
+    const available = unit ? eco.garrison[unit] ?? 0 : 0;
+    const armies = ownArmies().filter(a => a.order !== "Returning");
+    const distance = (p: {x:number; y:number}) => home ? Math.hypot(p.x-home.position.x, p.y-home.position.y) : Infinity;
+    const oasis = world.oases.filter(o => !o.ownerId && !o.burnedRemainingSeconds)
+        .sort((a,b) => distance(a.position)-distance(b.position))[0];
+    const sent = armies.some(a => world.oases.some(o => o.id === a.targetId));
+    const queued = eco.jobs.find(j => j.targetId === troop?.id);
+    const capturing = armies.some(a => a.targetId === keep.id) || keep.claimantId === match.you;
+    const held = keep.controllerId === match.you;
+    const firstOasis = !keep.active && !eco.ownedOases && !sent && oasis;
+    let step = 3, title = say("Prepare for the crown", "استعد للتاج");
+    let hint = say("Train infantry in the barracks. The highest score wins.", "درّب المشاة في الثكنة. يفوز صاحب أعلى نقاط.");
+    let target = keep.active ? keep : firstOasis || home;
+    let cta = "";
+    function order(label: string, key: string, run: () => Promise<void>) {
+        quickOrder = { key, run };
+        cta = button(label, "quick-order", key, "primary", !running());
+    }
+    function recruit() {
+        if (queued) {
+            cta = `<small>${say("Training", "جارٍ التدريب")} · <bdi data-deadline="${queued.completesAt}"></bdi></small>`;
+        } else if (troop?.unlocked && affordable(troop.trainingCost, 10)) {
+            order(say("Train 10 infantry", "درّب 10 مشاة"), troop.id, async () => { await command("Train", troop.id, {quantity:10}); });
+        } else cta = `<small>${say("Waiting for resources", "بانتظار الموارد")}</small>`;
+    }
+    if (!keep.active && hall?.level === 1 && affordable(hall.upgradeCost)) {
+        step = 1;
+        target = home;
+        title = say("Build your village", "طوّر قريتك");
+        hint = say("Upgrade the main hall to unlock stronger buildings. Highest score wins.", "ارفع مستوى القاعة الرئيسية لتطوّر باقي المباني. يفوز صاحب أعلى نقاط.");
+        order(say("Upgrade hall to level 2", "طوّر القاعة للمستوى 2"), hall.id, async () => { await command("Upgrade", hall.id); });
+    } else if (firstOasis || keep.active) {
+        step = keep.active ? 4 : 2;
+        const goal = firstOasis || keep;
+        title = firstOasis ? say("Claim your first oasis", "سيطر على أول واحة")
+            : held ? say("Defend the crown", "دافع عن التاج")
+            : capturing ? say("Contest the crown", "نافس على التاج") : say("Take the Crown Keep", "سيطر على قلعة التاج");
+        hint = firstOasis ? say("Oases boost production. Your troops will capture this one on arrival.", "الواحات تزيد الإنتاج. يبدأ جنودك بالسيطرة على الواحة عند وصولهم.")
+            : say("Hold the keep uncontested for +10 points per second. Highest score wins.", "انفرد بالقلعة لتكسب 10 نقاط كل ثانية. يفوز صاحب أعلى نقاط.");
+        const count = Math.min(available, firstOasis ? 10 : 40);
+        if (unit && count >= 10 && ((!capturing && !held) || available >= 20)) {
+            const label = firstOasis ? say("Send 10 to the oasis", "أرسل 10 للواحة") : say(`Send ${count} to the keep`, `أرسل ${count} للقلعة`);
+            order(label, goal.id + count, async () => {
+                if (await command("DispatchArmy", eco.villageId, {
+                    formation: { [unit]: count }, wagons: 0, escorts: 0, enabled: true,
+                    destinationId: goal.id, afterAttack: "Hold", oasisMode: "Capture"
+                })) map.focus(goal.position);
+            });
+        } else recruit();
+    } else {
+        if (eco.ownedOases) title = say("Oasis secured!", "الواحة تحت سيطرتك!");
+        else if (sent) title = say("Your troops are on the way", "جنودك في الطريق");
+        hint = say("Build up your infantry. The keep opens in", "جهّز المشاة. تفتح قلعة التاج خلال") +
+            ` <bdi data-deadline="${match.elapsedSeconds + match.shieldRemainingSeconds}"></bdi>`;
+        const barracks = eco.targets.find(t => t.name === "Barracks");
+        if (eco.ownedOases && barracks?.level === 1 && hall && hall.level > 1 && affordable(barracks.upgradeCost)) {
+            hint = say("Upgrade the barracks for faster training. The keep opens in", "طوّر الثكنة لتسرّع التدريب. تفتح القلعة خلال") +
+                ` <bdi data-deadline="${match.elapsedSeconds + match.shieldRemainingSeconds}"></bdi>`;
+            order(say("Upgrade barracks", "طوّر الثكنة"), barracks.id, async () => { await command("Upgrade", barracks.id); });
+        } else recruit();
+    }
+    card.hidden = false;
+    card.dir = ar ? "rtl" : "ltr";
+    map.setTutorialBeacon(coachCollapsed || !target ? null : {id:target.id, position:target.position});
+    patchHtml(card, `<button data-action="quick-toggle" aria-expanded="${!coachCollapsed}">
+        <span>${say("Objective", "هدفك")} · <bdi>${step}/4</bdi></span>
+        <span>${Math.floor(me?.score ?? 0)} ${say("pts", "نقطة")}　${coachCollapsed ? "+" : "−"}</span></button>
+        ${coachCollapsed ? "" : `<div><strong>${title}</strong><p>${hint}</p>${cta}</div>`}`);
+}
+
 function renderTimers() {
     if (!state)
         return;
     const elapsed = now();
+    renderQuickCoach();
     const mult = state.speedMultiplier && state.speedMultiplier > 1 ? ` · x${state.speedMultiplier}` : "";
     const spec = state.isSpectator ? " · 👁" : "";
-    el("match-clock").textContent = state.status === "Running" ? `${time(elapsed)} · ${t(state.shieldRemainingSeconds > 0 ? "Protected" : "Open frontier")}${mult}${spec}` : `${t(state.status)}${mult}${spec}`;
+    const clock = state.isQuickMatch ? state.remainingSeconds - (elapsed - state.elapsedSeconds) : elapsed;
+    el("match-clock").textContent = state.status === "Running" ? `${time(clock)} · ${t(state.shieldRemainingSeconds > 0 ? "Protected" : "Open frontier")}${mult}${spec}` : `${t(state.status)}${mult}${spec}`;
     document.querySelectorAll<HTMLElement>("[data-deadline]").forEach(item => item.textContent = time(Number(item.dataset.deadline) - elapsed));
     document.querySelectorAll<HTMLProgressElement>('[data-training-start]').forEach(bar => { const start = Number(bar.dataset.trainingStart), end = Number(bar.dataset.trainingEnd); bar.value = Math.min(1, Math.max(0, (elapsed - start) / Math.max(.01, end - start))); });
     if (pointerPressed) return;
@@ -2811,7 +2931,8 @@ function castlePanel() {
         <div class="battle-line">
             <strong>${isAr ? "حالة قلعة التاج" : "Crown Keep status"}</strong>
             <p>${statusText}</p>
-            ${keep.active ? `<div class="stat-line"><span>${isAr ? "مدة السيطرة" : "Continuous hold"}</span><b>${time(keep.captureProgress)} / 5:00</b></div><div class="meter"><i style="width:${pct}%"></i></div>` : ""}
+            ${state?.isQuickMatch ? `<p>${isAr ? "انفرد بالقلعة لتكسب 10 نقاط كل ثانية." : "Hold the keep uncontested for 10 points per second."}</p>`
+                : keep.active ? `<div class="stat-line"><span>${isAr ? "مدة السيطرة" : "Continuous hold"}</span><b>${keepProgress(keep.captureProgress)}</b></div><div class="meter"><i style="width:${pct}%"></i></div>` : ""}
         </div>
         <div class="panel-footer">
             ${button(isAr ? "هجوم / احتلال القلعة" : "Attack / Capture Keep", "plan-castle-attack", keep.id, "primary wide", !running() || !keep.active)}
@@ -2856,7 +2977,7 @@ function standingsPanel() {
                 ? (isAr ? "الهيمنة الكاملة على الخريطة" : "Total domination")
                 : (isAr ? "انتهاء وقت المباراة — الفوز بأعلى نقاط" : "Match time expired — Score victory"))
         : "";
-    return `${pendingAllianceRequests()}${state!.result ? `<div class="victory"><h3>${state!.result.winnerIds.includes(state!.you) ? (isAr ? "انتصرت!" : "Victory!") : (isAr ? "انتهت المباراة" : "Match complete")}</h3><div class="victory-winner-inline">${isAr ? (state!.result.winnerIds.length > 1 ? `الفائزون: ${esc(winnerNames)}` : `الفائز: ${esc(winnerNames)}`) : (state!.result.winnerIds.length > 1 ? `Winners: ${esc(winnerNames)}` : `Winner: ${esc(winnerNames)}`)}</div><p class="muted">${esc(resultReasonLabel)}</p></div>` : `<div class="battle-line"><strong>${isAr ? "قلعة التاج" : "Crown Keep"}</strong><p>${keep.active ? `${keep.contested ? (isAr ? "متنازع عليها (متوقف)" : "Contested (Paused)") : keep.controllerId ? (isAr ? "المسيطر: " : "Ruler: ") + esc(owner(keep.controllerId)) : (isAr ? "مفتوحة" : "Open")} · ${time(keep.captureProgress)} / 5:00` : `${isAr ? `تفتح عند ${time(unlockSeconds)}` : `Opens at ${time(unlockSeconds)}`} (${time(Math.max(0, unlockSeconds - now()))})`}</p>${keep.active ? button(isAr ? "هجوم / احتلال القلعة" : "Attack / Capture Keep", "plan-castle-attack", keep.id, "primary wide", !running()) : ""}</div>`}<div>${ranks.slice(page * 6, page * 6 + 6).map((r, i) => `<div class="rank-row ${r.playerId === state!.you ? "own" : ""}"><span>${page * 6 + i + 1}</span><span>${esc(owner(r.playerId))}${rankAllianceControl(r.playerId, r.eliminated)}<small>${r.eliminated ? "Eliminated" : `${r.settlements} provinces · ${r.kills} kills · ${r.wounded} wounded`}</small></span><strong>${r.score.toLocaleString()}</strong></div>`).join("")}</div>${pager(ranks.length)}${state!.status !== "Running" ? button("Leave realm", "leave", "", "quiet wide") : ""}`;
+    return `${pendingAllianceRequests()}${state!.result ? `<div class="victory"><h3>${state!.result.winnerIds.includes(state!.you) ? (isAr ? "انتصرت!" : "Victory!") : (isAr ? "انتهت المباراة" : "Match complete")}</h3><div class="victory-winner-inline">${isAr ? (state!.result.winnerIds.length > 1 ? `الفائزون: ${esc(winnerNames)}` : `الفائز: ${esc(winnerNames)}`) : (state!.result.winnerIds.length > 1 ? `Winners: ${esc(winnerNames)}` : `Winner: ${esc(winnerNames)}`)}</div><p class="muted">${esc(resultReasonLabel)}</p></div>` : `<div class="battle-line"><strong>${isAr ? "قلعة التاج" : "Crown Keep"}</strong><p>${keep.active ? `${keep.contested ? (isAr ? "متنازع عليها (متوقف)" : "Contested (Paused)") : keep.controllerId ? (isAr ? "المسيطر: " : "Ruler: ") + esc(owner(keep.controllerId)) : (isAr ? "مفتوحة" : "Open")} · ${keepProgress(keep.captureProgress)}` : `${isAr ? `تفتح عند ${time(unlockSeconds)}` : `Opens at ${time(unlockSeconds)}`} (${time(Math.max(0, unlockSeconds - now()))})`}</p>${keep.active ? button(isAr ? "هجوم / احتلال القلعة" : "Attack / Capture Keep", "plan-castle-attack", keep.id, "primary wide", !running()) : ""}</div>`}<div>${ranks.slice(page * 6, page * 6 + 6).map((r, i) => `<div class="rank-row ${r.playerId === state!.you ? "own" : ""}"><span>${page * 6 + i + 1}</span><span>${esc(owner(r.playerId))}${rankAllianceControl(r.playerId, r.eliminated)}<small>${r.eliminated ? "Eliminated" : `${r.settlements} provinces · ${r.kills} kills · ${r.wounded} wounded`}</small></span><strong>${r.score.toLocaleString()}</strong></div>`).join("")}</div>${pager(ranks.length)}${state!.status !== "Running" ? button("Leave realm", "leave", "", "quiet wide") : ""}`;
 }
 function roomBrowser(ar: boolean) {
     const seats = (r: RoomSummary) => r.humans + r.bots;
@@ -3605,6 +3726,13 @@ document.addEventListener("click", event => {
     if (!b || b.disabled)
         return;
     const action = b.dataset.action, id = b.dataset.id ?? "";
+    if (b.classList.contains("building-upgrade")) hideUpgradeCostTip();
+    if (action === "quick-replay") { startQuickMatch(); return; }
+    if (action === "quick-toggle") { coachCollapsed = !coachCollapsed; renderQuickCoach(); return; }
+    if (action === "quick-order") {
+        if (quickOrder && id === quickOrder.key && running()) void perform(quickOrder.run, true);
+        return;
+    }
     if (action === "room-filter" || action === "show-create") {
         if (action === "room-filter") roomFilter = id;
         else creatingRoom = !creatingRoom;
@@ -4368,6 +4496,16 @@ el("cancel-matchmaking").onclick = () => {
         void connection.invoke("CancelMatchmaking").catch(() => { /* ignore cancel error */ });
 };
 el("multiplayer").onclick = () => void perform(async () => { roomList = await connection.invoke<RoomSummary[]>("ListRooms"); syncLiveGamesBadge(); el("welcome").hidden = true; openPanel("rooms"); }, true);
+function startQuickMatch() {
+    void perform(async () => {
+        const next = await connection.invoke<Snapshot>("StartQuickMatch", el<HTMLInputElement>("player-name").value.trim() || "Commander", el<HTMLInputElement>("tribe").value || "Romans");
+        if (state && state.id !== next.id) render(null);
+        closePanel();
+        setReturnedToMenu(false);
+        render(next);
+    }, true);
+}
+quickPlay.onclick = startQuickMatch;
 el("play-tutorial").onclick = () => void perform(async () => {
     render(await connection.invoke<Snapshot>("CreateRoom", el<HTMLInputElement>("player-name").value, el<HTMLInputElement>("tribe").value, "Sunmeadow Valley (Tutorial)", { capacity: 8, durationMinutes: 30, castleUnlockMinutes: 20, shieldMinutes: 10, resourceSpeed: 2, botCount: 1, botDifficulty: "Easy" }));
     await connection.invoke("SetReady", true);

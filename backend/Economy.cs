@@ -82,6 +82,8 @@ public sealed class Building(BuildingType type, IEnumerable<UpgradeStep> upgrade
 // Repeating troop production and training-tier upgrades use separate commands.
 public sealed class UnitTraining : UpgradeableTarget, IAutoQueueable
 {
+    // Cumulative across snapshots, independent of dispatches, casualties and healing.
+    public int TrainedCount { get; internal set; }
     public bool AutoQueueEnabled { get; private set; }
     internal void SetAutoQueue(bool enabled) => AutoQueueEnabled = enabled;
     public UnitDefinition Unit { get; }
@@ -118,7 +120,7 @@ public sealed record TrainingOrder(Guid TargetId, string Lane, int Quantity, dou
 public sealed record TargetSnapshot(Guid Id, string Name, string Kind, int Level, int MaxLevel, bool Auto,
     Resources? UpgradeCost, Resources? TrainingCost, double? TrainingSeconds, int AutoBatchSize, string? IconUrl = null,
     string? UnitId = null, string? TrainingBuilding = null, int RequiredBuildingLevel = 1,
-    bool Unlocked = true, double TrainingSpeedBonusPercent = 0);
+    bool Unlocked = true, double TrainingSpeedBonusPercent = 0, int TrainedCount = 0);
 public sealed record WoundedGroupSnapshot(Guid? ArmyId, int Total, IReadOnlyDictionary<string, int> Units);
 public sealed record EconomySnapshot(Guid VillageId, Resources Resources, long Capacity, int AutoSlots, int UsedAutoSlots,
     bool FoodShortage, TargetSnapshot[] Targets, TrainingOrder[] Jobs, IReadOnlyDictionary<string, int> Garrison, int Wounded, bool Besieged, ProductionSnapshot[] Production, BiomeType Biome, int OwnedOases, double[] OasisBonuses, int ReservedTradeWagons, WoundedGroupSnapshot[]? WoundedGroups = null);
@@ -140,6 +142,12 @@ public sealed class VillageEconomy
     private double healingProgress;
     internal double BotResourceMultiplier { get; private set; } = 1.0;
     internal double BotTrainingSpeedMultiplier { get; private set; } = 1.0;
+    private double trainingPace = 1;
+    internal void EnableQuickStart()
+    {
+        trainingPace = 2;
+        AddResources(new(1000, 1000, 1000, 1000));
+    }
     internal double BotBuildCostMultiplier { get; private set; } = 1.0;
     internal long BotCapacityMultiplier { get; private set; } = 1L;
     internal void SetHardBotBonuses(bool enabled, bool fairSkillOnly = false)
@@ -291,7 +299,7 @@ public sealed class VillageEconomy
     private double TrainingSeconds(UnitTraining target, int count) => Math.Max(.25,
         target.Unit.TrainingDuration.TotalSeconds * count * bonuses.TrainingTimeMultiplier
         / ((1 + TrainingRules.SpeedBonusPercent(Facility(target), BuildingLevel(Facility(target))) / 100)
-            * (1 + .05 * (target.Level - 1)) * BotTrainingSpeedMultiplier));
+            * (1 + .05 * (target.Level - 1)) * BotTrainingSpeedMultiplier * trainingPace));
     internal void Pay(Resources cost)
     {
         if (!Resources.Covers(cost)) throw new GameRuleException("resources", "Not enough resources.");
@@ -533,6 +541,7 @@ public sealed class VillageEconomy
         {
             var training = (UnitTraining)Find(job.TargetId);
             garrison[training.Unit.UnitId] = garrison.GetValueOrDefault(training.Unit.UnitId) + job.Quantity;
+            training.TrainedCount += job.Quantity;
             jobs.Remove(job);
             OnEvent?.Invoke("train", $"{job.Quantity} {TargetName(training)} ready for duty.", now, null);
         }
@@ -577,7 +586,7 @@ public sealed class VillageEconomy
                 training?.Unit.UnitId, training is null ? null : Facility(training).ToString(), training?.Unit.RequiredBuildingLevel ?? 1,
                 training is null || Unlocked(training),
                 target is Building facility && facility.Type is BuildingType.Barracks or BuildingType.Stable or BuildingType.SiegeWorkshop or BuildingType.MainHall
-                    ? TrainingRules.SpeedBonusPercent(facility.Type, facility.Level) : 0);
+                    ? TrainingRules.SpeedBonusPercent(facility.Type, facility.Level) : 0, training?.TrainedCount ?? 0);
         }).ToArray(), jobs.ToArray(), new Dictionary<string, int>(garrison), wounded.Sum(x => x.Count), Besieged, Production(resourceSpeed), Biome, OwnedOases, (double[])OasisBonuses.Clone(), ReservedTradeWagons,
         wounded.GroupBy(x => x.ArmyId)
             .Select(g => new WoundedGroupSnapshot(
