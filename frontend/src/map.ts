@@ -1,3 +1,4 @@
+import { visibleRoute } from './map-routes';
 import { motionTimestamp, marchPosition, reconcileMarch, type March } from './march';
 import { drawFocus, drawUpgrade, MarchRoutes } from './map-effects';
 import { armyFigureCount, armyFigures, armyFigureLayout, armyFlagCount, armyFlagSlots, combineBattleSide, isDemolishing, isSmoking, type CombinedArmyMember } from './army-visual';
@@ -235,6 +236,7 @@ export class WorldMap {
     this.cameraMoveHandler?.();
   }
   home() { this.flight = undefined; this.zoomFactor = 1; this.pan = { x: 0, y: 0 }; this.applyCamera(); this.cameraMoveHandler?.(); }
+  panTo(point: Point) { this.focus(point, this.zoomFactor); }
   focus(point: Point, zoom = 3.2) {
     if (!this.ready) {
       this.pendingFocus = { point, zoom };
@@ -664,7 +666,7 @@ export class WorldMap {
         ms.at = nowMs;
         ms.duration = interpDuration;
         ms.moving = !city.besieged && Math.hypot(city.position.x - city.relocateTarget.x, city.position.y - city.relocateTarget.y) > 0.5;
-        if (city.ownerId === viewer || this.alliedOwners.has(city.ownerId)) {
+        if (city.ownerId === viewer) {
           this.paths.draw(p, dest, 0xf4cf77, 2.2);
         }
       }
@@ -904,33 +906,9 @@ export class WorldMap {
       const pickTarget = (isMerged && group ? group.find(m => m.ownerId === viewer) ?? entity : entity);
       const pickIsArmy = "soldiers" in pickTarget;
       this.picks.push({ id: pickTarget.id, kind: pickIsArmy ? "army" : "convoy", name: pickIsArmy ? "Expedition" : "Supply convoy", position: pickTarget.position, ownerId: pickTarget.ownerId });
-      const friendly = (ownerId: string | null | undefined) => ownerId === viewer || !!ownerId && this.alliedOwners.has(ownerId);
-      const attackingFriendly = isArmy && !friendly(entity.ownerId) && (
-        world.threats?.some(th => th.armyId === entity.id) ||
-        (entity.order === "Capturing" && friendly(world.warfare?.castle?.controllerId)) ||
-        (["Approaching", "Attacking", "Occupying", "Blockading", "Intercepting", "Burning"].includes(entity.order) && (
-          world.oases.some(o => o.id === entity.targetId && friendly(o.ownerId)) ||
-          world.warfare?.settlements.some(c => c.id === entity.targetId && friendly(c.ownerId)) ||
-          world.armies.some(a => a.id === entity.targetId && friendly(a.ownerId)) ||
-          world.convoys.some(c => c.id === entity.targetId && friendly(c.ownerId))
-        ))
-      );
-      const involvesFriendly = friendly(entity.ownerId) ||
-        (isArmy && entity.order === "Reinforcing" && friendly(entity.supportedOwnerId)) ||
-        (!isArmy && friendly(entity.recipientId));
-      const offensiveOrder = isArmy && ["Approaching", "Attacking", "Occupying", "Blockading", "Intercepting", "Burning", "Capturing"].includes(entity.order);
-      if (attackingFriendly) {
-        const targetCity = world.warfare?.settlements.find(c => c.id === entity.targetId && friendly(c.ownerId));
-        const targetOasis = world.oases.find(o => o.id === entity.targetId && friendly(o.ownerId));
-        const dest = targetCity?.position ?? targetOasis?.position ?? entity.destination;
-        if (dest && Math.hypot(entity.position.x - dest.x, entity.position.y - dest.y) > 4)
-          this.paths.draw(position, project(dest), 0xe83b2e, 2.8);
-      } else if (involvesFriendly && entity.destination && Math.hypot(entity.position.x - entity.destination.x, entity.position.y - entity.destination.y) > 4) {
-        const lineColor = !isArmy ? 0xfff3b2
-          : entity.order === "Reinforcing" ? 0x4ade80
-          : offensiveOrder ? 0x60a5fa
-          : 0xf8fafc;
-        this.paths.draw(position, project(entity.destination), lineColor);
+      const route = visibleRoute(entity, world, viewer, this.alliedOwners);
+      if (route && Math.hypot(entity.position.x - route.destination.x, entity.position.y - route.destination.y) > 4) {
+        this.paths.draw(position, project(route.destination), route.color, route.width);
       }
     }
     this.armyLayout.retain(world, liveEntities);

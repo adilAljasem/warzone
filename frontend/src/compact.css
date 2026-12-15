@@ -29,6 +29,29 @@ html:not(.is-mobile-landscape) .welcome-card {
 #play-tutorial svg { width: 17px; height: 17px; flex: none }
 #play-tutorial:hover { background: #357356 }
 
+/* Keep both sides balanced while there is space, then yield to their content. */
+.hud-flank { display: contents }
+.hud:has(.resource) .hud-flank {
+    display: flex;
+    flex: 1 0 0;
+    min-width: max-content;
+    align-items: center;
+    gap: inherit;
+    order: 1;
+}
+.hud:has(.resource) .hud-status {
+    justify-content: flex-end;
+    order: 4;
+}
+.hud #resources:not(:empty) {
+    flex: none;
+    gap: clamp(5px, .55vw, 10px);
+}
+.hud #resources .resource { flex: 0 0 auto }
+html.is-mobile-landscape .hud #resources .resource svg { display: block }
+@media (max-width: 1400px) {
+    html:not(.is-mobile-landscape) .hud:has(.resource) .brand span { display: none }
+}
 /* Reserve space for the clock before allowing resource counters to shrink. */
 html:not(.is-mobile-landscape) .hud {
     height: 54px;
@@ -62,13 +85,15 @@ html:not(.is-mobile-landscape) .hud .muster-hud { padding: 3px 6px; height: 44px
     html:not(.is-mobile-landscape) .hud-btn:has(svg) > span { display: none }
     html:not(.is-mobile-landscape) .hud .resource svg { width: 17px; height: 19px }
 }
-@media (max-width: 980px) {
+@media (max-width: 1160px) {
     html:not(.is-mobile-landscape) .hud { gap: 4px; padding: 3px 5px }
     html:not(.is-mobile-landscape) .hud .resource strong { flex-direction: column; gap: 0; font-size: 13px }
     html:not(.is-mobile-landscape) .hud .resource small { display: none }
     html:not(.is-mobile-landscape) .hud .match-status strong { font-size: 10px }
 }
 @media (max-width: 780px) {
+    html:not(.is-mobile-landscape) .hud .hud-flank { display: contents }
+    html:not(.is-mobile-landscape) .hud #resources { gap: 3px }
     html:not(.is-mobile-landscape) .hud {
         display: grid;
         height: 94px;
@@ -81,12 +106,19 @@ html:not(.is-mobile-landscape) .hud .muster-hud { padding: 3px 6px; height: 44px
     html:not(.is-mobile-landscape) .hud .hud-btn { padding: 4px 6px }
     html:not(.is-mobile-landscape) .hud .language-control { grid-area: 1 / 2; position: static; justify-self: start; z-index: 1 }
     html:not(.is-mobile-landscape) .hud .match-status { grid-area: 1 / 2 / 2 / 5; white-space: normal; padding-inline-start: 58px; text-align: end }
-    html:not(.is-mobile-landscape) .hud .resources { grid-area: 2 / 1 / 3 / 3; min-width: 0 }
-    html:not(.is-mobile-landscape) .hud .resource { flex: 1; height: 44px; padding: 1px; gap: 0 }
+    html:not(.is-mobile-landscape) .hud .resources {
+        grid-area: 2 / 1 / 3 / -1;
+        min-width: 0;
+        margin-inline: 55px;
+        max-width: 390px;
+        justify-self: center;
+        width: calc(100% - 110px);
+    }
+    html:not(.is-mobile-landscape) .hud #resources .resource { flex: 1; height: 44px; padding: 1px; gap: 0 }
     html:not(.is-mobile-landscape) .hud .resource svg { display: none }
     html:not(.is-mobile-landscape) .hud .resource small { display: block; font-size: 9px }
-    html:not(.is-mobile-landscape) .hud .realm-possessions { grid-area: 2 / 3; min-width: 0; overflow-x: auto }
-    html:not(.is-mobile-landscape) .hud .muster-hud { grid-area: 2 / 4; min-width: 0 }
+    html:not(.is-mobile-landscape) .hud .realm-possessions { grid-area: 2 / 1; max-width: 50px; min-width: 0; margin: 0; overflow-x: auto }
+    html:not(.is-mobile-landscape) .hud .muster-hud { grid-area: 2 / 4; max-width: 52px; min-width: 0 }
     html:not(.is-mobile-landscape) .welcome-overlay { padding-top: 52px }
     html:not(.is-mobile-landscape) .hud:has(.resources:empty) { grid-template-rows: 38px; height: 48px }
     html:not(.is-mobile-landscape) .hud:has(.resources:empty) :is(.resources,.realm-possessions) { display:none }

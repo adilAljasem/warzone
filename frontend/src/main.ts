@@ -921,7 +921,7 @@ function selectArmies(ids: string[], mode: "replace" | "toggle" | "clear" = "rep
     syncMapSelections();
     if (focusTarget && selectedArmies.length === 1) {
         const info = armyTroopMap(selectedArmies[0]!);
-        if (info) map.focus(info.position);
+        if (info) map.panTo(info.position);
     }
     if (selectedArmies.length === 1) {
         const onlyId = selectedArmies[0]!;
@@ -2671,7 +2671,7 @@ function highlightDispatchArmy(focus = false) {
     const selected = ownArmies().find(a => a.id === dispatchArmy);
     if (!selected) { map.select(selection); return; }
     map.select({ id: selected.id, kind: "army", name: "Expedition", position: selected.position, ownerId: selected.ownerId });
-    if (focus) map.focus(selected.position);
+    if (focus) map.panTo(selected.position);
 }
 function dispatchArmyLocation() {
     const selected = ownArmies().find(a => a.id === dispatchArmy);
@@ -3805,7 +3805,7 @@ document.addEventListener("click", event => {
     }
     if (action === "inspector-locate") {
         const info = armyTroopMap(id);
-        if (info) map.focus(info.position);
+        if (info) map.panTo(info.position);
         return;
     }
     if (action === "inspector-quick") {
@@ -3872,7 +3872,7 @@ document.addEventListener("click", event => {
         return;
     }
     if (action === 'attack-objective') { if (objectiveAllowed(id)) { attackObjective = id; renderProvisions(); } return; }
-    if (action === 'event-army') { const a = state?.world?.armies.find(a => a.id === id); if (a) { selection = { ...a, kind: 'army', name: owner(a.ownerId) }; map.focus(a.position); if (a.ownerId === state?.you) { selectArmies([id], "replace", false); } else { openPanel('army', id); } } return; }
+    if (action === 'event-army') { const a = state?.world?.armies.find(a => a.id === id); if (a) { selection = { ...a, kind: 'army', name: owner(a.ownerId) }; map.panTo(a.position); if (a.ownerId === state?.you) { selectArmies([id], "replace", false); } else { openPanel('army', id); } } return; }
     if (action === 'dismiss-alert' || action === 'read-alerts') { for (const a of state?.world?.alerts ?? []) if (action === 'read-alerts' || a.id === Number(id)) alertInbox.dismiss(a.id); renderImportantAlerts(); if (panel === 'alerts') renderDrawer(true); return; }
     if (action === 'all-alerts') { openPanel('alerts'); return; }
     if (action === 'important-alert') {
@@ -3923,7 +3923,7 @@ document.addEventListener("click", event => {
         const a = state?.world?.armies.find(x => x.id === id);
         if (a) {
             selection = { ...a, kind: 'army', name: owner(a.ownerId) };
-            map.focus(a.position);
+            map.panTo(a.position);
             map.select(selection);
             openPanel('army', a.id);
             renderArmiesStrip();
