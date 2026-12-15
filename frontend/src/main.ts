@@ -29,6 +29,8 @@ import { DebugOverlay, type ServerDebugTelemetry } from "./debug-overlay";
 import { AdminOverlay } from "./admin-overlay";
 import { initMobileShell, isMobilePhone } from "./mobile-shell";
 import "./mobile.css";
+import "./compact.css";
+import "./realm-menu.css";
 interface Resources {
     wood: number;
     iron: number;
@@ -307,7 +309,7 @@ function formatSearchTimer(seconds: number): string {
 function syncLiveGamesBadge() {
     const badge = document.getElementById("live-games-badge");
     if (!badge) return;
-    const liveCount = roomList.filter(r => r.status === "Running" || r.status === "Lobby").length;
+    const liveCount = roomList.filter(r => r.status === "Running").length;
     if (liveCount <= 0) {
         badge.hidden = true;
         return;
@@ -319,7 +321,7 @@ function syncLiveGamesBadge() {
 function syncWelcomeMatchmakingUi() {
     const isAr = currentLanguage() === "ar";
     const findLabel = document.getElementById("find-match-label");
-    if (findLabel) findLabel.textContent = isAr ? "البحث عن جيم أونلاين (30د)" : "Find Online Match (30m)";
+    if (findLabel) findLabel.textContent = isAr ? "ابحث عن مباراة · 30 دقيقة" : "Find a match · 30 min";
     const tagline = document.getElementById("welcome-tagline");
     if (tagline) tagline.textContent = isAr ? "مباريات حاسمة في 30 دقيقة · 5 حضارات · تحالفات وخيانات" : "30-Min Fast Battles · 5 Civilizations · Alliances & Betrayals";
     const title = document.getElementById("matchmaking-title");
@@ -474,7 +476,10 @@ let oasisUnitSelection: { oasisId: string; armyId: string; units: string[] } | n
 const armyDrafts: Record<string, Record<string, number>> = {};
 const editedDrafts = new Set<string>();
 const quickStages: Record<string, "half" | "all"> = {};
-let createRoomName = "Sunmeadow friends";
+let createRoomName = currentLanguage() === "ar" ? "أصدقاء الوادي" : "Sunmeadow friends";
+let roomSearch = "";
+let roomFilter = "all";
+let creatingRoom = false;
 let createRoomBots = 3;
 let lobbySettingsDraft: {
     roomId: string;
@@ -515,6 +520,7 @@ let dispatchMission: "attack" | "reinforce" | "blockade" | "scout" | "camp" | "b
 const marketDraft: MarketDraft = { offerResource: "Wood", offerAmount: 500, askResource: "Iron", askAmount: 500, swapGiveResource: "Iron", swapTakeResource: "Wheat", swapAmount: 250 };
 const transferDraft: Resources = { wood: 100, iron: 100, stone: 100, wheat: 100 };
 let transferSource = "", chatOpen = !isMobilePhone() && window.innerWidth > 700, chatKey = "";
+let lastReadChatId: number | undefined;
 let dispatchAuto = true, campLoadedOnly = true, dispatchArmy = "new", preferredDispatchArmy = "", formation: Record<string, number> = {};
 let focusedMatchId = "", dismissedVictoryMatchId = "";
 let victoryRaf = 0, victoryKey = "";
@@ -1290,6 +1296,9 @@ function renderChat() {
         return;
     }
     const messages = state.chat ?? [], list = el("chat-messages");
+    if (chatOpen) lastReadChatId = messages.at(-1)?.id;
+    const unread = !chatOpen && messages.some(m => m.kind === "Player" && m.senderId !== state?.you && m.id > (lastReadChatId ?? -1));
+    root.classList.toggle("unread", unread);
     const key = `${state.id}|${state.status}|${currentLanguage()}|${messages.map(m => `${m.id}:${m.text}:${m.senderName ?? ""}`).join("|")}`;
     if (key !== chatKey) {
         const follow = !chatKey || list.scrollHeight - list.scrollTop - list.clientHeight < 50;
@@ -1302,7 +1311,7 @@ function renderChat() {
             return `<article class="chat-message ${system ? "system" + kindCls : mine ? "own" : ""}"><div class="chat-author"><span>${esc(author)}</span>${timestamp}</div><div class="chat-text" data-no-translate>${esc(text)}</div></article>`;
         }).join("") : '<p class="chat-empty">No messages yet. Start the conversation.</p>';
         chatKey = key;
-        if (follow) list.scrollTop = list.scrollHeight;
+        if (follow && chatOpen) list.scrollTop = list.scrollHeight;
         localizeNow(list);
     }
     const canSend = (state.status === "Lobby" || state.status === "Running") && connection.state === HubConnectionState.Connected;
@@ -1342,7 +1351,7 @@ function renderWorld() {
         ? (currentLanguage() === "ar" ? "اضغط على أي قرية أو موقع متاح على الخريطة لاختيار مكان قريتك." : "Click any available spot on the map to choose your starting position.")
         : isSpec
         ? (currentLanguage() === "ar" ? "أنت تشاهد هذه المباراة مع رؤية كاملة للخريطة." : "Spectating with full world visibility.")
-        : "Select your village to manage buildings. Capture oases to increase production.";
+        : t("Select your village to manage buildings. Capture oases to increase production.");
     renderSpectatorBar();
     renderBuildings();
     renderChat();
@@ -1640,7 +1649,7 @@ function render(snapshot: Snapshot | null) {
             resetBetrayConfirm();
             clearMatchDraftState();
             el("work-queue").innerHTML = "";
-            el("match-clock").textContent = "A new adventure";
+            el("match-clock").textContent = t("A new adventure");
             map.update(null, [], "preview");
             progressFeedback.update(previous, null);
             gameTutorial.stop();
@@ -1654,9 +1663,10 @@ function render(snapshot: Snapshot | null) {
         }
         if (!previous?.world && snapshot.world) {
             closePanel();
-            notice(snapshot.isSpectator
-                ? (currentLanguage() === "ar" ? "دخلت المباراة بوضع المشاهدة 👁" : "Joined match in Spectator mode 👁")
-                : "Select your village to manage buildings. Capture oases to increase production.");
+            chatOpen = false;
+            lastReadChatId = snapshot.chat?.at(-1)?.id;
+            if (snapshot.isSpectator) notice(currentLanguage() === "ar" ? "دخلت المباراة بوضع المشاهدة 👁" : "Joined match in Spectator mode 👁");
+            else if (GameTutorial.isDone()) notice(t("Select your village to manage buildings. Capture oases to increase production."));
         } if (snapshot.status === "Lobby") {
             focusedMatchId = ""; dismissedVictoryMatchId = "";
             if (panel !== "lobby") openPanel("lobby");
@@ -2304,7 +2314,7 @@ function renderTimers() {
     const elapsed = now();
     const mult = state.speedMultiplier && state.speedMultiplier > 1 ? ` · x${state.speedMultiplier}` : "";
     const spec = state.isSpectator ? " · 👁" : "";
-    el("match-clock").textContent = state.status === "Running" ? `${time(elapsed)} · ${state.shieldRemainingSeconds > 0 ? "Protected" : "Open frontier"}${mult}${spec}` : `${state.status}${mult}${spec}`;
+    el("match-clock").textContent = state.status === "Running" ? `${time(elapsed)} · ${t(state.shieldRemainingSeconds > 0 ? "Protected" : "Open frontier")}${mult}${spec}` : `${t(state.status)}${mult}${spec}`;
     document.querySelectorAll<HTMLElement>("[data-deadline]").forEach(item => item.textContent = time(Number(item.dataset.deadline) - elapsed));
     document.querySelectorAll<HTMLProgressElement>('[data-training-start]').forEach(bar => { const start = Number(bar.dataset.trainingStart), end = Number(bar.dataset.trainingEnd); bar.value = Math.min(1, Math.max(0, (elapsed - start) / Math.max(.01, end - start))); });
     if (pointerPressed) return;
@@ -2848,13 +2858,75 @@ function standingsPanel() {
         : "";
     return `${pendingAllianceRequests()}${state!.result ? `<div class="victory"><h3>${state!.result.winnerIds.includes(state!.you) ? (isAr ? "انتصرت!" : "Victory!") : (isAr ? "انتهت المباراة" : "Match complete")}</h3><div class="victory-winner-inline">${isAr ? (state!.result.winnerIds.length > 1 ? `الفائزون: ${esc(winnerNames)}` : `الفائز: ${esc(winnerNames)}`) : (state!.result.winnerIds.length > 1 ? `Winners: ${esc(winnerNames)}` : `Winner: ${esc(winnerNames)}`)}</div><p class="muted">${esc(resultReasonLabel)}</p></div>` : `<div class="battle-line"><strong>${isAr ? "قلعة التاج" : "Crown Keep"}</strong><p>${keep.active ? `${keep.contested ? (isAr ? "متنازع عليها (متوقف)" : "Contested (Paused)") : keep.controllerId ? (isAr ? "المسيطر: " : "Ruler: ") + esc(owner(keep.controllerId)) : (isAr ? "مفتوحة" : "Open")} · ${time(keep.captureProgress)} / 5:00` : `${isAr ? `تفتح عند ${time(unlockSeconds)}` : `Opens at ${time(unlockSeconds)}`} (${time(Math.max(0, unlockSeconds - now()))})`}</p>${keep.active ? button(isAr ? "هجوم / احتلال القلعة" : "Attack / Capture Keep", "plan-castle-attack", keep.id, "primary wide", !running()) : ""}</div>`}<div>${ranks.slice(page * 6, page * 6 + 6).map((r, i) => `<div class="rank-row ${r.playerId === state!.you ? "own" : ""}"><span>${page * 6 + i + 1}</span><span>${esc(owner(r.playerId))}${rankAllianceControl(r.playerId, r.eliminated)}<small>${r.eliminated ? "Eliminated" : `${r.settlements} provinces · ${r.kills} kills · ${r.wounded} wounded`}</small></span><strong>${r.score.toLocaleString()}</strong></div>`).join("")}</div>${pager(ranks.length)}${state!.status !== "Running" ? button("Leave realm", "leave", "", "quiet wide") : ""}`;
 }
+function roomBrowser(ar: boolean) {
+    const seats = (r: RoomSummary) => r.humans + r.bots;
+    const joinable = (r: RoomSummary) => r.status === "Lobby" && seats(r) < r.capacity;
+    const rooms = roomList.filter(r => r.status === "Lobby" || r.status === "Running")
+        .sort((a, b) => Number(joinable(b)) - Number(joinable(a)));
+    const query = roomSearch.trim().toLowerCase();
+    const filtered = rooms.filter(r => r.name.toLowerCase().includes(query) &&
+        (roomFilter === "all" || (roomFilter === "open" ? joinable(r) : r.status === "Running")));
+    const tabs = [
+        ["all", ar ? "الكل" : "All", rooms.length],
+        ["open", ar ? "متاحة للدخول" : "Joinable", rooms.filter(joinable).length],
+        ["live", ar ? "جارية" : "Live", rooms.filter(r => r.status === "Running").length]
+    ] as const;
+    const cards = filtered.map(r => {
+        const open = joinable(r), live = r.status === "Running";
+        const status = open ? (ar ? "مفتوحة" : "Open") : live ? (ar ? "جارية" : "Live") : (ar ? "ممتلئة" : "Full");
+        const hideBots = r.maskBots && !adminEnabled;
+        return `<article class="room-card ${open ? "joinable" : ""}">
+            <div class="room-card-info">
+                <div class="room-card-top">
+                    <span class="room-pill ${open ? "lobby" : live ? "live" : "full"}">${status}</span>
+                    <bdi class="room-card-name" data-no-translate title="${esc(r.name)}">${esc(r.name)}</bdi>
+                    ${(r.speedMultiplier ?? 1) > 1 ? `<span class="room-pill speed" dir="ltr">×${r.speedMultiplier}</span>` : ""}
+                </div>
+                <div class="room-card-meta">
+                    <span class="room-seats">
+                        <span class="seat-meter" aria-hidden="true" style="--seats:${r.capacity};--occupied:${100 * seats(r) / r.capacity}%"></span>
+                        <bdi dir="ltr">${seats(r)} / ${r.capacity}</bdi> ${ar ? "مقعد" : "seats"}
+                    </span>
+                    ${hideBots ? "" : `<span>${r.humans} ${ar ? "لاعب" : r.humans === 1 ? "human" : "humans"} · ${r.bots} ${ar ? "بوت" : "AI"}</span>`}
+                    ${r.spectators ? `<span>${r.spectators} ${ar ? "مشاهد" : "watching"}</span>` : ""}
+                </div>
+            </div>
+            <div class="room-card-actions">
+                ${open ? button(ar ? "انضمام" : "Join", "join", r.id, "primary") : ""}
+                ${button(`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M2 12Q12-3 22 12Q12 27 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>${ar ? "مشاهدة" : "Watch"}`, "spectate", r.id, "quiet")}
+            </div>
+        </article>`;
+    }).join("");
+    const searchLabel = ar ? "ابحث باسم الغرفة" : "Search by room name";
+    return `<div class="rooms-browser" data-no-translate>
+        <div class="room-tools">
+            <input type="search" id="room-search" maxlength="64" value="${esc(roomSearch)}" aria-label="${searchLabel}" placeholder="${searchLabel}"/>
+            ${button(ar ? "تحديث" : "Refresh", "refresh", "", "quiet")}
+            <button type="button" class="primary" data-action="show-create" aria-controls="create-form" aria-expanded="${creatingRoom}">${creatingRoom ? (ar ? "إلغاء" : "Cancel") : (ar ? "＋ غرفة جديدة" : "＋ New room")}</button>
+        </div>
+        <section class="rooms-create-card" id="create-form" ${creatingRoom ? "" : "hidden"}>
+            <label>${ar ? "اسم الغرفة" : "Room name"}<input id="room-name" maxlength="32" value="${esc(createRoomName)}"/></label>
+            <label>${ar ? "البوتات (0–7)" : "AI (0–7)"}<input id="create-bots" type="number" min="0" max="7" value="${createRoomBots}"/></label>
+            ${button(ar ? "إنشاء الغرفة" : "Create room", "create", "", "primary")}
+            <small>${ar ? "٨ مقاعد · ٣٠ دقيقة · يمكنك تغيير الإعدادات قبل البدء" : "8 seats · 30 minutes · Adjust settings before starting"}</small>
+        </section>
+        <div class="room-filters" role="group" aria-label="${ar ? "حالة الغرفة" : "Room status"}">
+            ${tabs.map(([key, label, count]) => `<button type="button" data-action="room-filter" data-id="${key}" aria-pressed="${roomFilter === key}">${label} <b>${count}</b></button>`).join("")}
+        </div>
+        <div class="rooms-list">${cards || `<div class="rooms-empty" role="status">${query
+            ? (ar ? "لا توجد نتائج مطابقة. جرّب اسمًا آخر أو اختر الكل." : "No matches. Try another name or select All.")
+            : roomFilter === "live" ? (ar ? "لا توجد مباريات جارية الآن." : "No live matches right now.")
+            : (ar ? "لا توجد غرف متاحة للدخول. أنشئ غرفة وادعُ أصدقاءك." : "No open rooms. Create one and invite your friends.")}</div>`}</div>
+    </div>`;
+}
+
 function lobbyPanel() {
     const s = state!;
     const isHost = s.hostId === s.you;
     const isAr = currentLanguage() === "ar";
     setTabs([
-        { id: "overview", name: isAr ? "اللوبي واللاعبون" : "Commanders" },
-        { id: "settings", name: isAr ? "إعدادات الروم" : "Room settings" }
+        { id: "overview", name: isAr ? "اللاعبون" : "Commanders" },
+        { id: "settings", name: isAr ? "إعدادات الغرفة" : "Room settings" }
     ]);
     if (panelTab === "settings") {
         const t = s.settings;
@@ -2882,6 +2954,16 @@ function lobbyPanel() {
     const t = s.settings;
     const youPlayer = s.players.find(p => p.id === s.you);
     const cap = Math.max(2, s.settings.capacity);
+    const readyCount = s.players.filter(p => p.isBot || (p.ready && p.online)).length;
+    const enough = s.players.length >= 2;
+    const canStart = enough && readyCount === s.players.length;
+    const guidance = !enough
+        ? (isAr ? "ادعُ صديقًا أو أضف بوتًا من الإعدادات." : "Invite a friend or add AI in settings.")
+        : !s.isSpectator && !youPlayer?.ready
+            ? (isAr ? "اختر موقعك ولون رايتك ثم أكّد جاهزيتك." : "Choose a position and flag, then confirm you’re ready.")
+            : !canStart ? (isAr ? "بانتظار اتصال وجاهزية بقية اللاعبين." : "Waiting for everyone to connect and get ready.")
+            : isHost ? (isAr ? "الجميع جاهز. يمكنك بدء المباراة." : "Everyone is ready. You can start the match.")
+            : (isAr ? "بانتظار بدء المباراة من المضيف." : "Waiting for the host to start.");
     const slotButtons = Array.from({ length: cap }, (_, slot) => {
         const angle = (slot * Math.PI * 2) / cap;
         const x = 80 + 60 * Math.cos(angle);
@@ -2910,7 +2992,13 @@ function lobbyPanel() {
         return `<button type="button" class="lobby-swatch${isMine ? " active" : ""}${humanLocked ? " locked" : ""}" data-action="lobby-color" data-id="${hex}" ${humanLocked ? "disabled" : ""} style="--swatch:${hex}" title="${esc(title)}" data-no-translate="1">${isMine ? "✓" : humanLocked ? "×" : ""}</button>`;
     }).join("");
 
-    return `<div class="lobby-setup">
+    return `<div class="lobby-summary">
+        <strong>${isAr ? "الجاهزون" : "Ready"} <bdi dir="ltr">${readyCount} / ${s.players.length}</bdi></strong>
+        <span>${t.durationMinutes} ${isAr ? "دقيقة" : "min"}</span>
+        <span>${isAr ? "الموارد" : "Resources"} <bdi dir="ltr">×${t.resourceSpeed}</bdi></span>
+        <span>${isAr ? "المقاعد" : "Seats"} <bdi dir="ltr">${s.players.length} / ${cap}</bdi></span>
+    </div>
+    <div class="lobby-setup">
         <div class="lobby-map-col">
             <div class="lobby-map-head">
                 <small>${isAr ? "موقعك على الخريطة" : "Map position"}</small>
@@ -2947,22 +3035,34 @@ function lobbyPanel() {
 
         const showBotBadge = p.isBot && (!s.maskBots || adminEnabled);
         return `<div class="rank-row lobby-player-row ${p.ready ? "ready-row" : ""}">
-            <span>${p.ready ? "✓" : "○"}</span>
+            <span class="ready-mark">${p.ready ? "✓" : "○"}</span>
             <div class="lobby-player-info">
-                <strong><span class="lobby-player-color" style="background:${esc(p.flagColor ?? "#94a3b8")}"></span>${p.id === s.hostId ? "👑 " : ""}${showBotBadge ? "🤖 " : ""}${esc(p.name)}</strong>
+                <strong><span class="lobby-player-color" style="background:${esc(p.flagColor ?? "#94a3b8")}"></span><bdi data-no-translate>${esc(p.name)}</bdi>${p.id === s.you ? (isAr ? " · أنت" : " · You") : ""}${p.id === s.hostId ? (isAr ? " · المضيف" : " · Host") : ""}</strong>
                 <div class="lobby-selectors">
-                    <select data-lobby-tribe="${p.id}" ${!canEdit ? "disabled" : ""}>${tribeOptions}</select>
-                    <select data-lobby-team="${p.id}" ${!canEdit ? "disabled" : ""}>${teamOptions}</select>
+                    <select aria-label="${isAr ? 'حضارة' : 'Civilization'} ${esc(p.name)}" data-lobby-tribe="${p.id}" ${!canEdit ? "disabled" : ""}>${tribeOptions}</select>
+                    <select aria-label="${isAr ? 'فريق' : 'Team'} ${esc(p.name)}" data-lobby-team="${p.id}" ${!canEdit ? "disabled" : ""}>${teamOptions}</select>
                 </div>
             </div>
             <small>${showBotBadge ? (isAr ? "بوت" : "AI") : (p.online ? (isAr ? "متصل" : "Online") : (isAr ? "بعيد" : "Away"))}</small>
         </div>`;
     }).join("")}</div>
     ${(s.spectators?.length ?? 0) > 0 ? `<div class="muted" style="margin-top:4px;">👁 ${isAr ? "المشاهدون:" : "Spectators:"} ${s.spectators!.map(sp => esc(sp.name)).join(", ")}</div>` : ""}
-    <div class="panel-footer lobby-footer">${s.isSpectator
-        ? `<div class="lobby-footer-primary">${button(isAr ? "الانتقال كلاعب" : "Join as Player", "switch-to-player", "", "primary")}</div><div class="lobby-footer-links">${button(isAr ? "🔗 رابط اللعب" : "🔗 Invite link", "copy-invite", s.id, "quiet")}${button(isAr ? "👁 رابط المشاهدة" : "👁 Watch link", "copy-spectate", s.id, "quiet")}${button("مغادرة الروم", "leave", "", "quiet")}</div>`
-        : `<div class="lobby-footer-primary">${button(youPlayer?.ready ? "إلغاء الجاهزية" : "جاهز للعب ✓", "ready", "", "")}${isHost ? button("بدء المباراة", "start", "", "primary") : ""}</div><div class="lobby-footer-links">${button(isAr ? "🔗 رابط اللعب" : "🔗 Invite link", "copy-invite", s.id, "quiet")}${button(isAr ? "👁 رابط المشاهدة" : "👁 Watch link", "copy-spectate", s.id, "quiet")}<button type="button" data-action="toggle-streamer-mode" class="quiet streamer-pill${streamerMode ? " active" : ""}" data-no-translate>${isAr ? (streamerMode ? "🎥 وضع البث: مفعل" : "🎥 وضع البث") : (streamerMode ? "🎥 Streamer: ON" : "🎥 Streamer")}</button>${button(isAr ? "مشاهدة 👁" : "Spectate 👁", "switch-to-spectator", "", "quiet")}${button("مغادرة الروم", "leave", "", "quiet")}</div>`
-    }</div>`;
+    <div class="panel-footer lobby-footer">
+        <small role="status">${guidance}</small>
+        <div class="lobby-footer-primary">
+            ${s.isSpectator
+                ? button(isAr ? "انضم كلاعب" : "Join as player", "switch-to-player", "", "primary")
+                : button(youPlayer?.ready ? (isAr ? "إلغاء الجاهزية" : "Not ready") : (isAr ? "أنا جاهز ✓" : "Ready ✓"), "ready", "", youPlayer?.ready ? "quiet" : "primary")}
+            ${isHost && !s.isSpectator ? button(isAr ? "بدء المباراة" : "Start match", "start", "", "primary", !canStart) : ""}
+        </div>
+        <div class="lobby-footer-links">
+            ${button(isAr ? "رابط الدعوة" : "Invite link", "copy-invite", s.id, "quiet")}
+            ${button(isAr ? "رابط المشاهدة" : "Watch link", "copy-spectate", s.id, "quiet")}
+            ${!s.isSpectator ? `<button type="button" data-action="toggle-streamer-mode" aria-pressed="${streamerMode}" class="quiet streamer-pill${streamerMode ? " active" : ""}" data-no-translate>${isAr ? (streamerMode ? "البث مفعّل" : "وضع البث") : (streamerMode ? "Stream ON" : "Stream mode")}</button>
+            ${button(isAr ? "مشاهدة" : "Spectate", "switch-to-spectator", "", "quiet")}` : ""}
+            ${button(isAr ? "مغادرة" : "Leave", "leave", "", "quiet")}
+        </div>
+    </div>`;
 } function patchPanel(target: Node, source: Node) {
     const wanted = Array.from(source.childNodes);
     wanted.forEach((next, i) => {
@@ -3008,7 +3108,7 @@ function renderDrawer(force = false) {
         return;
     }
     const focused = document.activeElement;
-    if (!force && focused instanceof HTMLElement && el("drawer").contains(focused) && focused.matches("input,select")) {
+    if (!force && panel !== "rooms" && focused instanceof HTMLElement && el("drawer").contains(focused) && focused.matches("input,select")) {
         if (panel === "building" && panelTab === "trade" && state?.world && state?.economy) {
             const liveSection = document.getElementById("market-live-section");
             if (liveSection) {
@@ -3170,61 +3270,14 @@ function renderDrawer(force = false) {
     else if (panel === "lobby") {
         const isAr = currentLanguage() === "ar";
         title = streamerMode ? (isAr ? "غرفة بث خاصة 🎥" : "Streamer Lobby 🎥") : state!.name;
-        kicker = streamerMode ? (isAr ? "وضع التصوير مفعل" : "STREAMER MODE") : "REALM LOBBY";
+        kicker = streamerMode ? (isAr ? "وضع التصوير مفعل" : "STREAMER MODE") : (isAr ? "غرفة الانتظار" : "MATCH LOBBY");
         html = lobbyPanel();
     }
     else if (panel === "rooms") {
         const isAr = currentLanguage() === "ar";
-        title = isAr ? "ساحات القتال والغرف" : "Realms & Lobbies";
-        kicker = isAr ? "اللعب الجماعي والمشاهدة" : "MULTIPLAYER";
-        const roomCards = roomList.map(r => {
-            const full = r.humans + r.bots >= r.capacity;
-            const canJoin = r.status === "Lobby" && !full;
-            const canWatch = r.status === "Lobby" || r.status === "Running";
-            const isLive = r.status === "Running";
-            const statusText = isLive ? (isAr ? "جارية الآن" : "Live") : r.status === "Lobby" ? (isAr ? "في الانتظار" : "Lobby") : r.status;
-            const speedBadge = (r.speedMultiplier ?? 1) > 1 ? `<span class="room-pill speed">x${r.speedMultiplier}</span>` : "";
-            const joinLabel = canJoin
-                ? (isAr ? "دخول الغرفة" : "Join")
-                : isLive
-                    ? (isAr ? "بدأت المباراة" : "Started")
-                    : (isAr ? "ممتلئة" : "Full");
-            const hideBots = !!r.maskBots && !adminEnabled;
-            const totalPlayers = r.humans + r.bots;
-            return `<article class="room-card">
-                <div class="room-card-top">
-                    <span class="room-card-name">${!hideBots && r.isBotOnly ? "🤖 " : "⚔ "}${esc(r.name)}</span>
-                    <div class="room-card-badges">
-                        ${speedBadge}
-                        <span class="room-pill ${isLive ? "live" : "lobby"}">${esc(statusText)}</span>
-                    </div>
-                </div>
-                <div class="room-card-meta">
-                    ${hideBots
-                        ? `<span>👤 ${totalPlayers} / ${r.capacity} ${isAr ? "لاعب" : "players"}</span>`
-                        : `<span>👤 ${r.humans} ${isAr ? "لاعب" : "humans"}</span><span>🤖 ${r.bots} ${isAr ? "بوت" : "AI"}</span><span>🪑 ${totalPlayers} / ${r.capacity}</span>`}
-                    ${(r.spectators ?? 0) > 0 ? `<span>👁 ${r.spectators} ${isAr ? "مشاهد" : "watching"}</span>` : ""}
-                </div>
-                <div class="room-card-actions">
-                    ${button(isAr ? "👁 مشاهدة" : "👁 Watch", "spectate", r.id, "quiet", !canWatch)}
-                    ${button(joinLabel, "join", r.id, "primary", !canJoin)}
-                </div>
-            </article>`;
-        }).join("") || `<div class="rooms-empty">${isAr ? "لا توجد غرف مفتوحة حالياً. أنشئ غرفة جديدة لتبدأ المعركة." : "No open realms yet. Create one to begin."}</div>`;
-        html = `<div class="rooms-browser">
-            <section class="rooms-create-card">
-                <div class="rooms-create-grid">
-                    <label>${isAr ? "اسم الغرفة" : "Realm name"}<input id="room-name" maxlength="32" value="${esc(createRoomName)}"/></label>
-                    <label>${isAr ? "عدد البوتات (0-7)" : "AI neighbors"}<input id="create-bots" type="number" min="0" max="7" value="${createRoomBots}"/></label>
-                </div>
-                ${button(isAr ? "إنشاء غرفة جديدة" : "Create realm", "create", "", "primary wide")}
-            </section>
-            <div class="rooms-list-header">
-                <span class="rooms-list-title">${isAr ? "الغرف المتاحة" : "Available Realms"} <span class="rooms-count-badge">${roomList.length}</span></span>
-                ${button(isAr ? "تحديث" : "Refresh", "refresh", "", "quiet")}
-            </div>
-            <div class="rooms-list">${roomCards}</div>
-        </div>`;
+        title = isAr ? "غرف اللعب" : "Game rooms";
+        kicker = isAr ? "اللعب الجماعي" : "MULTIPLAYER";
+        html = roomBrowser(isAr);
     }
     else if (panel === "online-players") {
         const isAr = currentLanguage() === "ar";
@@ -3398,6 +3451,12 @@ document.addEventListener("input", event => {
             if (btn) btn.disabled = !running() || eco.besieged || marketDraft.swapAmount < 1 || marketDraft.swapGiveResource === marketDraft.swapTakeResource || giveStock < swapCost || takeStock + marketDraft.swapAmount > eco.capacity;
         }
     }
+    if (input.id === "room-search") {
+        roomSearch = input.value;
+        renderDrawer();
+        el("drawer-body").querySelector(".rooms-list")?.scrollTo(0, 0);
+        return;
+    }
     if (input.id === "room-name") { createRoomName = input.value.slice(0, 32); return; }
     if (input.id === "create-bots") { createRoomBots = Math.max(0, Math.min(7, Math.floor(Number(input.value) || 0))); return; }
     if (panel === "lobby" && panelTab === "settings" && state && ["capacity", "duration", "castle-unlock", "shield", "speed", "bots", "difficulty"].includes(input.id)) {
@@ -3546,6 +3605,14 @@ document.addEventListener("click", event => {
     if (!b || b.disabled)
         return;
     const action = b.dataset.action, id = b.dataset.id ?? "";
+    if (action === "room-filter" || action === "show-create") {
+        if (action === "room-filter") roomFilter = id;
+        else creatingRoom = !creatingRoom;
+        renderDrawer();
+        el("drawer-body").querySelector(".rooms-list")?.scrollTo(0, 0);
+        if (action === "show-create" && creatingRoom) el("room-name").focus();
+        return;
+    }
     if (!action)
         return;
     if (action === "radial-cmd") {
@@ -4120,12 +4187,12 @@ document.addEventListener("click", event => {
 });
 el('language-picker').innerHTML = select('language-select', '', [{ value: 'ar', label: 'AR' }, { value: 'en', label: 'EN' }], currentLanguage());
 
-const TRIBE_CARDS: { id: string; icon: string; ar: string; en: string; perkAr: string; perkEn: string; descAr: string; descEn: string }[] = [
-    { id: 'Romans', icon: '🦅', ar: 'الرومان', en: 'Romans', perkAr: 'بناء -50%', perkEn: '-50% Build', descAr: 'تطوير جميع المباني أرخص بـ 50% مع أقوى فرسان ثقيلة ومشاة متوازنة.', descEn: '50% cheaper building upgrades, balanced elites & top Heavy Cavalry.' },
-    { id: 'Germans', icon: '🪓', ar: 'الجرمان', en: 'Germans', perkAr: 'نهب +20%', perkEn: '+20% Loot', descAr: 'تدريب أسرع 30% وجنود رخيصة وغنائم نهب إضافية +20%.', descEn: '30% faster recruitment, cheap massed raiders & +20% village raid loot.' },
-    { id: 'Greeks', icon: '🛡️', ar: 'الإغريق', en: 'Greeks', perkAr: 'سور 2x', perkEn: '2x Wall', descAr: 'أقوى دفاع وسور مضاعف (+8%/مستوى) وشفاء مستشفى أسرع مرتين.', descEn: 'Double Wall protection (+8%/lv), 2x Hospital recovery & ironclad Hoplites.' },
-    { id: 'Mongols', icon: '🐎', ar: 'المغول', en: 'Mongols', perkAr: 'نقل القرية', perkEn: 'Relocate', descAr: 'أسرع جيوش الخريطة بنصف استهلاك القمح مع قدرة ترحيل القرية.', descEn: 'Fastest armies, ½ Wheat upkeep & exclusive ability to relocate settlements.' },
-    { id: 'Persians', icon: '🐘', ar: 'الفرس', en: 'Persians', perkAr: 'فيل + 2x', perkEn: '2x + Elephant', descAr: 'وقت تدريب للنصف (2x) مع فيل الحرب الحصري وأقوى آلات الحصار.', descEn: 'Half training time (2x speed), War Elephants & heavy siege engines.' }
+const TRIBE_CARDS: { id: string; ar: string; en: string; perkAr: string; perkEn: string; descAr: string; descEn: string }[] = [
+    { id: 'Romans', ar: 'الرومان', en: 'Romans', perkAr: 'نصف التكلفة', perkEn: '-50% Build', descAr: 'تطوير جميع المباني أرخص بـ 50% مع فرسان أقوياء ومشاة متوازنة.', descEn: '50% cheaper building upgrades, balanced elites & top Heavy Cavalry.' },
+    { id: 'Germans', ar: 'الجرمان', en: 'Germans', perkAr: 'نهب أكثر', perkEn: '+20% Loot', descAr: 'تدريب أسرع 30% وجنود أقل تكلفة وغنائم نهب إضافية +20%.', descEn: '30% faster recruitment, cheap massed raiders & +20% village raid loot.' },
+    { id: 'Greeks', ar: 'الإغريق', en: 'Greeks', perkAr: 'سور مضاعف', perkEn: '2x Wall', descAr: 'أقوى دفاع وسور مضاعف (+8%/مستوى) وشفاء مستشفى أسرع مرتين.', descEn: 'Double Wall protection (+8%/lv), 2x Hospital recovery & ironclad Hoplites.' },
+    { id: 'Mongols', ar: 'المغول', en: 'Mongols', perkAr: 'نقل القرية', perkEn: 'Relocate', descAr: 'أسرع جيوش الخريطة بنصف استهلاك القمح مع قدرة ترحيل القرية.', descEn: 'Fastest armies, ½ Wheat upkeep & exclusive ability to relocate settlements.' },
+    { id: 'Persians', ar: 'الفرس', en: 'Persians', perkAr: 'تدريب مضاعف', perkEn: '2x + Elephant', descAr: 'وقت تدريب للنصف (2x) مع فيل الحرب الحصري وأقوى آلات الحصار.', descEn: 'Half training time (2x speed), War Elephants & heavy siege engines.' }
 ];
 const TRIBE_STORAGE_KEY = "warzone.tribe";
 let chosenTribe = "Romans";
@@ -4138,7 +4205,20 @@ function renderTribePicker() {
     const host = el("tribe-picker");
     const isAr = currentLanguage() === "ar";
     const cur = TRIBE_CARDS.find(c => c.id === chosenTribe) ?? TRIBE_CARDS[0]!;
-    host.innerHTML = `<fieldset class="tribe-picker-field"><legend>${isAr ? "اختر حضارتك" : "Choose your civilization"}</legend><input type="hidden" id="tribe" value="${cur.id}"/><div class="tribe-picker-grid" role="group" aria-label="${isAr ? "اختر حضارتك" : "Choose your civilization"}">${TRIBE_CARDS.map(tr => `<button type="button" class="tribe-tile ${tr.id === cur.id ? "active" : ""}" data-tribe-choice="${tr.id}" aria-pressed="${tr.id === cur.id}"><span class="tribe-tile-icon" aria-hidden="true">${tr.icon}</span><strong>${isAr ? tr.ar : tr.en}</strong><small>${isAr ? tr.perkAr : tr.perkEn}</small></button>`).join("")}</div><div class="tribe-perk-banner"><strong>${cur.icon} ${isAr ? cur.ar : cur.en}:</strong> ${isAr ? cur.descAr : cur.descEn}</div></fieldset>`;
+    host.innerHTML = `<fieldset class="tribe-picker-field">
+        <legend>${isAr ? "اختر حضارتك" : "Choose your civilization"}</legend>
+        <input type="hidden" id="tribe" value="${cur.id}"/>
+        <div class="tribe-picker-grid">${TRIBE_CARDS.map(tr => `
+            <button type="button" class="tribe-tile ${tr.id === cur.id ? "active" : ""}" data-tribe-choice="${tr.id}" aria-pressed="${tr.id === cur.id}">
+                ${buildingArt("MainHall", tr.id)}
+                <strong>${isAr ? tr.ar : tr.en}</strong>
+                <small>${isAr ? tr.perkAr : tr.perkEn}</small>
+            </button>`).join("")}
+        </div>
+        <div class="tribe-perk-banner" aria-live="polite">
+            <strong>${isAr ? cur.ar : cur.en}</strong> · ${isAr ? cur.descAr : cur.descEn}
+        </div>
+    </fieldset>`;
 }
 el("tribe-picker").addEventListener("click", event => {
     const btn = (event.target as Element).closest<HTMLButtonElement>("[data-tribe-choice]");
@@ -4146,6 +4226,7 @@ el("tribe-picker").addEventListener("click", event => {
     chosenTribe = btn.dataset.tribeChoice;
     try { localStorage.setItem(TRIBE_STORAGE_KEY, chosenTribe); } catch { /* Storage is optional. */ }
     renderTribePicker();
+    el("tribe-picker").querySelector<HTMLButtonElement>('[aria-pressed="true"]')?.focus({ preventScroll: true });
 });
 renderTribePicker();
 syncWelcomeMatchmakingUi();
@@ -4230,7 +4311,11 @@ document.getElementById("view-players")?.addEventListener("click", () => {
         syncAdminOverlay();
     }, true);
 });
-el("chat-toggle").onclick = () => { chatOpen = !chatOpen; renderChat(); };
+el("chat-toggle").onclick = () => {
+    chatOpen = !chatOpen;
+    renderChat();
+    if (chatOpen) el("chat-messages").scrollTop = el("chat-messages").scrollHeight;
+};
 el("chat-form").addEventListener("submit", event => {
     event.preventDefault();
     const input = el<HTMLInputElement>("chat-input"), message = input.value.trim();
@@ -4585,7 +4670,10 @@ const hudLayoutObserver = new ResizeObserver(entries => {
     const game = el('game');
     for (const entry of entries) {
         const target = entry.target as HTMLElement;
-        if (target.id === 'drawer') game.style.setProperty('--drawer-space', `${target.offsetWidth}px`);
+        if (target.id === 'drawer') {
+            game.style.setProperty('--drawer-space', `${target.offsetWidth}px`);
+            document.documentElement.style.setProperty('--panel-width', `${target.getBoundingClientRect().width}px`);
+        }
         else if (target.id === 'important-alerts') game.style.setProperty('--events-height', `${target.hidden ? 0 : target.offsetHeight}px`);
         else if (target.id === 'alliance-invites') game.style.setProperty('--invites-height', `${target.hidden ? 0 : target.offsetHeight}px`);
     }

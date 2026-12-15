@@ -43,8 +43,8 @@ const STEPS: StepDef[] = [
         shortTitle: { ar: 'تطوير مبنى بالقرية', en: 'Upgrade a village building' },
         title: { ar: '1) طوّر المبنى الرئيسي', en: '1) Upgrade Your Main Hall' },
         body: {
-            ar: 'اضغط على زر (+) بجانب "المبنى الرئيسي" في الشريط السفلي لبدء أول تطوير وفتح مستويات أعلى لباقي المباني.',
-            en: 'Click the (+) button next to Main Hall in the bottom bar to start upgrading and unlock higher building tiers.'
+            ar: 'اضغط + على بطاقة المبنى الرئيسي بالأسفل. تطويره يفتح مستويات أعلى لباقي المباني.',
+            en: 'Press + on the Main Hall card below to unlock higher levels for other buildings.'
         },
         tip: {
             ar: 'تذكير: أي مورد أو شرط غير مكتمل سيظهر باللون الأحمر لتعرف ما ينقصك.',
@@ -69,8 +69,8 @@ const STEPS: StepDef[] = [
         shortTitle: { ar: 'تحريك الجيش لأقرب واحة', en: 'March to nearest oasis' },
         title: { ar: '3) سيطر على أقرب واحة مهجورة', en: '3) Claim the Nearest Oasis' },
         body: {
-            ar: 'اختر جيشك من الشريط السفلي أو الخريطة، ثم اضغط Right Click (أو بلمسة في وضع "أمر بلمسة" / ضغطة مطوّلة على الجوال) على الواحة المضيئة لاحتلالها.',
-            en: 'Select your army from the bottom bar or map, then Right Click (or Tap in Tap-Order mode / Long-Press on touch) on the glowing Oasis to capture it.'
+            ar: 'اختر جيشك، ثم اضغط بالزر الأيمن على الواحة المضيئة. على الجوال اضغط مطوّلًا، أو المسها مرة في وضع الأمر بلمسة.',
+            en: 'Select your army and right-click the glowing oasis. On touch, press and hold or tap once in Tap-Order mode.'
         },
         tip: {
             ar: 'الواحة تمنح قريتك مكافأة إنتاج مستمرة وموارد إضافية!',
@@ -119,6 +119,7 @@ export class GameTutorial {
     private baselineOases = 0;
     private lastContext: TutorialContext | null = null;
     private renderKey = '';
+    private spotlightKey = '';
     private rafId = 0;
 
     constructor(
@@ -147,6 +148,10 @@ export class GameTutorial {
             if (!btn) return;
             const action = btn.dataset.tutAction;
             if (action === 'skip') this.skip();
+            else if (action === 'fold') {
+                const folded = this.coach.classList.toggle('folded');
+                btn.setAttribute('aria-expanded', String(!folded));
+            }
             else if (action === 'next') {
                 if (this.step >= STEPS.length - 1) this.finish();
                 else {
@@ -197,6 +202,7 @@ export class GameTutorial {
     start(force = false, ctx?: TutorialContext | null) {
         if (!force && GameTutorial.isDone()) return;
         this.active = true;
+        this.coach.classList.remove('folded');
         this.step = 0;
         this.highestAutoStep = 0;
         this.manualHoldStep = null;
@@ -419,11 +425,22 @@ export class GameTutorial {
         this.setMapBeacon(beacon);
 
         if (!element) {
+            this.spotlightKey = '';
             this.ring.hidden = true;
             return;
         }
+        const scroller = element.closest<HTMLElement>('#drawer-body, #building-strip, #army-strip, .hud');
+        const key = [this.step, element.dataset.action, element.dataset.id, element.id, tag,
+            scroller?.clientWidth, scroller?.clientHeight].join('|');
+        if (key !== this.spotlightKey) {
+            this.spotlightKey = key;
+            // Reveal each new target once, leaving subsequent manual scrolling alone.
+            if (scroller) element.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+        }
         const rect = element.getBoundingClientRect();
-        if (rect.width <= 0 || rect.height <= 0) {
+        const clip = scroller?.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0 || (clip &&
+            (rect.bottom <= clip.top || rect.top >= clip.bottom || rect.right <= clip.left || rect.left >= clip.right))) {
             this.ring.hidden = true;
             return;
         }
@@ -432,11 +449,15 @@ export class GameTutorial {
         this.ring.style.top = `${Math.round(rect.top - 5)}px`;
         this.ring.style.width = `${Math.round(rect.width + 10)}px`;
         this.ring.style.height = `${Math.round(rect.height + 10)}px`;
-        this.ringTag.textContent = tag;
+        if (this.ringTag.textContent !== tag) this.ringTag.textContent = tag;
+        this.ringTag.classList.toggle('below', rect.top < 42);
+        const center = rect.left + rect.width / 2;
+        this.ringTag.style.left = `${Math.max(86, Math.min(window.innerWidth - 86, center)) - rect.left + 3}px`;
         this.ringTag.hidden = !tag;
     }
 
     private render() {
+        this.spotlightKey = '';
         const ar = currentLanguage() === 'ar';
         this.renderKey = `${this.step}|${ar ? 'ar' : 'en'}`;
         this.coach.dir = ar ? 'rtl' : 'ltr';
@@ -450,27 +471,30 @@ export class GameTutorial {
 
         this.coach.innerHTML = `
             <div class="tutorial-head">
-                <span class="tutorial-kicker">
-                    <span>✦ ${pick({ ar: 'المرشد التفاعلي', en: 'Interactive Guide' })}</span>
-                    <span class="tutorial-progress-pill">${this.step + 1} / ${STEPS.length}</span>
-                </span>
+                <button type="button" class="tutorial-kicker" data-tut-action="fold" aria-expanded="${!this.coach.classList.contains('folded')}" aria-controls="tutorial-content">
+                    <span class="tutorial-progress-pill" dir="ltr">${this.step + 1} / ${STEPS.length}</span>
+                    <span>${pick(cur.title).replace(/^\d+\) /, '')}</span>
+                </button>
                 <button type="button" class="tutorial-skip-btn" data-tut-action="skip">${pick({ ar: 'تخطي', en: 'Skip' })}</button>
             </div>
             <div class="tutorial-bar"><div class="tutorial-bar-fill" style="width:${pct}%"></div></div>
+            <div id="tutorial-content">
             <div class="tutorial-body">
-                <h3>${pick(cur.title)}</h3>
                 <p>${pick(cur.body)}</p>
-                <div class="tutorial-tip">${pick(cur.tip)}</div>
             </div>
-            <div class="tutorial-checklist">${listHtml}</div>
+            <details>
+                <summary>${pick({ ar: 'نصيحة وخطوات التدريب', en: 'Tip and training steps' })}</summary>
+                <div class="tutorial-tip">${pick(cur.tip)}</div>
+                <div class="tutorial-checklist">${listHtml}</div>
+            </details>
             <div class="tutorial-actions">
                 <button type="button" class="tutorial-btn" data-tut-action="guide">${pick({ ar: 'التعليمات الكاملة', en: 'Full Guide' })}</button>
                 <div style="display:flex;gap:6px">
                     ${this.step > 0 ? `<button type="button" class="tutorial-btn" data-tut-action="prev">${pick({ ar: 'السابق', en: 'Back' })}</button>` : ''}
                     <button type="button" class="tutorial-btn primary" data-tut-action="next">${this.step === STEPS.length - 1
-                        ? pick({ ar: 'إنهاء التيتوريال ✓', en: 'Finish Tutorial ✓' })
-                        : pick({ ar: 'التالي →', en: 'Next →' })}</button>
+                        ? pick({ ar: 'إنهاء التدريب ✓', en: 'Finish Tutorial ✓' })
+                        : pick({ ar: 'التالي ←', en: 'Next →' })}</button>
                 </div>
-            </div>`;
+            </div></div>`;
     }
 }

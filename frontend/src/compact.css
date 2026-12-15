@@ -1,0 +1,282 @@
+/* Keep the welcome form clear of the global navigation. */
+html:not(.is-mobile-landscape) .welcome-overlay {
+    padding-top: 56px;
+}
+html:not(.is-mobile-landscape) .welcome-card {
+    max-height: calc(100dvh / var(--ui-scale, 1) - 76px);
+    padding: 18px 22px;
+}
+.welcome-card .welcome-emblem { display: none }
+.welcome-card h1 { font-size: 32px; margin: 2px 0; line-height: 1.2 }
+.welcome-card > p { margin: 5px 0 10px; line-height: 1.5 }
+.welcome-card .welcome-actions:not([hidden]) {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px;
+    margin-top: 12px;
+}
+.welcome-actions .wide { margin: 0; min-height: 42px; padding: 6px; font-size: 13px }
+.welcome-actions #find-match { grid-column: 1/-1; font-size: 15px }
+#play-tutorial {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    border-color: #8cd9af80;
+    background: #275a46aa;
+    color: #d8ffdf;
+}
+#play-tutorial svg { width: 17px; height: 17px; flex: none }
+#play-tutorial:hover { background: #357356 }
+
+/* Reserve space for the clock before allowing resource counters to shrink. */
+html:not(.is-mobile-landscape) .hud {
+    height: 54px;
+    padding: 4px 10px;
+    gap: 8px;
+    align-items: center;
+    background: linear-gradient(180deg, #152e28fa, #10261ff5);
+    border-color: #c3d8af33;
+    overflow-x: auto;
+    scrollbar-width: thin;
+}
+html:not(.is-mobile-landscape) .hud .brand { margin: 0; flex: none }
+html:not(.is-mobile-landscape) .hud .match-status { position: static; flex: none }
+html:not(.is-mobile-landscape) .hud-btn { height: 34px; padding: 5px 8px; gap: 5px }
+html:not(.is-mobile-landscape) .hud .resources { gap: 3px; align-items: center }
+html:not(.is-mobile-landscape) .hud .resource {
+    min-width: 0;
+    flex: 1 0 auto;
+    gap: 5px;
+    justify-content: center;
+    padding: 3px 5px;
+    height: 44px;
+}
+html:not(.is-mobile-landscape) .resource strong { font-size: 15px; line-height: 1.2; gap: 5px }
+html:not(.is-mobile-landscape) .resource small { font-size: 10px; line-height: 1.25 }
+html:not(.is-mobile-landscape) .resource .production-percent { font-size: 11px }
+html:not(.is-mobile-landscape) .hud .muster-hud { padding: 3px 6px; height: 44px }
+.hud .resource strong, .hud .match-status, .army-total-count { font-variant-numeric: tabular-nums }
+@media (max-width: 1220px) {
+    html:not(.is-mobile-landscape) .hud .brand span,
+    html:not(.is-mobile-landscape) .hud-btn:has(svg) > span { display: none }
+    html:not(.is-mobile-landscape) .hud .resource svg { width: 17px; height: 19px }
+}
+@media (max-width: 980px) {
+    html:not(.is-mobile-landscape) .hud { gap: 4px; padding: 3px 5px }
+    html:not(.is-mobile-landscape) .hud .resource strong { flex-direction: column; gap: 0; font-size: 13px }
+    html:not(.is-mobile-landscape) .hud .resource small { display: none }
+    html:not(.is-mobile-landscape) .hud .match-status strong { font-size: 10px }
+}
+@media (max-width: 780px) {
+    html:not(.is-mobile-landscape) .hud {
+        display: grid;
+        height: 94px;
+        grid-template-columns: auto minmax(60px, 1fr) minmax(48px, .55fr) auto;
+        grid-template-rows: 38px 44px;
+        gap: 3px;
+    }
+    html:not(.is-mobile-landscape) .hud .brand { display: none }
+    html:not(.is-mobile-landscape) .hud .hud-nav { grid-area: 1 / 1; gap: 2px }
+    html:not(.is-mobile-landscape) .hud .hud-btn { padding: 4px 6px }
+    html:not(.is-mobile-landscape) .hud .language-control { grid-area: 1 / 2; position: static; justify-self: start; z-index: 1 }
+    html:not(.is-mobile-landscape) .hud .match-status { grid-area: 1 / 2 / 2 / 5; white-space: normal; padding-inline-start: 58px; text-align: end }
+    html:not(.is-mobile-landscape) .hud .resources { grid-area: 2 / 1 / 3 / 3; min-width: 0 }
+    html:not(.is-mobile-landscape) .hud .resource { flex: 1; height: 44px; padding: 1px; gap: 0 }
+    html:not(.is-mobile-landscape) .hud .resource svg { display: none }
+    html:not(.is-mobile-landscape) .hud .resource small { display: block; font-size: 9px }
+    html:not(.is-mobile-landscape) .hud .realm-possessions { grid-area: 2 / 3; min-width: 0; overflow-x: auto }
+    html:not(.is-mobile-landscape) .hud .muster-hud { grid-area: 2 / 4; min-width: 0 }
+    html:not(.is-mobile-landscape) .welcome-overlay { padding-top: 52px }
+    html:not(.is-mobile-landscape) .hud:has(.resources:empty) { grid-template-rows: 38px; height: 48px }
+    html:not(.is-mobile-landscape) .hud:has(.resources:empty) :is(.resources,.realm-possessions) { display:none }
+    .tutorial-coach#tutorial-coach { top: 106px; right: 8px; max-height: calc(100dvh - 285px) }
+}
+
+/* A horizontal troop portrait keeps the total visible even with a long name. */
+html:not(.is-mobile-landscape) { --command-height: 164px }
+html:not(.is-mobile-landscape) .command-deck {
+    bottom: 8px;
+    gap: 4px;
+}
+html:not(.is-mobile-landscape) .command-deck .army-shelf {
+    min-height: 0;
+    padding: 1px 4px;
+    border-radius: 12px;
+    max-width: 100%;
+}
+html:not(.is-mobile-landscape) .army-strip { padding: 4px; gap: 7px }
+html:not(.is-mobile-landscape) .army-card {
+    flex: 0 0 135px;
+    height: 48px;
+}
+html:not(.is-mobile-landscape) .army-card-btn {
+    display: grid;
+    grid-template-columns: 39px minmax(0, 1fr);
+    grid-template-rows: 18px 20px;
+    gap: 0 4px;
+    padding: 4px 7px;
+}
+html:not(.is-mobile-landscape) .army-lead-art {
+    grid-area: 1 / 1 / 3 / 2;
+    width: 39px;
+    height: 38px;
+}
+.army-card-header { gap: 3px; min-width: 0 }
+html:not(.is-mobile-landscape) .army-card-bottom {
+    flex-direction: row;
+    gap: 4px;
+    justify-content: start;
+    min-width: 0;
+}
+html:not(.is-mobile-landscape) .army-card-bottom .army-total-count { font-size: 14px }
+html:not(.is-mobile-landscape) .army-name-tag { font-size: 11px }
+html:not(.is-mobile-landscape) .building-shelf {
+    padding: 4px 6px;
+    background: linear-gradient(#193930f5, #0c211df7);
+    border-color: #c7dca433;
+}
+html:not(.is-mobile-landscape) .building-strip {
+    gap: 5px;
+    padding: 1px;
+    scroll-snap-type: x proximity;
+}
+html:not(.is-mobile-landscape) .building-card {
+    min-width: 88px;
+    scroll-snap-align: start;
+}
+html:not(.is-mobile-landscape) .building-open {
+    height: 78px;
+    padding: 1px 2px 4px;
+    background: radial-gradient(ellipse at 50% 70%, #47624888, transparent 72%), #223e32;
+}
+html:not(.is-mobile-landscape) .building-open .building-art { width: 64px; height: 54px }
+html:not(.is-mobile-landscape) .building-name { font-size: 11px; font-weight: 700; line-height: 17px }
+html:not(.is-mobile-landscape) .building-level {
+    min-width: 22px;
+    top: 3px;
+    inset-inline-end: 3px;
+    font-size: 13px;
+    line-height: 16px;
+    padding: 1px 4px;
+}
+html:not(.is-mobile-landscape) .building-level small {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+}
+html:not(.is-mobile-landscape) .building-upgrade {
+    top: 3px;
+    inset-inline-start: 3px;
+    width: 29px;
+    height: 29px;
+    background: linear-gradient(#609e55,#397442);
+}
+html:not(.is-mobile-landscape) .building-upgrade:disabled {
+    background: #162e27;
+    border-color: #cad9c33d;
+    opacity: .72;
+}
+.building-upgrade:disabled::before, .building-upgrade:disabled::after { background: #aec0ac }
+html:not(.is-mobile-landscape) .building-card.selected .building-open,
+html:not(.is-mobile-landscape) .building-open:is(:hover,:focus-visible) {
+    border-color: #f5d990;
+    background-color: #544d2b;
+}
+.command-deck button:focus-visible, .hud button:focus-visible, .tutorial-coach button:focus-visible {
+    outline: 2px solid #ffe2a0;
+    outline-offset: -3px;
+}
+
+/* Keep messages within reach while leaving the map tools accessible. */
+.world-chat.unread .chat-toggle::before {
+    content: "";
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #83f3ad;
+    box-shadow: 0 0 8px #56ff9688;
+}
+html:not(.is-mobile-landscape) .is-running .world-chat:not(.open) { width: max-content }
+.world-chat .chat-toggle { gap: 12px }
+@media (min-width: 701px) {
+    html:not(.is-mobile-landscape) .is-running .world-chat { left: 68px; bottom: 108px }
+}
+
+/* Show one objective at a time. The heading remains usable when folded. */
+.tutorial-coach {
+    top: 84px;
+    inset-inline-start: auto;
+    right: 16px;
+    padding: 10px 12px;
+    gap: 6px;
+    max-height: calc(100dvh - 108px);
+    overflow: auto;
+    scrollbar-width: thin;
+}
+.tutorial-coach .tutorial-kicker {
+    flex: 1;
+    text-align: start;
+    font-size: 13px;
+    line-height: 1.45;
+    letter-spacing: 0;
+    background: none;
+    padding: 2px 0;
+    border: 0;
+    box-shadow: none;
+}
+.tutorial-progress-pill { flex: none; font-variant-numeric: tabular-nums }
+.tutorial-kicker::after { content: "⌃"; margin-inline-start: auto }
+.tutorial-coach.folded .tutorial-kicker::after { content: "⌄" }
+.tutorial-coach.folded #tutorial-content { display: none }
+.tutorial-coach summary { font-size: 11.5px; color: #badcc6; cursor: pointer; padding: 5px 0 }
+.tutorial-coach .tutorial-actions { margin-top: 5px }
+.tutorial-coach .tutorial-checklist { margin: 6px 0 }
+.tutorial-skip-btn { min-height: 29px }
+@media (min-width: 781px) {
+    body:has(.is-running.has-drawer) .tutorial-coach { right: calc(var(--panel-width, 380px) + 24px) }
+}
+@media (max-height: 540px) {
+    .tutorial-coach { top: 48px; width: 290px; max-height: calc(100dvh - 182px); padding: 6px 9px }
+}
+@media (prefers-reduced-motion: reduce) {
+    .tutorial-spotlight-ring, .tutorial-bar-fill { animation: none; transition: none }
+}
+.is-running .app-version { display: none }
+.tutorial-spotlight-tag { inset-inline-start: auto; right: auto }
+.tutorial-spotlight-tag.below { top: calc(100% + 7px); bottom: auto }
+html:not(.is-mobile-landscape) .building-name {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+@media (max-width: 780px) {
+    html:not(.is-mobile-landscape) body:has(.tutorial-coach:not([hidden])) .live-standings-hud { top: 282px }
+    html:not(.is-mobile-landscape) body:has(.is-running.has-drawer) .tutorial-coach { display: none }
+}
+html.is-mobile-landscape .building-card { flex-basis: 78px; min-width: 78px; max-width: 78px }
+html.is-mobile-landscape .building-open { height: 66px }
+html.is-mobile-landscape .building-name { font-size: 10.5px; line-height: 14px }
+html.is-mobile-landscape .building-upgrade { width: 32px; height: 32px }
+html.is-mobile-landscape .building-open .building-art { width: 48px; height: 40px }
+html.is-mobile-landscape .command-deck { max-width: calc(100vw / var(--eff-scale) - 224px) }
+html.is-mobile-landscape .has-drawer .command-deck {
+    max-width: calc(100vw / var(--eff-scale) - var(--drawer-space) - 24px);
+    left: calc((100vw / var(--eff-scale) - var(--drawer-space)) / 2);
+}
+html.is-mobile-landscape .tutorial-coach#tutorial-coach {
+    right: calc(var(--panel-width, 0px) + 10px);
+    top: 44px;
+    width: min(275px, calc(100vw - var(--panel-width, 0px) - 62px));
+    max-height: calc(100dvh - 152px);
+}
+html.is-mobile-landscape .is-running .toast { top: 50px; bottom: auto }
+html.is-mobile-landscape body:has(.has-drawer) .achievement {
+    left: 10px;
+    transform: none;
+    max-width: 32vw;
+}
+@media (min-width: 1100px) {
+    html:not(.is-mobile-landscape) .achievement { top: 224px; width: 236px; padding: 9px; gap: 6px }
+}

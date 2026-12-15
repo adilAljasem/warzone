@@ -1,3 +1,4 @@
+import { drawFocus, drawUpgrade, MarchRoutes } from './map-effects';
 import { armyFigureCount, armyFigures, armyFigureLayout, armyFlagCount, armyFlagSlots, combineBattleSide, isDemolishing, isSmoking, type CombinedArmyMember } from './army-visual';
 import { BattleClash } from './battle-clash';
 import { combatAudibility, type CombatSound } from './audio-events';
@@ -75,7 +76,8 @@ export class WorldMap {
   private lobbyRings = new Graphics();
   private castleLayer = new Container();
   private nameplates = new Container();
-  private paths = new Graphics();
+  private paths = new MarchRoutes();
+  private flight?: { at: number; x: number; y: number; zoom: number; target: Point; endZoom: number };
   private camps = new Graphics();
   private units = new Container();
   private warfare = new Container();
@@ -148,7 +150,7 @@ export class WorldMap {
     this.app.stage.addChild(this.sky, this.world, this.atmosphere);
     this.atmosphere.eventMode = 'none';
     this.lossLayer.eventMode = 'none';
-    this.world.addChild(this.terrain, this.camps, this.paths, this.lobbyRings, this.settlements, this.castleLayer, this.selection, this.units, this.fireLayer, this.warfare, this.nameplates, this.battleLayer, this.lossLayer);
+    this.world.addChild(this.terrain, this.camps, this.paths, this.lobbyRings, this.selection, this.settlements, this.castleLayer, this.units, this.fireLayer, this.warfare, this.nameplates, this.battleLayer, this.lossLayer);
     this.settlements.sortableChildren = true; this.units.sortableChildren=true;
     this.ready = true;
     const pending = this.last;
@@ -165,7 +167,7 @@ export class WorldMap {
       this.focus(target.point, target.zoom);
     }
   }
-  private applyCamera() {
+  private applyCamera(keepCenter = false) {
     if (!this.ready) return;
     const width = this.host.clientWidth, height = this.host.clientHeight;
     if (width < 1 || height < 1) return;
@@ -173,7 +175,12 @@ export class WorldMap {
     const topPad = height < 540 ? 48 : 105;
     const available = Math.max(120, height - topPad - bottom - (height < 540 ? 10 : 25));
     this.viewportCenterY = topPad + available / 2;
+    const previousScale = this.scale;
     this.scale = Math.min(Math.max(120, width - 60) / 4500, available / 2925) * this.zoomFactor;
+    if (keepCenter) {
+      this.pan.x *= this.scale / previousScale;
+      this.pan.y *= this.scale / previousScale;
+    }
     this.pan.x = Math.max(-8500, Math.min(8500, this.pan.x));
     this.pan.y = Math.max(-5800, Math.min(5800, this.pan.y));
     this.world.scale.set(this.scale);
@@ -190,7 +197,7 @@ export class WorldMap {
       this.skyHeight = height;
       this.app.renderer.resize(width, height);
     }
-    this.applyCamera();
+    this.applyCamera(resized);
     if (!resized) return;
     this.sky.removeChildren().forEach(child => child.destroy(WorldMap.DESTROY_OPTS)); this.clouds = [];
     const sky = new Graphics();
@@ -215,6 +222,7 @@ export class WorldMap {
   }
   refreshLanguage() { this.signature = ""; this.terrainSignature = ""; const view = this.last; if(view)this.update(view.world,view.players,view.viewer,view.lobbyCapacity); }
   zoom(delta: number) {
+    this.flight = undefined;
     const prevZoom = this.zoomFactor;
     const nextZoom = Math.max(.55, Math.min(8, prevZoom + delta));
     if (nextZoom === prevZoom) return;
@@ -225,14 +233,29 @@ export class WorldMap {
     this.applyCamera();
     this.cameraMoveHandler?.();
   }
-  home() { this.zoomFactor = 1; this.pan = { x: 0, y: 0 }; this.applyCamera(); this.cameraMoveHandler?.(); }
+  home() { this.flight = undefined; this.zoomFactor = 1; this.pan = { x: 0, y: 0 }; this.applyCamera(); this.cameraMoveHandler?.(); }
   focus(point: Point, zoom = 3.2) {
     if (!this.ready) {
       this.pendingFocus = { point, zoom };
       return;
     }
-    this.zoomFactor = zoom; this.applyCamera(); const p = project(point);
-    this.pan = { x: (2250 - p.x) * this.scale, y: (1462.5 - p.y) * this.scale }; this.applyCamera(); this.cameraMoveHandler?.();
+    const at = performance.now();
+    this.flight = { at, x: this.pan.x / this.scale, y: this.pan.y / this.scale,
+      zoom: this.zoomFactor, target: project(point), endZoom: zoom };
+    this.advanceCamera(at);
+    this.cameraMoveHandler?.();
+  }
+  private advanceCamera(now: number) {
+    const f = this.flight!;
+    const t = this.reduced ? 1 : Math.min(1, (now - f.at) / 440);
+    const ease = t * t * (3 - 2 * t);
+    const zoom = f.zoom + (f.endZoom - f.zoom) * ease;
+    const scale = this.scale * zoom / this.zoomFactor;
+    this.pan.x = (f.x + (2250 - f.target.x - f.x) * ease) * scale;
+    this.pan.y = (f.y + (1462.5 - f.target.y - f.y) * ease) * scale;
+    this.zoomFactor = zoom;
+    this.applyCamera();
+    if (t === 1) this.flight = undefined;
   }
   select(selection: MapSelection | null) { this.selected = selection; this.updateDetail(); }
   setSelectedArmies(armyIds: string[], villageIds: string[]) {
@@ -468,7 +491,7 @@ export class WorldMap {
           wagons.push({ sprite: s, baseY: pt.y });
         });
 
-        root.addChild(settlementArt(player.tribe??'Romans',player.level??1,player.id===viewer));
+        root.addChild(settlementArt(player.tribe ?? 'Romans', player.level ?? 1, player.id === viewer));
         wagonPoints.filter(pt => pt.y >= 6).forEach(pt => {
           const s = unitSprite(`${(player.tribe ?? 'Mongols').toLowerCase()}-wagon`, 36);
           s.position.set(pt.x, pt.y);
@@ -640,7 +663,7 @@ export class WorldMap {
         ms.duration = interpDuration;
         ms.moving = !city.besieged && Math.hypot(city.position.x - city.relocateTarget.x, city.position.y - city.relocateTarget.y) > 0.5;
         if (city.ownerId === viewer || this.alliedOwners.has(city.ownerId)) {
-          this.dash(p, dest, 0xf4cf77, 2.2);
+          this.paths.draw(p, dest, 0xf4cf77, 2.2);
         }
       }
     }
@@ -893,13 +916,13 @@ export class WorldMap {
         const targetOasis = world.oases.find(o => o.id === entity.targetId && friendly(o.ownerId));
         const dest = targetCity?.position ?? targetOasis?.position ?? entity.destination;
         if (dest && Math.hypot(entity.position.x - dest.x, entity.position.y - dest.y) > 4)
-          this.dash(position, project(dest), 0xe83b2e, 2.8);
+          this.paths.draw(position, project(dest), 0xe83b2e, 2.8);
       } else if (involvesFriendly && entity.destination && Math.hypot(entity.position.x - entity.destination.x, entity.position.y - entity.destination.y) > 4) {
         const lineColor = !isArmy ? 0xfff3b2
           : entity.order === "Reinforcing" ? 0x4ade80
           : offensiveOrder ? 0x60a5fa
           : 0xf8fafc;
-        this.dash(position, project(entity.destination), lineColor);
+        this.paths.draw(position, project(entity.destination), lineColor);
       }
     }
     this.armyLayout.retain(world, liveEntities);
@@ -1144,14 +1167,6 @@ export class WorldMap {
       pick.position = { x: effect.root.x, y: effect.root.y / .65 };
     }
   }
-  private dash(from: Point, to: Point, color: number, width = 2) {
-    const length = Math.hypot(to.x - from.x, to.y - from.y);
-    for (let step = 0; step < length; step += 12) {
-      const end = Math.min(step + 6, length);
-      this.paths.moveTo(from.x + (to.x - from.x) * step / length, from.y + (to.y - from.y) * step / length)
-        .lineTo(from.x + (to.x - from.x) * end / length, from.y + (to.y - from.y) * end / length).stroke({ color, width, alpha: width > 2 ? .92 : .8 });
-    }
-  }
   showLoss(armyId: string | undefined, pos: Point, count: number) {
     if (!this.ready || document.hidden || count <= 0) return;
     if (armyId) {
@@ -1191,7 +1206,7 @@ export class WorldMap {
     if(!this.ready||document.hidden)return;
     if(this.celebrations.length>=5)this.celebrations.shift()!.root.destroy(WorldMap.DESTROY_OPTS);
     const root=new Container(),ring=new Graphics(),caption=label(message,18,0xffdf91);
-    const p=project(position);root.position.set(p.x,p.y);root.eventMode='none';caption.anchor.set(.5);caption.y=-75;
+    const p=project(position);root.position.set(p.x,p.y);root.eventMode='none';caption.anchor.set(.5);caption.y=-145;
     root.addChild(ring,caption);this.world.addChild(root);this.celebrations.push({root,ring,caption,at:performance.now()});
   }
   private animate() {
@@ -1199,6 +1214,8 @@ export class WorldMap {
       const now = performance.now();
       const dt = this.lastFrameAt > 0 ? Math.min(0.05, Math.max(0.001, (now - this.lastFrameAt) / 1000)) : 0.016;
       this.lastFrameAt = now;
+      if (this.flight) this.advanceCamera(now);
+      this.paths.animate(now, this.scale, this.reduced);
       const smoothAlpha = 1 - Math.exp(-dt * 11);
       for (const node of this.moving.values()) {
         if (node.root.destroyed) continue;
@@ -1390,8 +1407,9 @@ export class WorldMap {
         if (effect.root.destroyed) { this.celebrations.splice(this.celebrations.indexOf(effect),1); continue; }
         const progress=(now-effect.at)/2100;
         if(progress>=1){effect.root.destroy(WorldMap.DESTROY_OPTS);this.celebrations.splice(this.celebrations.indexOf(effect),1);continue;}
-        effect.root.alpha=Math.min(1,(1-progress)*3);effect.caption.y=-75-(this.reduced?0:progress*35);
-        effect.ring.clear().ellipse(0,8,65+(this.reduced?0:progress*35),29+(this.reduced?0:progress*17)).stroke({color:0xffdb88,width:3,alpha:1-progress});
+        effect.root.alpha=Math.min(1,(1-progress)*3);effect.caption.y = -145 - (this.reduced ? 0 : progress * 30);
+        effect.caption.scale.set(Math.min(2, Math.max(1, .8 / this.scale)));
+        drawUpgrade(effect.ring, progress, this.reduced);
       }
       for (const loss of [...this.losses]) {
         if (loss.root.destroyed) { this.losses.splice(this.losses.indexOf(loss), 1); continue; }
@@ -1419,8 +1437,9 @@ export class WorldMap {
       }
       this.selection.clear();
       this.lobbyRings.clear();
+      const pulse = this.reduced ? .5 : .5 + .5 * Math.sin(now / 310);
       const drawnSelected = new Set<string>();
-      const drawArmyRing = (armyId: string, color: number, width = 3) => {
+      const drawArmyRing = (armyId: string, color: number) => {
         const moving = this.resolveMovingNode(armyId);
         if (!moving || moving.root.destroyed) return;
         const hostId = this.mergedHostByEntityId.get(armyId) ?? armyId;
@@ -1431,13 +1450,13 @@ export class WorldMap {
         if (moving.party && !moving.party.destroyed) {
           try {
             const bounds = moving.party.getLocalBounds(), w = bounds.width * moving.root.scale.x, d = Math.max(18, (bounds.height - 35) * moving.root.scale.y);
-            this.selection.ellipse(pos.x, pos.y - d / 2 + 12, w / 2 + 7, d / 2 + 13).stroke({ color, width });
+            drawFocus(this.selection, pos.x, pos.y - d / 2 + 12, w / 2 + 7, d / 2 + 13, color, pulse);
             return;
           } catch { /* fallback below */ }
         }
-        this.selection.ellipse(pos.x, pos.y + 5, 26, 14).stroke({ color, width });
+        drawFocus(this.selection, pos.x, pos.y + 5, 26, 14, color, pulse);
       };
-      for (const armyId of this.selectedArmyIds) drawArmyRing(armyId, 0x56f09b, 3);
+      for (const armyId of this.selectedArmyIds) drawArmyRing(armyId, 0x56f09b);
       if (this.isLobby) {
         const invScale = Math.min(2.6, Math.max(1, 0.65 / Math.max(0.1, this.scale)));
         const drawSelectablePulse = (pt: Point, idx: number, isHovered: boolean) => {
@@ -1499,8 +1518,7 @@ export class WorldMap {
         if (p) {
           const pt = settlementPos(vid, p);
           drawnSelected.add(vid);
-          this.selection.ellipse(pt.x, pt.y + 5, 80, 40).stroke({ color: 0x56f09b, width: 3.5 })
-            .ellipse(pt.x, pt.y + 5, 74, 35).stroke({ color: 0xfff3b0, width: 1.5 });
+          drawFocus(this.selection, pt.x, pt.y + 5, 104, 43, 0x56f09b, pulse);
         }
       }
       if (!this.isLobby && this.selected && !drawnSelected.has(this.selected.id) && !drawnSelected.has(this.mergedHostByEntityId.get(this.selected.id) ?? '')) {
@@ -1515,12 +1533,14 @@ export class WorldMap {
           if(moving?.party && !moving.party.destroyed){
             try {
               const bounds=moving.party.getLocalBounds(),width=bounds.width*moving.root.scale.x,depth=Math.max(18,(bounds.height-35)*moving.root.scale.y);
-              this.selection.ellipse(position.x,position.y-depth/2+12,width/2+6,depth/2+12).stroke({color:0xfff8d1,width:3});
+              drawFocus(this.selection, position.x,position.y-depth/2+12,width/2+6,depth/2+12, 0xfff8d1, pulse);
             } catch {
-              this.selection.ellipse(position.x, position.y + 5, 24, 13).stroke({ color: 0xfff8d1, width: 3 });
+              drawFocus(this.selection, position.x, position.y + 5, 24, 13, 0xfff8d1, pulse);
             }
-          }else if (this.selected.kind !== 'oasis') this.selection.ellipse(position.x, position.y + 5, this.selected.kind === "village" || this.selected.kind === "castle" ? 78 : 24, this.selected.kind === "village" || this.selected.kind === "castle" ? 39 : 13)
-            .stroke({ color: 0xfff8d1, width: 3 });
+          } else if (this.selected.kind !== 'oasis') {
+            const large = this.selected.kind === "village" || this.selected.kind === "castle";
+            drawFocus(this.selection, position.x, position.y + 5, large ? 104 : 24, large ? 43 : 13, 0xfff8d1, pulse);
+          }
         }
       }
       // Show a clean ground highlight ring beneath an army or convoy ONLY while hovered by the pointer.
@@ -1602,7 +1622,7 @@ export class WorldMap {
           ? { x: moving.root.x, y: moving.root.y }
           : this.tutorialBeacon.position ? project(this.tutorialBeacon.position) : null;
         if (pos) {
-          const wave = ((now / 1100) % 1);
+          const wave = this.reduced ? .5 : (now / 1100) % 1;
           const rx = 56 + wave * 34;
           const ry = 28 + wave * 17;
           this.selection.ellipse(pos.x, pos.y + 4, 62, 31).stroke({ color: 0xf6d365, width: 3.5, alpha: 0.9 });
@@ -1774,6 +1794,7 @@ export class WorldMap {
       if (event.pointerType === "touch") this.releaseTouchPointer(event.pointerId);
     });
     canvas.addEventListener("pointerdown", event => {
+      this.flight = undefined;
       if (event.pointerType === "touch") {
         this.pruneStaleTouchPointers();
         this.activeTouchPointers.set(event.pointerId, { x: event.clientX, y: event.clientY, at: performance.now() });
@@ -1885,7 +1906,7 @@ export class WorldMap {
       if (["+", "="].includes(event.key)) this.zoom(.2);
       else if (event.key === "-") this.zoom(-.2);
       else if (event.key === "Home") this.home();
-      else if (event.key.startsWith("Arrow")) { this.pan.x += event.key === "ArrowLeft" ? 25 : event.key === "ArrowRight" ? -25 : 0; this.pan.y += event.key === "ArrowUp" ? 25 : event.key === "ArrowDown" ? -25 : 0; this.applyCamera(); this.cameraMoveHandler?.(); }
+      else if (event.key.startsWith("Arrow")) { this.flight = undefined; this.pan.x += event.key === "ArrowLeft" ? 25 : event.key === "ArrowRight" ? -25 : 0; this.pan.y += event.key === "ArrowUp" ? 25 : event.key === "ArrowDown" ? -25 : 0; this.applyCamera(); this.cameraMoveHandler?.(); }
       else return;
       event.preventDefault();
     });
