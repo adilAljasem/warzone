@@ -8,11 +8,14 @@ interface WorkerNode {
     online: boolean;
     assigned: number;
     lastHour: number;
+    lastMinute: number;
     completed: number;
     metrics: {
         devices: { name: string; speedup: number; backend: string }[];
         device: number; cores: number; active: number; speed: number; minutes: number;
         cpu: number; memoryMb: number; economy: number; world: number; bots: number; spatial: number;
+        gpu: { percent: number; usedMiB: number; totalMiB: number } | null;
+        batch: { pairsPerSecond: number; batchesPerSecond: number; roomsPerBatch: number; milliseconds: number } | null;
         openClIssue: string | null; warning: string | null; gpuBatches: number;
     };
 }
@@ -63,7 +66,7 @@ main.innerHTML = `
 </div>
 <p>${l("التطبيق يشغّل المحدد ويوقف غير المحدد. حتى ٥٠٠ مباراة لكل جهاز، و٨ بوتات لكل مباراة. لكل مرشح ١٠٠ مباراة ضد الأصل، ويتأهل كل من يفوز بـ٦٠ منها لمواجهة المعتمد في ١٠٠ مباراة جديدة. بعد ٦٠ فوزًا على المعتمد يحتاج المرشح ١٨٠ فوزًا في ٣٠٠ مباراة تأكيد جديدة. تبدأ الخانات المتاحة مرشحين جدد أثناء التحقق. الإيقاف يلغي المباريات غير المكتملة.","Apply starts checked servers and stops unchecked ones. Up to 500 games per machine. Each candidate plays 100 games of 8 bots. Every candidate with 60 wins plays 100 more against the champion. After 60 wins there, promotion requires 180 wins in 300 fresh games. Spare slots test new candidates. Stopping drops unfinished games.")}</p>
 <section id="nodes"></section>
-<p>${l("تسريع CUDA وOpenCL اختياري لحساب المسافات فقط. معامل أقل من ×1 يعني أن المعالج أسرع في الاختبار. النسب الزمنية تخص المحاكاة، وحساب المسافات جزء من قرارات البوتات.","GPU acceleration is optional for distance calculations only. Below ×1 the CPU was faster in the test. Simulation timings include distances within bot decisions.")}</p>
+<p>${l("السرعة المفتوحة تزيل انتظار المحاكاة وقد ترفع الحمل. يحسب الكرت المسافات وأوزان التهديد ودرجات القرب للأهداف. الاستهلاك والذاكرة للكرت كاملًا عند توفر قراءات NVIDIA. المعامل بجوار الكرت يخص اختبار الدفعة فقط.","Unlimited removes pacing and can increase load. GPU batches compute distances, threat weights and target proximity scores. NVIDIA load and VRAM cover the whole card when available. The multiplier benchmarks a batch only.")}</p>
 <section id="evaluation"></section>
 <section id="insights">
 <article id="curve"></article>
@@ -96,11 +99,12 @@ function createCard(name: string) {
     card.innerHTML = `<div class="head"><label><input type="checkbox" name="enabled"><bdi></bdi></label><span></span></div>
         <div class="fields">
         <label>${l("المباريات","Games")}<input name="count" type="number" min="1" max="500" required value="5"></label>
-        <label>${l("السرعة","Speed")}<select name="speed" dir="ltr">${[1,5,10,20].map(n=>`<option value="${n}">×${n}</option>`).join("")}</select></label>
+        <label>${l("السرعة","Speed")}<select name="speed" dir="ltr">${[1,5,10,20].map(n=>`<option value="${n}">×${n}</option>`).join("")}<option value="0">${l("مفتوحة","Unlimited")}</option></select></label>
         <label>${l("خيوط المعالج","CPU threads")}<input name="threads" type="number" min="1" value="1" required></label>
         <label class="wide">${l("جهاز الحساب","Compute device")}<select name="device" dir="ltr"></select></label></div>
         <div class="live"></div><progress max="30" value="0"></progress>
         <p class="usage"></p><p class="timing"></p><p class="warning"></p>
+        <p class="hardware"></p><p class="batch"></p>
         <footer><button class="primary">${l("تشغيل / تحديث","Start / update")}</button>
         <button class="danger">${l("إيقاف","Stop")}</button></footer>`;
     card.querySelector("bdi")!.textContent = name;
@@ -148,12 +152,17 @@ function updateCard(node: WorkerNode) {
     card.querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLSelectElement>("input,select,button.primary")
         .forEach(control => control.disabled = !online || !!latest?.failed);
     card.querySelector<HTMLButtonElement>(".danger")!.disabled = s.count === 0;
-    card.querySelector(".live")!.textContent = `${l("نشط","Active")} ${online ? m.active : 0} · ${l("موزّع","Assigned")} ${node.assigned} / ${s.count} · ${l("مكتمل","Finished")} ${node.completed} · ${l("آخر ساعة","Last hour")} ${node.lastHour}`;
+    card.querySelector(".live")!.textContent = `${l("نشط","Active")} ${online ? m.active : 0} · ${l("موزّع","Assigned")} ${node.assigned} / ${s.count} · ${l("مكتمل","Finished")} ${node.completed} · ${l("آخر دقيقة","Last minute")} ${node.lastMinute} · ${l("آخر ساعة","Last hour")} ${node.lastHour}`;
     card.querySelector("progress")!.value = online ? m.minutes : 0;
     card.querySelector(".usage")!.textContent = online
         ? `×${m.speed.toFixed(1)} · ${m.minutes.toFixed(1)}/30 min · CPU ${m.cpu.toFixed(1)}% · ${m.memoryMb} MiB · ${m.cores} ${l("خيوط","threads")}` : "—";
     card.querySelector(".timing")!.textContent = online && m.active
-        ? `${l("قرارات","AI")} ${m.bots.toFixed()}% · ${l("العالم","World")} ${m.world.toFixed()}% · ${l("الاقتصاد","Economy")} ${m.economy.toFixed()}% · ${l("المسافات","Distances")} ${m.spatial.toFixed(1)}%` : "";
+        ? `${l("قرارات","AI")} ${m.bots.toFixed()}% · ${l("العالم","World")} ${m.world.toFixed()}% · ${l("الاقتصاد","Economy")} ${m.economy.toFixed()}% · ${l("خريطة التهديد","Threat map")} ${m.spatial.toFixed(1)}%` : "";
+    const b = m.batch, g = m.gpu;
+    card.querySelector(".hardware")!.textContent = online && m.device >= 0
+        ? g ? `GPU ${g.percent}% · VRAM ${g.usedMiB} / ${g.totalMiB} MiB` : l("قراءة استهلاك الكرت غير متاحة","GPU counters unavailable") : "";
+    card.querySelector(".batch")!.textContent = online && m.device >= 0 && b
+        ? `${b.roomsPerBatch.toFixed(1)} ${l("مباراة/دفعة","games/batch")} · ${b.milliseconds.toFixed(3)} ms · ${b.batchesPerSecond.toFixed(1)} ${l("دفعة/ث","batches/s")} · ${Math.round(b.pairsPerSecond).toLocaleString()} ${l("زوج/ث","pairs/s")}` : "";
     card.querySelector(".warning")!.textContent = !online ? "" : m.warning ??
         (m.device >= 0 ? `${m.devices[m.device]?.backend ?? "GPU"} · ${m.gpuBatches} ${l("دفعة","batches")}` : !m.devices.length ? gpuIssue(m.openClIssue) : "CPU");
 }
@@ -254,6 +263,7 @@ function render(s: Status) {
         + stat(l("تحقق أو تأكيد","Testing champion"), validating.length - waiting)
         + stat(l("بانتظار التحقق","Queued for validation"), waiting)
         + stat(l("ترقيات آخر ٢٤ ساعة","Promotions in 24h"), s.promotionsToday);
+    element("summary").innerHTML += stat(l("مكتمل آخر دقيقة","Finished last minute"), s.nodes.reduce((sum,n) => sum + n.lastMinute, 0));
     for (const [name,card] of cards) if (!s.nodes.some(n=>n.settings.name===name)) { card.remove(); cards.delete(name); }
     s.nodes.forEach(updateCard);
     const score = (title: string, r: Score, target = 100) => `<article><h2>${title}</h2>

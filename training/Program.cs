@@ -8,7 +8,7 @@ if (args.Contains("--probe"))
 {
     using var devices = new WorkerDevices(logs.CreateLogger("OpenCL"));
     foreach (var gpu in devices.Devices)
-        Console.WriteLine($"{gpu.Backend} | {gpu.Name} | distance benchmark vs CPU: {gpu.Speedup:F2}x");
+        Console.WriteLine($"{gpu.Backend} | {gpu.Name} | batch benchmark vs CPU: {gpu.Speedup:F2}x");
     if (devices.Devices.Length == 0) Console.WriteLine($"CPU only: {devices.Issue}");
     return;
 }

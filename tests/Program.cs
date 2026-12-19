@@ -109,10 +109,15 @@ if (args.Length == 0 || args.Contains("--evolution"))
     server.Training.Poll(local, false);
     Reject(() => server.AdminSetTraining(actor, [new("local", 501, 20)]), "training");
     Reject(() => server.AdminSetTraining(actor, [new("local", 1, 21)]), "training");
+    server.AdminSetTraining(actor, [new("local", 1, 0)]);
+    Check(server.Training.Poll(local, false).Settings.Speed == 0, "Unlimited pacing is available to training only");
     server.AdminSetTraining(actor, [new("local", 100, 20)]);
     Check(server.AdminTraining(actor).Nodes.Single().Assigned == 100, "Admin can request 100 training rooms");
     server.AdminSetTraining(actor, [new("local", 0)]);
     var clock = new ManualTime();
+    Check(WorkerDevices.GpuBackend(ILGPU.Runtime.CPU.CPUDevice.Default) == null
+        && WorkerDevices.GpuBackend(ILGPU.Runtime.CPU.CPUDevice.Nvidia) == null,
+        "Exclude CPU accelerators, including simulated NVIDIA devices, from GPU choices");
     var desktop = new BotTraining(clock);
     var code = desktop.PairDesktop();
     var pc = local with { Name = "win-test", Version = TrainingWorker.DesktopVersion };
@@ -130,12 +135,14 @@ if (args.Length == 0 || args.Contains("--evolution"))
     Check(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(fullReport).Length < 192 * 1024, "Full report fits HTTP limit");
     desktop.Poll(fullReport, false, code);
     Check(desktop.Progress.Completed == 500, "Accept 500 results together");
+    Check(desktop.GetStatus().Nodes.Single().LastMinute == 500, "Minute window counts accepted results");
     Check(desktop.Progress.TribeTotals![0].Wins == 500 && desktop.Progress.TribeTotals[3].Games == 0
         && desktop.Progress.TribeTotals[2].Draws == 500 && desktop.Progress.TribeTotals[1].Gap == -5000,
         "Pair statistics skip absent tribes and separate draws");
     desktop.Configure([new(pc.Name, 120)]);
     Check(desktop.Poll(pc, false, code).Games.Length == 120, "Reduce desktop load");
     clock.Advance(TimeSpan.FromMinutes(6));
+    Check(desktop.GetStatus().Nodes.Single() is { LastMinute: 0, LastHour: 500 }, "Minute and hour windows expire separately");
     Check(!desktop.CanPair(code), "Idle desktop pairing expires");
     Reject(() => desktop.Poll(pc, false, code), "worker");
     var cluster = new BotTraining(clock);
@@ -333,9 +340,10 @@ if (args.Length == 0 || args.Contains("--evolution"))
     finally { File.Delete(file); }
     if (args.Contains("--evolution"))
     {
-        var profiles = Enum.GetValues<TribeType>().Select(t => progress.Trials.Single().Weights.For(t)).ToArray();
+        var mutated = new TribalWeights().Mutate();
+        var profiles = Enum.GetValues<TribeType>().Select(mutated.For).ToArray();
         Check(profiles.Distinct().Count() == 5 && profiles.All(p => p.Tactics != null), "Independent mutations for five tribes");
-        var tactics = progress.Trials.Single().Weights.Romans.Tactics! with
+        var tactics = mutated.Romans.Tactics! with
         {
             AttackDelay = 30, AttackInterval = 15, ReserveShare = .30,
             CavalryShare = .50, SpearShare = .40, Wall = .2, Stable = -.1
@@ -345,7 +353,7 @@ if (args.Length == 0 || args.Contains("--evolution"))
         Check(tactics.BuildingPriority(BuildingType.Wall) == .2 && tactics.BuildingPriority(BuildingType.Stable) == -.1,
             "Distinct building priorities");
         var personality = BotPersonalityProfile.Resolve(candidate, BotPersonality.Aggressive);
-        var trained = (progress.Trials.Single().Weights.Romans with { Tactics = tactics }).Apply(personality);
+        var trained = (mutated.Romans with { Tactics = tactics }).Apply(personality);
         Check(trained.HomeReserve(100, false) == 30 && trained.HomeReserve(100, true) == 0
             && trained.HomeReserve(10, false) == 4 && personality.HomeReserve(100, false) == 4, "Learned reserve, emergency, floor and baseline");
         var village = new VillageEconomy(candidate, TribeType.Romans, new(500, 500));
@@ -365,6 +373,29 @@ if (args.Length == 0 || args.Contains("--evolution"))
         Check(raid.Units["romans-heavycavalry"] == 15, "Fast raids stay mounted and count infantry left at home");
 
         var match = TrainingMatch.Create(progress, progress.Generation);
+        var batched = Enumerable.Range(0, 12).Select(i => TrainingMatch.Create(progress, progress.Generation)).ToArray();
+        var parallel = new ParallelOptions { MaxDegreeOfParallelism = 4 };
+        using var devices = new WorkerDevices(NullLogger.Instance);
+        if (devices.Get(0) is { } gpu)
+        {
+            TrainingWorker.Simulate(batched, parallel, gpu, 20);
+            Check(!gpu.Failed && gpu.Batches > 0 && gpu.Rooms > gpu.Batches, "GPU batches contain multiple rooms");
+            Check(batched.All(m => m.Room.ElapsedSeconds == 5 && !m.Map.Pending && m.Map.Accelerated),
+                "Batch boundaries preserve all 20 simulation steps");
+            foreach (var m in batched)
+            {
+                var map = m.Map;
+                var target = map.Nodes[map.VillageCount];
+                var homes = m.Room.World!.ReadVillages.Values.Where(v => !v.Ruined).ToList();
+                var distance = Warzone.AI.Domains.MilitaryHelpers.DistanceToNearestOwnedVillage(homes, target.Position, out var home);
+                Check(map.TryTarget(homes, target.Id, out var chosen, out var score) && chosen == home &&
+                    Math.Abs(distance - score.Distance) < 1e-7 &&
+                    Math.Abs(score.Weight - Warzone.AI.Core.UtilityCurves.InverseLinear(distance,250,2200)) < 1e-10,
+                    "GPU village rows and oasis scores match the CPU in each room");
+            }
+            TrainingWorker.Simulate(batched, parallel, null, 10);
+            Check(batched.All(m => m.Room.ElapsedSeconds == 7.5 && !m.Map.Accelerated), "CPU switch refreshes all map caches");
+        }
         Check(match.Room.Players.Values.GroupBy(p => p.Tribe).All(pair => pair.Count() == 2
             && pair.Count(p => match.Challengers.Contains(p.Id)) == 1 && pair.Select(p => p.Personality).Distinct().Count() == 1),
             "Mirror tribes and personalities across competing versions");

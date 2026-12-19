@@ -12,8 +12,7 @@ internal enum StrategicNodeKind
 
 internal readonly record struct NodeForceEntry(
     Guid OwnerId,
-    double CombatPower,
-    double Distance,
+    double WeightedPower,
     bool IsHiddenGuard);
 
 internal readonly record struct NodeThreatSummary(
@@ -38,6 +37,7 @@ internal readonly record struct ActiveCorridor(
 /// </summary>
 internal sealed class StrategicNode
 {
+    internal int Index { get; set; }
     public Guid Id { get; private set; }
     public StrategicNodeKind Kind { get; private set; }
     public Position Position { get; private set; }
@@ -82,8 +82,13 @@ internal sealed class StrategicNode
 /// </summary>
 internal sealed class NodeThreatMap
 {
-    internal TrainingGpu? Gpu { get; set; }
-    private double[] distances = [];
+    internal bool DeferForTraining;
+    internal IReadOnlyList<Army>? PendingArmies;
+    internal bool Pending => PendingArmies != null;
+    internal int VillageCount;
+    internal bool Accelerated;
+    internal TrainingPair[] Pairs = [];
+    private int villageOffset;
     internal TrainingTimings? Timings { get; set; }
     public const double NearbyThreatRadius = 600.0;
 
@@ -135,10 +140,12 @@ internal sealed class NodeThreatMap
                 wallLevel: village.BuildingLevel(BuildingType.Wall),
                 siteLevel: village.Village.Level,
                 garrisonProfile: garrison);
+            node.Index = activeNodes.Count;
             activeNodes.Add(node);
             byId[node.Id] = node;
         }
 
+        VillageCount = activeNodes.Count;
         // 2. Oases
         var oases = world.Oases;
         for (var i = 0; i < oases.Count; i++)
@@ -158,6 +165,7 @@ internal sealed class NodeThreatMap
                 oasis.WallLevel,
                 oasis.Level,
                 ForceProfile.Empty);
+            node.Index = activeNodes.Count;
             activeNodes.Add(node);
             byId[node.Id] = node;
         }
@@ -176,48 +184,17 @@ internal sealed class NodeThreatMap
             wallLevel: 0,
             siteLevel: 0,
             ForceProfile.Empty);
+        castleNode.Index = activeNodes.Count;
         activeNodes.Add(castleNode);
         byId[castleNode.Id] = castleNode;
         CastleNode = castleNode;
 
-        var started = Timings == null ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
-        // 4. Bucket active armies into nearby strategic nodes in one pass
+        Accelerated = false;
         var armies = world.Armies;
-        bool accelerated = Gpu?.Compute(armies, activeNodes, ref distances) == true;
-        var radiusSq = NearbyThreatRadius * NearbyThreatRadius;
-        for (var i = 0; i < armies.Count; i++)
-        {
-            var army = armies[i];
-            if (army.Routing) continue;
-            var profile = cache.GetArmyProfile(army.Id);
-            var power = profile.EffectiveCombatPower;
-            if (power <= 0.0) continue;
+        villageOffset = armies.Count * activeNodes.Count;
+        if (DeferForTraining) PendingArmies = armies;
+        else FinishSpatial(world, cache);
 
-            var ax = army.Position.X;
-            var ay = army.Position.Y;
-            var isHiddenGuard = army.Order == "Guarding" && army.DefendingSiteId is not null;
-
-            for (var n = 0; n < activeNodes.Count; n++)
-            {
-                var node = activeNodes[n];
-                double distSq;
-                if (accelerated) distSq = distances[i * activeNodes.Count + n];
-                else
-                {
-                    var dx = ax - node.Position.X;
-                    var dy = ay - node.Position.Y;
-                    distSq = dx * dx + dy * dy;
-                }
-                var isApproachingThis = army.TargetId == node.Id
-                    && army.Order is "Approaching" or "Occupying" or "Burning" or "Blockading" or "Capturing";
-                if (distSq <= radiusSq || isApproachingThis)
-                {
-                    node.NearbyForces.Add(new NodeForceEntry(army.OwnerId, power, Math.Sqrt(distSq), isHiddenGuard));
-                }
-            }
-        }
-
-        if (Timings != null) Timings.Measure(ref started, ref Timings.Spatial);
         // 5. Record active convoy corridors (for interception and camp placement in Sprint 3+)
         var convoys = world.Convoys;
         for (var i = 0; i < convoys.Count; i++)
@@ -254,6 +231,68 @@ internal sealed class NodeThreatMap
         }
     }
 
+    internal static double ThreatWeight(double distance) => distance <= NearbyThreatRadius
+        ? 1.0 - 0.35 * (distance / NearbyThreatRadius) : 0.55;
+
+    internal void FinishSpatial(IWorldReadContext world, WorldIntelCache cache)
+    {
+        var started = Timings == null ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
+        // 4. Bucket active armies into nearby strategic nodes in one pass
+        var armies = world.Armies;
+        PendingArmies = null;
+        var radiusSq = NearbyThreatRadius * NearbyThreatRadius;
+        for (var i = 0; i < armies.Count; i++)
+        {
+            var army = armies[i];
+            if (army.Routing) continue;
+            var profile = cache.GetArmyProfile(army.Id);
+            var power = profile.EffectiveCombatPower;
+            if (power <= 0.0) continue;
+
+            var ax = army.Position.X;
+            var ay = army.Position.Y;
+            var isHiddenGuard = army.Order == "Guarding" && army.DefendingSiteId is not null;
+
+            for (var n = 0; n < activeNodes.Count; n++)
+            {
+                var node = activeNodes[n];
+                double distSq;
+                if (Accelerated) distSq = Pairs[i * activeNodes.Count + n].Distance;
+                else
+                {
+                    var dx = ax - node.Position.X;
+                    var dy = ay - node.Position.Y;
+                    distSq = dx * dx + dy * dy;
+                }
+                var isApproachingThis = army.TargetId == node.Id
+                    && army.Order is "Approaching" or "Occupying" or "Burning" or "Blockading" or "Capturing";
+                if (distSq <= radiusSq || isApproachingThis)
+                {
+                    double weight = Accelerated ? Pairs[i * activeNodes.Count + n].Weight :
+                        ThreatWeight(Math.Sqrt(distSq));
+                    node.NearbyForces.Add(new NodeForceEntry(army.OwnerId, power * weight, isHiddenGuard));
+                }
+            }
+        }
+
+        if (Timings != null) Timings.Measure(ref started, ref Timings.Spatial);
+    }
+
+    internal bool TryTarget(List<VillageEconomy> villages, Guid target, out VillageEconomy nearest, out TrainingPair best)
+    {
+        nearest = villages[0];
+        best = default;
+        if (!Accelerated || !byId.TryGetValue(target, out var site)) return false;
+        for (int i = 0; i < villages.Count; i++)
+        {
+            var city = villages[i];
+            if (!byId.TryGetValue(city.Village.Id, out var source)) return false;
+            var pair = Pairs[villageOffset + source.Index * activeNodes.Count + site.Index];
+            if (i == 0 || pair.Distance < best.Distance) { nearest = city; best = pair; }
+        }
+        return true;
+    }
+
     /// <summary>
     /// Computes allied vs. hostile power around a node from the perspective of a specific viewer
     /// in O(k) where k is only the nearby armies already bucketed on that node.
@@ -280,12 +319,7 @@ internal sealed class NodeThreatMap
             if (entry.IsHiddenGuard && !isAlliedForce && !world.IsScoutedBy(viewerId, node.Id))
                 continue;
 
-            // Weight closer threats slightly higher than distant approaching forces
-            var proximityWeight = entry.Distance <= NearbyThreatRadius
-                ? 1.0 - 0.35 * (entry.Distance / NearbyThreatRadius)
-                : 0.55;
-            var weighted = entry.CombatPower * proximityWeight;
-
+            var weighted = entry.WeightedPower;
             if (isAlliedForce) allied += weighted;
             else hostile += weighted;
         }

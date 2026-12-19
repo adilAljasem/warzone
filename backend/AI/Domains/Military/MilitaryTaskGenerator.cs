@@ -608,7 +608,9 @@ internal sealed class MilitaryTaskGenerator
             if (oasis.OwnerId is { } oid && world.AreAllied(actorId, oid)) continue;
             if (oasis.OwnerId is not null && !shieldExpired) continue;
 
-            var distFromHome = MilitaryHelpers.DistanceToNearestOwnedVillage(ownVillages, oasis.Position, out var nearestVillage);
+            var scored = cache.ThreatMap.TryTarget(ownVillages, oasis.Id, out var nearestVillage, out var pair);
+            var distFromHome = scored ? pair.Distance :
+                MilitaryHelpers.DistanceToNearestOwnedVillage(ownVillages, oasis.Position, out nearestVillage);
             if (distFromHome > 2400.0 && oasis.OwnerId is null) continue;
 
             var wheatLow = nearestVillage.FoodShortage || nearestVillage.Resources.Wheat < 500;
@@ -670,7 +672,7 @@ internal sealed class MilitaryTaskGenerator
                 ? NodeThreatMap.EvaluateNodeThreat(oasisNode, actorId, world).ThreatRatio * (isHomeReclaim ? 0.06 : 0.18)
                 : 0.0;
 
-            var distScore = UtilityCurves.InverseLinear(distFromHome, 250.0, 2200.0);
+            var distScore = scored ? pair.Weight : UtilityCurves.InverseLinear(distFromHome, 250.0, 2200.0);
             var neutralBonus = oasis.OwnerId is null ? (shieldExpired ? 0.14 : 0.28) : 0.0;
             var reclaimBonus = isHomeReclaim ? 0.18 : 0.0;
             var levelBonus = UtilityCurves.Linear(oasis.Level, 0, 5) * 0.12;
@@ -847,8 +849,9 @@ internal sealed class MilitaryTaskGenerator
                     || CombatEstimator.EstimateBattle(allySupport.CombinedProfile, siteEst.Profile, siteEst.WallMultiplier, isSiege: true).WinConfidence >= 0.80);
             var oversaturated = allyAlreadyOverwhelming && enemyVillageCount >= 2 && !allySupport.IncludesHumanAlly;
 
-            var dist = MilitaryHelpers.DistanceToNearestOwnedVillage(ownVillages, city.Village.Position, out _);
-            var distScore = UtilityCurves.InverseLinear(dist, 400.0, 3200.0);
+            var scored = cache.ThreatMap.TryTarget(ownVillages, city.Village.Id, out _, out var pair);
+            var dist = scored ? pair.Distance : MilitaryHelpers.DistanceToNearestOwnedVillage(ownVillages, city.Village.Position, out _);
+            var distScore = scored ? pair.Weight : UtilityCurves.InverseLinear(dist, 400.0, 3200.0);
             var alliedSiegeBonus = oversaturated
                 ? -0.26
                 : activeSiege is not null ? 0.16

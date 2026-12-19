@@ -286,6 +286,19 @@ internal sealed class TrainingTimings
 
 internal sealed record TrainingMatch(GameRoom Room, HashSet<Guid> Challengers)
 {
+    internal int StepsLeft;
+    internal AI.Spatial.NodeThreatMap Map => Room.BotOrchestrator.IntelCache.ThreatMap;
+
+    internal void AdvanceUntilBatch()
+    {
+        if (Map.Pending) Room.FinishTrainingStep();
+        while (StepsLeft > 0 && Room.Status == RoomStatus.Running)
+        {
+            StepsLeft--;
+            if (Room.AdvanceStep(GameLoop.StepSeconds, batch: true)) break;
+        }
+    }
+
     internal FinishedGame Finish(Guid id, MatchResult result)
     {
         var gaps = new long?[TrainingEvolution.Tribes.Length];

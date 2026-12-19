@@ -2,10 +2,12 @@ namespace Warzone;
 
 public sealed record TrainingSettings(string Name, int Count, int Speed = 5, int Threads = 1, int Device = -1);
 public sealed record TrainingDevice(string Name, double Speedup, string Backend = "OpenCL");
+public sealed record GpuUsage(int Percent, int UsedMiB, int TotalMiB);
+public sealed record BatchMetrics(double PairsPerSecond, double BatchesPerSecond, double RoomsPerBatch, double Milliseconds);
 public sealed record WorkerMetrics(int Cores, TrainingDevice[] Devices, int Active = 0, double Speed = 0,
     double Minutes = 0, double Cpu = 0, long MemoryMb = 0, double Economy = 0, double World = 0,
-    double Bots = 0, double Spatial = 0, int Device = -1, long GpuBatches = 0, string? Warning = null, bool Failed = false, string? OpenClIssue = null);
-public sealed record TrainingNode(TrainingSettings Settings, WorkerMetrics Metrics, bool Online, int Completed, int Assigned, int LastHour);
+    double Bots = 0, double Spatial = 0, int Device = -1, long GpuBatches = 0, string? Warning = null, bool Failed = false, string? OpenClIssue = null, BatchMetrics? Batch = null, GpuUsage? Gpu = null);
+public sealed record TrainingNode(TrainingSettings Settings, WorkerMetrics Metrics, bool Online, int Completed, int Assigned, int LastHour, int LastMinute);
 public sealed record TrainingStatus(TrainingProgress Progress, TrainingNode[] Nodes, bool Failed, int[] ActiveTrials, int PromotionsToday);
 internal sealed record FinishedGame(Guid Id, TrainingScore Score, long?[]? TribeGaps = null);
 internal sealed record WorkerReport(string Name, Guid Instance, string Version, WorkerMetrics Metrics, FinishedGame[] Results);
@@ -43,10 +45,13 @@ internal sealed class BotTraining(TimeProvider time)
         internal Guid Instance;
         internal DateTimeOffset Seen;
         internal int Completed;
+        internal readonly Queue<(DateTimeOffset At, int Count)> Recent = [];
         internal readonly Dictionary<long, int> Completions = [];
 
-        internal void Prune(long minute)
+        internal void Prune(DateTimeOffset now)
         {
+            long minute = now.ToUnixTimeSeconds() / 60;
+            while (Recent.TryPeek(out var item) && item.At <= now.AddMinutes(-1)) Recent.Dequeue();
             foreach (long key in Completions.Keys.Where(k => k <= minute - 60).ToArray())
                 Completions.Remove(key);
         }
@@ -78,10 +83,10 @@ internal sealed class BotTraining(TimeProvider time)
         lock (gate)
         {
             var now = time.GetUtcNow();
-            foreach (var node in nodes.Values) node.Prune(now.ToUnixTimeSeconds() / 60);
+            foreach (var node in nodes.Values) node.Prune(now);
             var active = nodes.Values.Where(Online).SelectMany(n => n.Games).Select(g => g.Trial).Distinct().ToArray();
             return new(Progress, nodes.Values.Select(n => new TrainingNode(n.Settings, n.Metrics,
-                Online(n), n.Completed, Online(n) ? n.Games.Count : 0, n.Completions.Values.Sum())).ToArray(),
+                Online(n), n.Completed, Online(n) ? n.Games.Count : 0, n.Completions.Values.Sum(), n.Recent.Sum(r => r.Count))).ToArray(),
                 failed, active, Progress.PromotionTimes.Count(t => t > now.AddDays(-1)));
         }
     }
@@ -110,7 +115,7 @@ internal sealed class BotTraining(TimeProvider time)
             foreach (var s in changes)
             {
                 if (s == null || string.IsNullOrWhiteSpace(s.Name) || !nodes.TryGetValue(s.Name, out var node)
-                    || s.Count is < 0 or > MaxGames || s.Speed is not (1 or 5 or 10 or 20)
+                    || s.Count is < 0 or > MaxGames || s.Speed is not (0 or 1 or 5 or 10 or 20)
                     || s.Count > 0 && (!Online(node) || s.Threads < 1 || s.Threads > node.Metrics.Cores
                         || s.Device < -1 || s.Device >= node.Metrics.Devices.Length))
                     throw new GameRuleException("training", "Check worker availability, limits and devices.");
@@ -223,7 +228,8 @@ internal sealed class BotTraining(TimeProvider time)
             }
             if (next != Progress)
             {
-                node.Prune(minute);
+                node.Prune(node.Seen);
+                node.Recent.Enqueue((node.Seen, next.Completed - Progress.Completed));
                 node.Completions[minute] = node.Completions.GetValueOrDefault(minute) + next.Completed - Progress.Completed;
                 try
                 {

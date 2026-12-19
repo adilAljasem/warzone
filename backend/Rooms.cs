@@ -779,9 +779,12 @@ public sealed partial class GameRoom : IGameCommands
 
     internal TrainingTimings? Timings { get; set; }
 
-    private void AdvanceStep(double seconds)
+    private int pendingBots;
+
+    // Training can pause between preparing the shared map and consuming it.
+    internal bool AdvanceStep(double seconds, bool batch = false)
     {
-        if (Status != RoomStatus.Running) return;
+        if (Status != RoomStatus.Running) return false;
         var step = Math.Min(seconds, Settings.DurationMinutes * 60 - ElapsedSeconds);
         ElapsedSeconds += step;
         var started = Timings == null ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
@@ -800,9 +803,27 @@ public sealed partial class GameRoom : IGameCommands
             foreach (var p in players.Values)
                 if (p.Economy is not null && (p.Economy.Ruined || p.Economy.Village.OwnerId != p.Id))
                     p.Economy = world.Primary(p.Id);
-            botOrchestrator.Tick(this, world, worldReadContext!, ElapsedSeconds);
+            var map = botOrchestrator.IntelCache.ThreatMap;
+            map.DeferForTraining = batch;
+            pendingBots = botOrchestrator.PrepareTick(this, world, worldReadContext!, ElapsedSeconds);
+            if (map.Pending)
+            {
+                Timings!.Measure(ref started, ref Timings.Bots);
+                return true;
+            }
+            botOrchestrator.RunTick(this, world, worldReadContext!, ElapsedSeconds, pendingBots);
             if (Timings != null) Timings.Measure(ref started, ref Timings.Bots);
         }
+        Revision++;
+        return false;
+    }
+
+    internal void FinishTrainingStep()
+    {
+        long started = System.Diagnostics.Stopwatch.GetTimestamp();
+        botOrchestrator.IntelCache.ThreatMap.FinishSpatial(worldReadContext!, botOrchestrator.IntelCache);
+        botOrchestrator.RunTick(this, world!, worldReadContext!, ElapsedSeconds, pendingBots);
+        Timings!.Measure(ref started, ref Timings.Bots);
         Revision++;
     }
 

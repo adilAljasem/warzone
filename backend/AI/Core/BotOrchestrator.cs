@@ -87,7 +87,7 @@ internal sealed class BotOrchestrator
             player.NextBotAction = elapsedSeconds + GameLoop.StepSeconds;
     }
 
-    public void Tick(GameRoom room, LogisticsWorld world, IWorldReadContext readContext, double elapsedSeconds)
+    public int PrepareTick(GameRoom room, LogisticsWorld world, IWorldReadContext readContext, double elapsedSeconds)
     {
         dueBuffer.Clear();
         var aliveBots = 0;
@@ -103,7 +103,7 @@ internal sealed class BotOrchestrator
                 dueBuffer.Add(player);
         }
 
-        if (dueBuffer.Count == 0) return;
+        if (dueBuffer.Count == 0) return 0;
 
         // Soft per-tick time-slicing guard: cap bursts to half the room's alive bots (min 4)
         // so staggered bots cannot pile up into a single lock-holding spike.
@@ -115,7 +115,11 @@ internal sealed class BotOrchestrator
         // Refresh shared room intel at most once per 0.5s window across all bots
         IntelCache.EnsureFresh(readContext);
 
-        var runCount = Math.Min(dueBuffer.Count, maxBotsThisTick);
+        return Math.Min(dueBuffer.Count, maxBotsThisTick);
+    }
+
+    public void RunTick(GameRoom room, LogisticsWorld world, IWorldReadContext readContext, double elapsedSeconds, int runCount)
+    {
         for (var i = 0; i < runCount; i++)
         {
             var player = dueBuffer[i];
