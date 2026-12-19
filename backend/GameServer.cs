@@ -213,6 +213,18 @@ public sealed class GameServer(TimeProvider time, ILogger<GameServer> logger)
         return Training.GetStatus();
     }
 
+    public void AdminRestoreChampion(Guid actor, int id, int expected)
+    {
+        lock (gate) RequireAdmin(actor);
+        Training.RestoreChampion(id, expected);
+    }
+
+    public string AdminPairDesktop(Guid actor)
+    {
+        lock (gate) RequireAdmin(actor);
+        return Training.PairDesktop();
+    }
+
     public void AdminSetTraining(Guid actor, TrainingSettings[] settings)
     {
         lock (gate) RequireAdmin(actor);

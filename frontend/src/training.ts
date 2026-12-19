@@ -10,13 +10,15 @@ interface WorkerNode {
     lastHour: number;
     completed: number;
     metrics: {
-        devices: { name: string; speedup: number }[];
+        devices: { name: string; speedup: number; backend: string }[];
         device: number; cores: number; active: number; speed: number; minutes: number;
         cpu: number; memoryMb: number; economy: number; world: number; bots: number; spatial: number;
         openClIssue: string | null; warning: string | null; gpuBatches: number;
     };
 }
 interface Score { wins: number; games: number; draws: number; averageScoreGap: number }
+interface TribeScore { games: number; wins: number; draws: number; gap: number }
+interface Trial { id: number; baseline: Score; validation: Score | null; confirmation: Score | null; method: string }
 interface Status {
     failed: boolean;
     nodes: WorkerNode[];
@@ -24,8 +26,12 @@ interface Status {
     promotionsToday: number;
     progress: {
         generation: number; championGeneration: number; championBaselineWins: number | null;
-        completed: number; promotions: number; trials: { id: number; baseline: Score; validation: Score | null }[];
-        history: { candidates: number; best: number; generation: number; baselineWins: number; championWins: number | null; promoted: boolean }[];
+        completed: number; promotions: number; trials: Trial[];
+        elites: Trial[]; previous: { id: number; baselineWins: number|null }[];
+        sincePromotion: number; tribeTotals: TribeScore[]|null; championTribes: TribeScore[]|null;
+        methods: Record<string,{finished:number;qualified:number;promoted:number}>;
+        champion: Record<string,Record<string,number> & {tactics: Record<string,number>|null}>;
+        history: { candidates: number; best: number; generation: number; baselineWins: number; championWins: number | null; confirmationWins: number|null; promoted: boolean }[];
     };
 }
 
@@ -46,13 +52,33 @@ main.innerHTML = `
 <div class="intro"><h1>${l("مركز تدريب البوتات","Bot training center")}</h1><span id="updated"></span></div>
 <section id="summary"></section>
 <div class="controls"><h2>${l("سيرفرات التدريب","Training servers")}</h2>
+<button id="pair">${l("ربط جهاز Windows","Pair Windows PC")}</button>
 <button id="select">${l("تحديد المتصل","Select online")}</button>
 <button id="apply" class="primary">${l("تطبيق الاختيارات","Apply selection")}</button>
 <button id="stop" class="danger">${l("إيقاف الكل","Stop all")}</button></div>
-<p>${l("التطبيق يشغّل المحدد ويوقف غير المحدد. لكل مباراة ٨ بوتات. لكل مرشح ١٠٠ مباراة ضد الأصل، ويتأهل كل من يفوز بـ٦٠ منها لمواجهة المعتمد في ١٠٠ مباراة جديدة. تبدأ الخانات المتاحة مرشحين جدد أثناء التحقق. الإيقاف يلغي المباريات غير المكتملة.","Apply starts checked servers and stops unchecked ones. Each candidate plays 100 games of 8 bots. Every candidate with 60 wins plays 100 more against the champion. Spare slots test new candidates. Stopping drops unfinished games.")}</p>
+<div id="pairing" hidden>
+<p>${l("الصق الرمز في WarzoneTrainer على جهاز واحد خلال ٥ دقائق. ولّد رمزًا جديدًا لكل جهاز.","Paste in WarzoneTrainer on one PC within 5 minutes. Generate a new code for each PC.")}</p>
+<input id="code" readonly dir="ltr" size="34" autocomplete="off">
+<button id="hide-code">${l("إخفاء","Hide")}</button>
+</div>
+<p>${l("التطبيق يشغّل المحدد ويوقف غير المحدد. حتى ٥٠٠ مباراة لكل جهاز، و٨ بوتات لكل مباراة. لكل مرشح ١٠٠ مباراة ضد الأصل، ويتأهل كل من يفوز بـ٦٠ منها لمواجهة المعتمد في ١٠٠ مباراة جديدة. بعد ٦٠ فوزًا على المعتمد يحتاج المرشح ١٨٠ فوزًا في ٣٠٠ مباراة تأكيد جديدة. تبدأ الخانات المتاحة مرشحين جدد أثناء التحقق. الإيقاف يلغي المباريات غير المكتملة.","Apply starts checked servers and stops unchecked ones. Up to 500 games per machine. Each candidate plays 100 games of 8 bots. Every candidate with 60 wins plays 100 more against the champion. After 60 wins there, promotion requires 180 wins in 300 fresh games. Spare slots test new candidates. Stopping drops unfinished games.")}</p>
 <section id="nodes"></section>
-<p>${l("تسريع OpenCL اختياري لحساب المسافات فقط. معامل أقل من ×1 يعني أن المعالج أسرع في الاختبار. النسب الزمنية تخص المحاكاة، وحساب المسافات جزء من قرارات البوتات.","OpenCL is optional for distance calculations only. Below ×1 the CPU was faster in the test. Simulation timings include distances within bot decisions.")}</p>
+<p>${l("تسريع CUDA وOpenCL اختياري لحساب المسافات فقط. معامل أقل من ×1 يعني أن المعالج أسرع في الاختبار. النسب الزمنية تخص المحاكاة، وحساب المسافات جزء من قرارات البوتات.","GPU acceleration is optional for distance calculations only. Below ×1 the CPU was faster in the test. Simulation timings include distances within bot decisions.")}</p>
 <section id="evaluation"></section>
+<section id="insights">
+<article id="curve"></article>
+<article><h2>${l("نتائج طرق التوليد","Generation methods")}</h2><div id="methods"></div></article>
+<article><h2>${l("القبائل ضد الأصل","Tribes vs baseline")}</h2>
+<p>${l("نقارن نقاط كل بوت بنظيره من نفس القبيلة والشخصية. آخر عمود يخص المعتمد وقت تأهله.","Each bot is compared by score to its matching tribe and personality. Last column shows the champion at qualification.")}</p>
+<div id="tribes"></div></article>
+<article><h2>${l("أفضل ١٠ حسب الفوز على الأصل","Top 10 by baseline wins")}</h2><div id="elites"></div></article>
+<article><details><summary>${l("مقارنة الأوزان لكل قبيلة","Compare weights by tribe")}</summary>
+<select id="tribe" aria-label="${l("القبيلة","Tribe")}"></select><p>${l("الأوزان إضافات على سلوك البوت. افتراضي يعني أن اللعبة تحدد القيمة.","Weights adjust bot behavior. Default means game logic determines the value.")}</p>
+<div id="weights"></div></details></article>
+<article><h2>${l("الإصدارات المعتمدة السابقة","Previous champions")}</h2>
+<select id="versions" aria-label="${l("الإصدار","Version")}"></select>
+<button class="danger" id="restore">${l("استرجاع للمباريات الجديدة","Restore for new games")}</button></article>
+</section>
 <h2>${l("آخر النتائج","Recent results")}</h2>
 <section id="history"></section>`;
 const element = (id: string) => document.getElementById(id)!;
@@ -69,7 +95,7 @@ function createCard(name: string) {
     const card = document.createElement("article");
     card.innerHTML = `<div class="head"><label><input type="checkbox" name="enabled"><bdi></bdi></label><span></span></div>
         <div class="fields">
-        <label>${l("المباريات","Games")}<input name="count" type="number" min="1" max="100" required value="5"></label>
+        <label>${l("المباريات","Games")}<input name="count" type="number" min="1" max="500" required value="5"></label>
         <label>${l("السرعة","Speed")}<select name="speed" dir="ltr">${[1,5,10,20].map(n=>`<option value="${n}">×${n}</option>`).join("")}</select></label>
         <label>${l("خيوط المعالج","CPU threads")}<input name="threads" type="number" min="1" value="1" required></label>
         <label class="wide">${l("جهاز الحساب","Compute device")}<select name="device" dir="ltr"></select></label></div>
@@ -91,8 +117,8 @@ function gpuIssue(issue: string | null) {
         case "no-render": return l("العامل لا يرى جهاز الرسوميات. تحقق من تمرير /dev/dri/renderD* إلى الحاوية.","GPU not visible. Check the container’s /dev/dri/renderD* device mapping.");
         case "no-icd": return l("لم يجد العامل تعريف OpenCL في /etc/OpenCL/vendors.","OpenCL driver missing from /etc/OpenCL/vendors.");
         case "access": return l("تعذّر الوصول إلى ملفات جهاز الرسوميات.","Cannot access GPU device files.");
-        case "kernel": return l("تعذّر تشغيل اختبار OpenCL بالدقة المزدوجة. راجع سجل العامل.","OpenCL double-precision test failed. Check worker logs.");
-        default: return l("لم يكتشف OpenCL كرتًا متوافقًا. تحقق من التعريف والصلاحيات.","No compatible OpenCL GPU. Check driver and permissions.");
+        case "kernel": return l("تعذّر تشغيل اختبار GPU بالدقة المزدوجة. راجع سجل العامل.","GPU double-precision test failed. Check worker logs.");
+        default: return l("لم يكتشف العامل كرتًا متوافقًا. تحقق من التعريف والصلاحيات.","No compatible GPU. Check driver and permissions.");
     }
 }
 
@@ -103,7 +129,7 @@ function updateCard(node: WorkerNode) {
     const devices = JSON.stringify(m.devices);
     if (card.dataset.devices !== devices) {
         c.device.replaceChildren(new Option("CPU", "-1"));
-        m.devices.forEach((d,i) => c.device.add(new Option(`OpenCL · ${d.name} (×${d.speedup.toFixed(2)})`, String(i))));
+        m.devices.forEach((d,i) => c.device.add(new Option(`${d.backend} · ${d.name} (×${d.speedup.toFixed(2)})`, String(i))));
         card.dataset.devices = devices;
         c.device.value = String(s.device);
     }
@@ -129,8 +155,83 @@ function updateCard(node: WorkerNode) {
     card.querySelector(".timing")!.textContent = online && m.active
         ? `${l("قرارات","AI")} ${m.bots.toFixed()}% · ${l("العالم","World")} ${m.world.toFixed()}% · ${l("الاقتصاد","Economy")} ${m.economy.toFixed()}% · ${l("المسافات","Distances")} ${m.spatial.toFixed(1)}%` : "";
     card.querySelector(".warning")!.textContent = !online ? "" : m.warning ??
-        (m.device >= 0 ? `OpenCL · ${m.gpuBatches} ${l("دفعة","batches")}` : !m.devices.length ? gpuIssue(m.openClIssue) : "CPU");
+        (m.device >= 0 ? `${m.devices[m.device]?.backend ?? "GPU"} · ${m.gpuBatches} ${l("دفعة","batches")}` : !m.devices.length ? gpuIssue(m.openClIssue) : "CPU");
 }
+
+const tribeKeys = ["romans","germans","greeks","mongols","persians"];
+const tribeNames = ar ? ["الرومان","الجرمان","الإغريق","المغول","الفرس"] : ["Romans","Germans","Greeks","Mongols","Persians"];
+const methods = new Map([
+    ["refine",l("تحسين المعتمد","Refine")],["cross",l("دمج النخبة","Crossover")],
+    ["tribe",l("قبيلة واحدة","One tribe")],["skill",l("مهارة واحدة","One skill")],
+    ["explore",l("استكشاف","Explore")],["legacy",l("النظام السابق","Legacy")]
+]);
+const pct = (wins: number, games: number) => games ? (100*wins/games).toFixed(1)+"%" : "—";
+const table = (titles: string[], rows: (string|number)[][]) =>
+    '<table><thead><tr>'+titles.map(t=>`<th>${t}</th>`).join("")+'</tr></thead><tbody>'+
+    rows.map(row=>"<tr>"+row.map(v=>`<td>${v}</td>`).join("")+"</tr>").join("")+"</tbody></table>";
+
+function analysis(p: Status["progress"]) {
+    const x = (i: number) => 45 + 720*i/Math.max(1,p.history.length-1);
+    const y = (value: number) => 170-1.5*value;
+    const points = p.history.map((h,i)=>[x(i),y(h.baselineWins)].join(",")).join(" ");
+    element("curve").innerHTML = `<h2>${l("الفوز ضد الأصل بترتيب اكتمال التقييم","Baseline win rate in completion order")}</h2>
+        <p>${l("آخر","Last")} ${p.history.length} · ${l("الذهبي للترقيات","Gold marks promotions")} ·
+        ${l("مرشحون مكتملون منذ آخر ترقية أو بدء القياس","Finished since promotion or tracking start")} <b>${p.sincePromotion}</b></p>
+        <svg viewBox="-8 0 816 200" role="img" aria-label="${l("نسب الفوز","Win rates")}" dir="ltr">
+        ${[0,60,100].map(v=>`<text x="0" y="${y(v)+5}">${v}%</text><path d="M45 ${y(v)}h720" stroke="${v===60?"#bf9650":"#395263"}" stroke-dasharray="5 4"/>`).join("")}
+        <polyline fill="none" stroke="#67dbc2" stroke-width="2" points="${points}"/>
+        ${p.history.map((h,i)=>`<circle cx="${x(i)}" cy="${y(h.baselineWins)}" r="${h.promoted?5:3}" fill="${h.promoted?"#f0cb86":"#67dbc2"}"><title>#${h.generation} · ${h.baselineWins}%</title></circle>`).join("")}
+        ${p.history.length ? `<text x="45" y="195">#${p.history[0]!.generation}</text><text x="765" y="195" text-anchor="end">#${p.history.at(-1)!.generation}</text>` : ""}
+        </svg>`;
+    element("methods").innerHTML = table([l("الطريقة","Method"),l("مكتمل","Finished"),l("تأهل","Qualified"),l("ترقيات","Promotions"),l("نسبة الترقية","Rate")],
+        [...methods].map(([key,label])=>{
+            const stats = p.methods[key] ?? {finished:0,qualified:0,promoted:0};
+            return [label,stats.finished,stats.qualified,stats.promoted,pct(stats.promoted,stats.finished)];
+        }));
+    element("tribes").innerHTML = table([l("القبيلة","Tribe"),l("مقارنات","Pairs"),l("تفوّق","Ahead"),l("تعادل","Draws"),l("فرق النقاط","Mean gap"),l("تفوّق المعتمد","Champion ahead")],
+        tribeNames.map((name,i)=>{
+            const t = p.tribeTotals?.[i], c = p.championTribes?.[i];
+            return [name,t?.games??0,t?pct(t.wins,t.games):"—",t?.draws??0,t?.games?(t.gap/t.games).toFixed(1):"—",c?pct(c.wins,c.games):"—"];
+        }));
+    element("elites").innerHTML = table([l("المرشح","Candidate"),l("الطريقة","Method"),l("الأصل","Baseline"),l("المعتمد حينها","Then champion"),l("التأكيد","Confirmation")],
+        p.elites.map(t=>["#"+t.id,methods.get(t.method)??"—",t.baseline.wins+"%",t.validation?t.validation.wins+"%":"—",t.confirmation?pct(t.confirmation.wins,300):"—"]));
+    const versions = element("versions") as HTMLSelectElement;
+    const items = [...p.previous].reverse();
+    const ids = items.map(v=>v.id).join(",");
+    if (ids !== versions.dataset.ids) {
+        versions.replaceChildren(...items.map(v=>new Option("#"+v.id+" · "+(v.baselineWins==null?"—":v.baselineWins+"%"),String(v.id))));
+        versions.dataset.ids = ids;
+    }
+    button("restore").disabled = !items.length || !!latest?.failed;
+    versions.disabled = !items.length;
+    showWeights();
+}
+
+const tribe = element("tribe") as HTMLSelectElement;
+tribe.replaceChildren(...tribeNames.map((name,i)=>new Option(name,tribeKeys[i])));
+tribe.onchange = showWeights;
+function showWeights() {
+    if (!latest) return;
+    const bot = latest.progress.champion[tribe.value];
+    const keys = ["economy","military","defense","oasis","raid","siege","attackDelay","attackInterval","reserveShare","cavalryShare","spearShare","mainHall","warehouse","barracks","stable","siegeWorkshop","smithy","hospital","wall","market"];
+    const labels = ["الاقتصاد","الجيش","الدفاع","الواحات","الغارات","الحصار","تأخير الهجوم (ث)","فاصل الهجوم (ث)","احتياطي الدفاع","حصة الفرسان","حصة الرماح","المبنى الرئيسي","المخزن","الثكنة","الإسطبل","ورشة الحصار","الحداد","المستشفى","السور","السوق"];
+    const values = {...bot, ...bot?.tactics};
+    const base = l("افتراضي","Default");
+    element("weights").innerHTML = table([l("المتغير","Parameter"),l("الأصل","Baseline"),l("المعتمد","Champion")],
+        keys.map((key,i)=>[ar?labels[i]!:key,i<6?"0":base,typeof values[key]==="number"?values[key].toFixed(3):base]));
+}
+button("restore").onclick = async () => {
+    if (!latest || busy) return;
+    const id = Number((element("versions") as HTMLSelectElement).value);
+    if (!confirm(l(`استرجاع النسخة #${id} للمباريات الجديدة؟ سيُعاد التحقق من المتأهلين من البداية.`,`Restore #${id} for new games? All champion tests will restart.`))) return;
+    busy = true;
+    try {
+        await connection.invoke("AdminRestoreChampion",id,latest.progress.championGeneration);
+        render(await connection.invoke<Status>("AdminTraining"));
+        message.textContent = l("تم الاسترجاع","Restored");
+    } catch { message.textContent = l("تعذّر الاسترجاع، راجع النسخة الحالية","Restore failed. Check the current version."); }
+    finally { busy=false; }
+};
 
 function render(s: Status) {
     latest = s;
@@ -150,22 +251,25 @@ function render(s: Status) {
         + stat(l("إشغال الخانات","Slot usage"), capacity ? Math.round(active * 100 / capacity) + "%" : "—")
         + stat(l("مكتمل آخر ساعة","Finished last hour"), s.nodes.reduce((sum,n) => sum + n.lastHour, 0))
         + stat(l("مرشحون نشطون","Active candidates"), s.activeTrials.length)
-        + stat(l("قيد التحقق","Validating"), validating.length - waiting)
+        + stat(l("تحقق أو تأكيد","Testing champion"), validating.length - waiting)
         + stat(l("بانتظار التحقق","Queued for validation"), waiting)
         + stat(l("ترقيات آخر ٢٤ ساعة","Promotions in 24h"), s.promotionsToday);
     for (const [name,card] of cards) if (!s.nodes.some(n=>n.settings.name===name)) { card.remove(); cards.delete(name); }
     s.nodes.forEach(updateCard);
-    const score = (title: string, r: Score) => `<article><h2>${title}</h2>
+    const score = (title: string, r: Score, target = 100) => `<article><h2>${title}</h2>
         <strong>${r.games ? (100*r.wins/r.games).toFixed(1)+"%" : "—"}</strong>
-        <progress value="${r.games}" max="100"></progress>
-        ${r.games}/100 · ${l("فوز","Wins")} ${r.wins} · ${l("تعادل","Draws")} ${r.draws} · ${l("فرق النقاط لكل بوت","Score gap per bot")} ${r.averageScoreGap.toFixed(1)}</article>`;
+        <progress value="${r.games}" max="${target}"></progress>
+        ${r.games}/${target} · ${l("فوز","Wins")} ${r.wins} · ${l("تعادل","Draws")} ${r.draws} · ${l("فرق النقاط لكل بوت","Score gap per bot")} ${r.averageScoreGap.toFixed(1)}</article>`;
     element("evaluation").innerHTML = p.trials.map(t => {
-        if (!t.validation) return score(l(`المرشح ${t.id} ضد الأصل`, `Candidate ${t.id} vs baseline`), t.baseline);
+        const label = `#${t.id} · ${methods.get(t.method)??"—"}`;
+        if (!t.validation) return score(label+" · "+l("ضد الأصل","vs baseline"), t.baseline);
+        if (t.confirmation) return score(label+" · "+l("تأكيد","Confirmation")+" · "+l("الأصل","Baseline")+" "+t.baseline.wins+"% · "+l("المعتمد","Champion")+" "+t.validation.wins+"%", t.confirmation,300);
         const stage = s.activeTrials.includes(t.id) ? l("ضد المعتمد", "vs champion") : l("بانتظار التحقق", "queued");
-        return score(`#${t.id} · ${stage} · ${l("الأصل", "Baseline")} ${t.baseline.wins}%`, t.validation);
+        return score(`${label} · ${stage} · ${l("الأصل", "Baseline")} ${t.baseline.wins}%`, t.validation);
     }).join("");
-    element("history").innerHTML = `<p>${l("الترقية تتطلب ٦٠ فوزًا في كل مرحلة. فوز المعتمد ضد الأصل عند الترقية","Promotion requires 60 wins in each stage. Champion vs baseline at promotion")} ${p.championBaselineWins == null ? "—" : p.championBaselineWins+"%"}</p>`
-        + [...p.history].reverse().map(h=>`<div><b>#${h.generation}${h.candidates > 1 ? ` · ${l("الأفضل","Best")} ${h.best}/${h.candidates}` : ""}</b><span>${l("الأصل","Baseline")} ${h.baselineWins}%</span><span>${l("المعتمد","Champion")} ${h.championWins == null ? "—" : h.championWins+"%"}</span><b>${h.promoted ? "✓" : "—"}</b></div>`).join("");
+    analysis(p);
+    element("history").innerHTML = `<p>${l("فوز المعتمد ضد الأصل عند الترقية","Champion vs baseline at promotion")} ${p.championBaselineWins == null ? "—" : p.championBaselineWins+"%"}</p>`
+        + p.history.slice(-10).reverse().map(h=>`<div><b>#${h.generation}${h.candidates > 1 ? ` · ${l("الأفضل","Best")} ${h.best}/${h.candidates}` : ""}</b><span>${l("الأصل","Baseline")} ${h.baselineWins}%</span><span>${l("المعتمد","Champion")} ${h.championWins == null ? "—" : h.championWins+"%"}</span><span>${l("التأكيد","Confirmation")} ${h.confirmationWins==null?"—":h.confirmationWins+"/300"}</span><b>${h.promoted ? "✓" : "—"}</b></div>`).join("");
     button("apply").disabled = s.failed || !s.nodes.some(n=>n.online);
     if (s.failed) message.textContent = l("تعذر حفظ أو تحميل التدريب. راجع سجل السيرفر.","Training storage error. Check server logs.");
 }
@@ -194,6 +298,25 @@ async function apply(names: string[], action: "start"|"stop"|"selection") {
     } catch { message.textContent = l("تعذر التطبيق. راجع الاتصال والحدود.","Apply failed. Check connectivity and limits."); }
     finally { busy = false; }
 }
+let hideTimer = 0;
+function hideCode() {
+    element("pairing").hidden = true;
+    (element("code") as HTMLInputElement).value = "";
+    window.clearTimeout(hideTimer);
+}
+button("hide-code").onclick = hideCode;
+button("pair").onclick = async () => {
+    hideCode();
+    button("pair").disabled = true;
+    try {
+        const input = element("code") as HTMLInputElement;
+        input.value = await connection.invoke<string>("AdminPairDesktop");
+        element("pairing").hidden = false;
+        input.select();
+        hideTimer = window.setTimeout(hideCode, 300000);
+    } catch { message.textContent = l("تعذّر إنشاء رمز الربط","Could not generate pairing code"); }
+    finally { button("pair").disabled = false; }
+};
 button("select").onclick = () => cards.forEach(card=>{
     const c = controls(card);
     if (!c.enabled.disabled) { c.enabled.checked = true; card.dataset.dirty = "1"; }
@@ -211,6 +334,7 @@ async function refresh() {
         message.textContent = "";
         render(status);
     } catch (e) {
+        hideCode();
         main.hidden = true;
         message.textContent = String(e).includes("admin:") ? l("فعّل وضع الأدمن داخل اللعبة أولًا.","Enable admin mode in game first.") : l("بانتظار الاتصال…","Waiting for connection…");
     } finally { polling = false; }

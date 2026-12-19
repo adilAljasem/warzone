@@ -2,18 +2,21 @@ using System.Diagnostics;
 using ILGPU;
 using ILGPU.Runtime;
 using ILGPU.Runtime.OpenCL;
+using ILGPU.Runtime.Cuda;
 using Warzone.AI.Spatial;
 
 namespace Warzone;
 
-// Only the independent army × site distances run on OpenCL. AI decisions stay on the host.
+// Only the independent army × site distances run on the GPU. AI decisions stay on the host.
 internal sealed class TrainingGpu : IDisposable
 {
     private const int Limit = 256;
     private readonly Accelerator accelerator;
     private readonly MemoryBuffer1D<double, Stride1D.Dense> input, output;
     private readonly Action<Index1D, ArrayView<double>, ArrayView<double>, int> kernel;
-    private readonly double[] positions = new double[4 * Limit];
+    // Keep native transfers on fixed buffers even while the simulations trigger compacting GC.
+    private readonly double[] positions = GC.AllocateArray<double>(4 * Limit, pinned: true);
+    private readonly double[] readback = GC.AllocateArray<double>(Limit * Limit, pinned: true);
     private readonly ILogger logger;
     internal long Batches { get; private set; }
     internal bool Failed { get; private set; }
@@ -39,7 +42,8 @@ internal sealed class TrainingGpu : IDisposable
     {
         input.CopyFromCPU(positions);
         kernel(count, input.View, output.View, sites);
-        output.View.SubView(0, count).CopyToCPU(ref result[0], count);
+        output.View.SubView(0, count).CopyToCPU(ref readback[0], count);
+        Array.Copy(readback, result, count);
     }
 
     internal double Benchmark()
@@ -66,7 +70,7 @@ internal sealed class TrainingGpu : IDisposable
             return Stopwatch.GetTimestamp() - start;
         }
         long cpu = Measure(Cpu), gpu = Measure(Gpu);
-        if (!actual.SequenceEqual(expected)) throw new InvalidOperationException("OpenCL self-test failed.");
+        if (!actual.SequenceEqual(expected)) throw new InvalidOperationException("GPU self-test failed.");
         return (double)cpu / Math.Max(1, gpu);
     }
 
@@ -97,7 +101,7 @@ internal sealed class TrainingGpu : IDisposable
             catch (Exception ex)
             {
                 Failed = true;
-                logger.LogWarning(ex, "OpenCL failed. Falling back to CPU.");
+                logger.LogWarning(ex, "GPU failed. Falling back to CPU.");
                 return false;
             }
         }
@@ -134,29 +138,33 @@ internal sealed class WorkerDevices : IDisposable
         var devices = new List<TrainingDevice>();
         try
         {
-            context = Context.Create(b => b.OpenCL());
-            foreach (var device in context.GetCLDevices())
+            context = Context.Create(b =>
             {
-                if (((long)device.DeviceType & 4) == 0) continue; // CL_DEVICE_TYPE_GPU
+                if (OperatingSystem.IsWindows()) b.Cuda();
+                b.OpenCL();
+            });
+            foreach (var device in context.Devices)
+            {
+                if (device is CLDevice cl && ((long)cl.DeviceType & 4) == 0) continue; // CL_DEVICE_TYPE_GPU
                 Accelerator? accelerator = null;
                 try
                 {
                     accelerator = device.CreateAccelerator(context);
                     var gpu = new TrainingGpu(accelerator, logger);
                     var speedup = gpu.Benchmark();
-                    devices.Add(new(device.Name, speedup));
+                    devices.Add(new(device.Name, speedup, device is CudaDevice ? "CUDA" : "OpenCL"));
                     gpus.Add(gpu);
                 }
                 catch (Exception ex)
                 {
                     Issue = "kernel";
                     accelerator?.Dispose();
-                    logger.LogWarning(ex, "Skipping incompatible OpenCL device {Device}", device.Name);
+                    logger.LogWarning(ex, "Skipping incompatible GPU {Device}", device.Name);
                 }
             }
             Devices = devices.ToArray();
         }
-        catch (Exception ex) { logger.LogInformation("OpenCL unavailable: {Message}", ex.Message); }
+        catch (Exception ex) { logger.LogInformation("GPU unavailable: {Message}", ex.Message); }
         if (Devices.Length == 0 && Issue == null)
         {
             try { Issue = NoDeviceReason(); }

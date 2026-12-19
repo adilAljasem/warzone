@@ -6,6 +6,7 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="WarzoneTrainer" />
     <PackageReference Include="ILGPU" Version="1.5.3" />
     <Content Remove="bot-training/**" />
     <Content Update="units.json" CopyToOutputDirectory="PreserveNewest" />

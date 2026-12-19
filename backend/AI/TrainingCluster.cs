@@ -1,19 +1,41 @@
 namespace Warzone;
 
 public sealed record TrainingSettings(string Name, int Count, int Speed = 5, int Threads = 1, int Device = -1);
-public sealed record TrainingDevice(string Name, double Speedup);
+public sealed record TrainingDevice(string Name, double Speedup, string Backend = "OpenCL");
 public sealed record WorkerMetrics(int Cores, TrainingDevice[] Devices, int Active = 0, double Speed = 0,
     double Minutes = 0, double Cpu = 0, long MemoryMb = 0, double Economy = 0, double World = 0,
     double Bots = 0, double Spatial = 0, int Device = -1, long GpuBatches = 0, string? Warning = null, bool Failed = false, string? OpenClIssue = null);
 public sealed record TrainingNode(TrainingSettings Settings, WorkerMetrics Metrics, bool Online, int Completed, int Assigned, int LastHour);
 public sealed record TrainingStatus(TrainingProgress Progress, TrainingNode[] Nodes, bool Failed, int[] ActiveTrials, int PromotionsToday);
-internal sealed record FinishedGame(Guid Id, TrainingScore Score);
+internal sealed record FinishedGame(Guid Id, TrainingScore Score, long?[]? TribeGaps = null);
 internal sealed record WorkerReport(string Name, Guid Instance, string Version, WorkerMetrics Metrics, FinishedGame[] Results);
 internal readonly record struct TrainingJob(Guid Id, int Trial, bool Validation);
 internal sealed record WorkPlan(TrainingSettings Settings, TrainingJob[] Games, TrainingProgress? Progress, bool Busy);
 
 internal sealed class BotTraining(TimeProvider time)
 {
+    internal const int MaxGames = 500;
+    private readonly Dictionary<string, (DateTimeOffset Expires, string? Name, Guid Instance)> pairings = [];
+
+    internal string PairDesktop()
+    {
+        lock (gate)
+        {
+            var now = time.GetUtcNow();
+            foreach (var key in pairings.Where(p => p.Value.Expires <= now).Select(p => p.Key).ToArray())
+                pairings.Remove(key);
+            if (pairings.Count >= 64) throw new GameRuleException("training", "Too many pairing codes.");
+            var code = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(16));
+            pairings[code] = (now.AddMinutes(5), null, Guid.Empty);
+            return code;
+        }
+    }
+
+    internal bool CanPair(string code)
+    {
+        lock (gate) return pairings.TryGetValue(code, out var session) && session.Expires > time.GetUtcNow();
+    }
+
     private sealed class Node(string name)
     {
         internal TrainingSettings Settings = new(name, 0);
@@ -64,6 +86,21 @@ internal sealed class BotTraining(TimeProvider time)
         }
     }
 
+    internal void RestoreChampion(int id, int expected)
+    {
+        lock (gate)
+        {
+            var version = Progress.Previous.SingleOrDefault(v => v.Id == id);
+            if (failed || version == null || Progress.ChampionGeneration != expected)
+                throw new GameRuleException("training", "Champion changed or version unavailable.");
+            var next = Progress.ChangeChampion(version);
+            if (path != null) next.Save(path);
+            Progress = next;
+            foreach (var node in nodes.Values) node.Games.RemoveAll(g => g.Validation);
+            Allocate();
+        }
+    }
+
     internal void Configure(TrainingSettings[] changes)
     {
         lock (gate)
@@ -73,7 +110,7 @@ internal sealed class BotTraining(TimeProvider time)
             foreach (var s in changes)
             {
                 if (s == null || string.IsNullOrWhiteSpace(s.Name) || !nodes.TryGetValue(s.Name, out var node)
-                    || s.Count is < 0 or > 100 || s.Speed is not (1 or 5 or 10 or 20)
+                    || s.Count is < 0 or > MaxGames || s.Speed is not (1 or 5 or 10 or 20)
                     || s.Count > 0 && (!Online(node) || s.Threads < 1 || s.Threads > node.Metrics.Cores
                         || s.Device < -1 || s.Device >= node.Metrics.Devices.Length))
                     throw new GameRuleException("training", "Check worker availability, limits and devices.");
@@ -101,7 +138,7 @@ internal sealed class BotTraining(TimeProvider time)
         int cursor = 0;
         void Assign(TrainingTrial trial)
         {
-            int available = TrainingProgress.Sample - (trial.Validation ?? trial.Baseline).Games
+            int available = trial.Target - trial.Current.Games
                 - reserved.GetValueOrDefault(trial.Id);
             while (slots > 0 && available > 0)
             {
@@ -115,7 +152,7 @@ internal sealed class BotTraining(TimeProvider time)
         }
 
         // Fill validations in qualification order, then finish partial baselines before mutating again.
-        foreach (var trial in Progress.Trials.OrderByDescending(t => t.Validation != null))
+        foreach (var trial in Progress.Trials.OrderByDescending(t => t.Confirmation != null).ThenByDescending(t => t.Validation != null))
         {
             Assign(trial);
             if (slots == 0) return;
@@ -127,17 +164,26 @@ internal sealed class BotTraining(TimeProvider time)
         }
     }
 
-    internal WorkPlan Poll(WorkerReport report, bool busy)
+    internal WorkPlan Poll(WorkerReport report, bool busy, string? desktopCode = null)
     {
         lock (gate)
         {
-            if (report.Version != TrainingWorker.Version)
-                throw new GameRuleException("worker", $"Expected worker version {TrainingWorker.Version}.");
+            string expected = desktopCode == null ? TrainingWorker.Version : TrainingWorker.DesktopVersion;
+            if (report.Version != expected)
+                throw new GameRuleException("worker", $"Expected worker version {expected}.");
             if (report.Instance == Guid.Empty ||
                 string.IsNullOrWhiteSpace(report.Name) || report.Name.Length > 64 ||
                 report.Metrics?.Cores is not (>= 1 and <= 4096) || report.Metrics.Devices is not { Length: <= 32 }
-                || report.Results is not { Length: <= 100 })
+                || report.Results is not { Length: <= MaxGames })
                 throw new GameRuleException("worker", "Invalid worker report.");
+            if (desktopCode != null)
+            {
+                if (!report.Name.StartsWith("win-", StringComparison.Ordinal) ||
+                    !pairings.TryGetValue(desktopCode, out var session) || session.Expires <= time.GetUtcNow() ||
+                    session.Name != null && (session.Name != report.Name || session.Instance != report.Instance))
+                    throw new GameRuleException("worker", "Invalid desktop session.");
+                pairings[desktopCode] = (time.GetUtcNow().AddMinutes(5), report.Name, report.Instance);
+            }
             if (!nodes.TryGetValue(report.Name, out var node))
             {
                 if (nodes.Count >= 64) throw new GameRuleException("worker", "Worker limit reached.");
@@ -164,12 +210,13 @@ internal sealed class BotTraining(TimeProvider time)
             foreach (var result in report.Results)
             {
                 if (failed || result?.Score is not { Games: 1, Wins: >= 0, Losses: >= 0, Draws: >= 0 } score) continue;
+                if (result.TribeGaps != null && result.TribeGaps.Length != TrainingEvolution.Tribes.Length) continue;
                 int slot = node.Games.FindIndex(game => game.Id == result.Id);
                 if (slot < 0) continue;
                 int trial = node.Games[slot].Trial;
                 node.Games.RemoveAt(slot);
                 int champion = next.ChampionGeneration;
-                next = next.Record(score, trial, node.Seen);
+                next = next.Record(score, trial, node.Seen, result.TribeGaps);
                 if (next.ChampionGeneration != champion)
                     foreach (var worker in nodes.Values) worker.Games.RemoveAll(g => g.Validation);
                 node.Completed++;
@@ -191,7 +238,15 @@ internal sealed class BotTraining(TimeProvider time)
                 }
             }
             Allocate();
-            return new(node.Settings, [.. node.Games], node.Games.Count == 0 ? null : Progress, busy);
+            if (node.Games.Count == 0) return new(node.Settings, [], null, busy);
+            // Only send the active lineups, without the elite and rollback archives.
+            var ids = node.Games.Select(g => g.Trial).ToHashSet();
+            var plan = Progress with
+            {
+                Trials = Progress.Trials.Where(t => ids.Contains(t.Id)).ToArray(),
+                Previous = [], Elites = [], History = [], PromotionTimes = [], Methods = []
+            };
+            return new(node.Settings, [.. node.Games], plan, busy);
         }
     }
 }

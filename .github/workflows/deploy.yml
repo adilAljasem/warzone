@@ -10,6 +10,23 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  windows-trainer:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - run: dotnet publish training -c Release -o training/dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WarzoneTrainer-win-x64
+          path: |
+            training/dist/WarzoneTrainer.exe
+            training/dist/units.json
+
   build-and-deploy:
     runs-on: ubuntu-latest
     permissions:

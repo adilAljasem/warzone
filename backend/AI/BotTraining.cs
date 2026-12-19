@@ -31,10 +31,29 @@ public sealed record BotTactics(
 public readonly record struct BotWeights(double Economy, double Military, double Defense, double Oasis,
     double Raid, double Siege, BotTactics? Tactics = null)
 {
-    internal BotWeights Mutate()
+    internal BotWeights MutateSkill(int skill, double scale)
     {
-        static double Shift(double value, double step = .08, double min = -.25, double max = .25) =>
-            Math.Clamp(value + (Random.Shared.NextDouble() * 2 - 1) * step, min, max);
+        double Change(double value)
+        {
+            double step = Random.Shared.NextDouble() * .08 * scale;
+            int sign = Random.Shared.Next(2) == 0 ? -1 : 1;
+            return Math.Abs(value + sign * step) <= .25 ? value + sign * step : value - sign * step;
+        }
+        return skill switch
+        {
+            0 => this with { Economy = Change(Economy) },
+            1 => this with { Military = Change(Military) },
+            2 => this with { Defense = Change(Defense) },
+            3 => this with { Oasis = Change(Oasis) },
+            4 => this with { Raid = Change(Raid) },
+            _ => this with { Siege = Change(Siege) }
+        };
+    }
+
+    internal BotWeights Mutate(double scale)
+    {
+        double Shift(double value, double step = .08, double min = -.25, double max = .25) =>
+            Math.Clamp(value + (Random.Shared.NextDouble() * 2 - 1) * step * scale, min, max);
 
         var t = Tactics;
         var tactics = new BotTactics(
@@ -71,8 +90,12 @@ public readonly record struct TribalWeights(BotWeights Romans, BotWeights German
         _ => throw new ArgumentOutOfRangeException(nameof(tribe))
     };
 
-    internal TribalWeights Mutate() =>
-        new(Romans.Mutate(), Germans.Mutate(), Greeks.Mutate(), Mongols.Mutate(), Persians.Mutate());
+    internal static TribalWeights Build(Func<TribeType, BotWeights> pick) =>
+        new(pick(TribeType.Romans), pick(TribeType.Germans), pick(TribeType.Greeks),
+            pick(TribeType.Mongols), pick(TribeType.Persians));
+
+    internal TribalWeights Mutate(double scale = 1) =>
+        new(Romans.Mutate(scale), Germans.Mutate(scale), Greeks.Mutate(scale), Mongols.Mutate(scale), Persians.Mutate(scale));
 }
 
 public sealed record TrainingScore(int Wins = 0, int Losses = 0, int Draws = 0, long ScoreDifference = 0)
@@ -92,40 +115,60 @@ public sealed record TrainingScore(int Wins = 0, int Losses = 0, int Draws = 0, 
     }
 }
 
-public sealed record TrainingTrial(TribalWeights Weights, TrainingScore Baseline, int Id, TrainingScore? Validation = null);
+public sealed record TrainingTrial(TribalWeights Weights, TrainingScore Baseline, int Id, TrainingScore? Validation = null,
+    TrainingScore? Confirmation = null, string Method = "legacy", TribeScore[]? Tribes = null)
+{
+    internal TrainingScore Current => Confirmation ?? Validation ?? Baseline;
+    internal int Target => Confirmation == null ? TrainingProgress.Sample : TrainingProgress.ConfirmationSample;
+}
 public sealed record GenerationResult(int Generation, int BaselineWins, int? ChampionWins, bool Promoted,
-    int Candidates = 1, int Best = 1);
+    int Candidates = 1, int Best = 1, int? ConfirmationWins = null, string Method = "legacy");
 
 public sealed record TrainingProgress
 {
     public const int Sample = 100;
     public const int RequiredWins = 60;
+    public const int ConfirmationSample = 300;
+    public const int ConfirmationWins = 180;
     public int Generation { get; init; } = 1;
     public int ChampionGeneration { get; init; }
     public int? ChampionBaselineWins { get; init; }
     public int Promotions { get; init; }
     public int Completed { get; init; }
     public TribalWeights Champion { get; init; }
-    public TrainingTrial[] Trials { get; init; } = [new(new TribalWeights().Mutate(), new(), 1)];
+    public TrainingTrial[] Trials { get; init; } = [new(new TribalWeights().Mutate(.35), new(), 1, Method: "refine")];
     public GenerationResult[] History { get; init; } = [];
     public DateTimeOffset[] PromotionTimes { get; init; } = [];
+
+    public int SincePromotion { get; init; }
+    public TrainingTrial[] Elites { get; init; } = [];
+    public SavedChampion[] Previous { get; init; } = [];
+    public TribeScore[]? ChampionTribes { get; init; }
+    public TribeScore[]? TribeTotals { get; init; }
+    public Dictionary<string, MethodStats> Methods { get; init; } = [];
 
     internal TrainingProgress AddCandidate() => this with
     {
         Generation = Generation + 1,
-        Trials = [.. Trials, new(Champion.Mutate(), new(), Generation + 1)]
+        Trials = [.. Trials, TrainingEvolution.Create(this)]
     };
 
-    internal TrainingProgress Record(TrainingScore outcome, int id, DateTimeOffset now)
+    internal TrainingProgress Record(TrainingScore outcome, int id, DateTimeOffset now, long?[]? gaps = null)
     {
         int index = Array.FindIndex(Trials, t => t.Id == id);
         var trial = Trials[index];
-        var current = trial.Validation ?? trial.Baseline;
+        var current = trial.Current;
         var score = new TrainingScore(current.Wins + outcome.Wins, current.Losses + outcome.Losses,
             current.Draws + outcome.Draws, current.ScoreDifference + outcome.ScoreDifference);
         var next = this with { Completed = Completed + 1 };
-        trial = trial.Validation == null ? trial with { Baseline = score } : trial with { Validation = score };
-        if (score.Games < Sample)
+        if (trial.Validation == null && gaps != null)
+        {
+            trial = trial with { Tribes = TribeScore.Add(trial.Tribes, gaps) };
+            next = next with { TribeTotals = TribeScore.Add(TribeTotals, gaps) };
+        }
+        trial = trial.Confirmation != null ? trial with { Confirmation = score }
+            : trial.Validation != null ? trial with { Validation = score } : trial with { Baseline = score };
+        if (score.Games < trial.Target)
         {
             var trials = (TrainingTrial[])Trials.Clone();
             trials[index] = trial;
@@ -135,21 +178,42 @@ public sealed record TrainingProgress
         var others = Trials.Where(t => t.Id != id);
         if (trial.Validation == null && score.Wins >= RequiredWins)
             return next with { Trials = [.. others, trial with { Validation = new() }] };
+        if (trial.Validation != null && trial.Confirmation == null && score.Wins >= RequiredWins)
+            return next with { Trials = [.. others, trial with { Confirmation = new() }] };
 
-        bool promote = trial.Validation?.Wins >= RequiredWins;
-        var result = new GenerationResult(id, trial.Baseline.Wins, trial.Validation?.Wins, promote);
-        next = next with { History = History.Append(result).TakeLast(10).ToArray() };
-        if (!promote) return next with { Trials = others.ToArray() };
-
-        // Scores against different champions must never share a validation sample.
-        return next with
+        bool promote = trial.Confirmation?.Wins >= ConfirmationWins;
+        var result = new GenerationResult(id, trial.Baseline.Wins, trial.Validation?.Wins, promote,
+            ConfirmationWins: trial.Confirmation?.Wins, Method: trial.Method);
+        var stats = Methods.GetValueOrDefault(trial.Method) ?? new();
+        var methods = new Dictionary<string, MethodStats>(Methods)
         {
-            ChampionGeneration = id, ChampionBaselineWins = trial.Baseline.Wins, Champion = trial.Weights,
+            [trial.Method] = new(stats.Finished + 1, stats.Qualified + (trial.Validation == null ? 0 : 1),
+                stats.Promoted + (promote ? 1 : 0))
+        };
+        next = next with
+        {
+            History = History.Append(result).TakeLast(100).ToArray(),
+            Elites = Elites.Append(trial).OrderByDescending(t => t.Baseline.Wins)
+                .ThenByDescending(t => t.Baseline.ScoreDifference).Take(10).ToArray(),
+            Methods = methods, SincePromotion = promote ? 0 : SincePromotion + 1, Trials = others.ToArray()
+        };
+        if (!promote) return next;
+        return next.ChangeChampion(new(id, trial.Weights, trial.Baseline.Wins, trial.Tribes)) with
+        {
             Promotions = Promotions + 1,
-            PromotionTimes = [.. PromotionTimes.Where(t => t > now.AddDays(-1)), now],
-            Trials = others.Select(t => t.Validation == null ? t : t with { Validation = new() }).ToArray()
+            PromotionTimes = [.. PromotionTimes.Where(t => t > now.AddDays(-1)), now]
         };
     }
+
+    internal TrainingProgress ChangeChampion(SavedChampion version) => this with
+    {
+        Previous = Previous.Where(v => v.Id != version.Id)
+            .Append(new(ChampionGeneration, Champion, ChampionBaselineWins, ChampionTribes)).TakeLast(10).ToArray(),
+        ChampionGeneration = version.Id, ChampionBaselineWins = version.BaselineWins,
+        Champion = version.Weights, ChampionTribes = version.Tribes,
+        Trials = Trials.Select(t => t.Validation == null ? t :
+            t with { Validation = new(), Confirmation = null }).ToArray()
+    };
 
     internal void Save(string path)
     {
@@ -222,6 +286,17 @@ internal sealed class TrainingTimings
 
 internal sealed record TrainingMatch(GameRoom Room, HashSet<Guid> Challengers)
 {
+    internal FinishedGame Finish(Guid id, MatchResult result)
+    {
+        var gaps = new long?[TrainingEvolution.Tribes.Length];
+        foreach (var rank in result.Rankings)
+        {
+            int tribe = (int)Room.Players[rank.PlayerId].Tribe;
+            gaps[tribe] = (gaps[tribe] ?? 0) + (Challengers.Contains(rank.PlayerId) ? rank.Score : -rank.Score);
+        }
+        return new(id, new TrainingScore().Add(result, Challengers), gaps);
+    }
+
     internal static TrainingMatch Create(TrainingProgress progress, int id)
     {
         var trial = progress.Trials.Single(t => t.Id == id);

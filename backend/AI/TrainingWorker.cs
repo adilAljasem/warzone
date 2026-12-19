@@ -4,9 +4,11 @@ using System.Net.Http.Headers;
 namespace Warzone;
 
 // The same loop runs standalone in a Swarm task or in process for a local developer.
-internal sealed class TrainingWorker(ILogger<TrainingWorker> logger, IConfiguration config, GameServer? local = null)
+internal sealed class TrainingWorker(ILogger<TrainingWorker> logger, IConfiguration config, GameServer? local = null, bool desktop = false)
     : BackgroundService
 {
+    // Bump when the simulation, balance data or worker protocol changes.
+    internal const string DesktopVersion = "desktop-2";
     internal static readonly string Version = Environment.GetEnvironmentVariable("APP_VERSION") ??
         typeof(TrainingWorker).Assembly.ManifestModule.ModuleVersionId.ToString();
     internal static string? Token(IConfiguration config) => config["TRAINING_TOKEN_FILE"] is { } file
@@ -23,7 +25,15 @@ internal sealed class TrainingWorker(ILogger<TrainingWorker> logger, IConfigurat
     protected override async Task ExecuteAsync(CancellationToken stop)
     {
         using var devices = new WorkerDevices(logger);
-        using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
+        var version = desktop ? DesktopVersion : Version;
+        if (desktop)
+        {
+            logger.LogInformation("{Name} | {Cores} CPU threads | {Url}", name, cores, config["TRAINING_URL"]);
+            foreach (var device in devices.Devices)
+                logger.LogInformation("{Backend}: {Device} | distance benchmark vs CPU: {Speed:F2}x", device.Backend, device.Name, device.Speedup);
+            if (devices.Devices.Length == 0) logger.LogWarning("CPU only. GPU detection: {Issue}", devices.Issue);
+        }
+        using var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(8) };
         if (local == null)
         {
             client.BaseAddress = new Uri(config["TRAINING_URL"]!);
@@ -36,23 +46,30 @@ internal sealed class TrainingWorker(ILogger<TrainingWorker> logger, IConfigurat
         int failures = 0;
         bool simulationFailed = false;
         WorkerMetrics metrics = new(cores, devices.Devices, OpenClIssue: devices.Issue);
+        TrainingSettings? previous = null;
+        var display = Stopwatch.StartNew();
         while (!stop.IsCancellationRequested)
         {
             WorkPlan plan;
             try
             {
-                var report = new WorkerReport(name, instance, Version, metrics, results.ToArray());
+                var report = new WorkerReport(name, instance, version, metrics, results.ToArray());
                 if (local != null)
                     plan = local.Training.Poll(report, local.HasOnlinePlayers());
                 else
                 {
                     using var response = await client.PostAsJsonAsync("/internal/training/poll", report, stop);
+                    if (desktop && response.StatusCode == System.Net.HttpStatusCode.Unauthorized)
+                    {
+                        logger.LogWarning("Pairing expired or invalid. Generate a new code in Training Center.");
+                        return;
+                    }
                     if (response.StatusCode == System.Net.HttpStatusCode.Conflict)
                         throw new HttpRequestException($"Worker conflict (409): {await response.Content.ReadAsStringAsync(stop)}");
                     response.EnsureSuccessStatusCode();
                     plan = (await response.Content.ReadFromJsonAsync<WorkPlan>(stop))!;
                 }
-                if (!connected) logger.LogInformation("Worker {Name} connected on {Version}", name, Version);
+                if (!connected) logger.LogInformation("Worker {Name} connected on {Version}", name, version);
                 failures = 0;
                 connected = true;
                 results.Clear();
@@ -60,7 +77,7 @@ internal sealed class TrainingWorker(ILogger<TrainingWorker> logger, IConfigurat
             catch (Exception ex) when (!stop.IsCancellationRequested)
             {
                 if (failures++ % 10 == 0)
-                    logger.LogWarning("Worker {Name} ({Version}) failed to connect: {Reason}", name, Version, ex.Message);
+                    logger.LogWarning("Worker {Name} ({Version}) failed to connect: {Reason}", name, version, ex.Message);
                 connected = false;
                 await Task.Delay(3000, stop);
                 continue;
@@ -73,6 +90,14 @@ internal sealed class TrainingWorker(ILogger<TrainingWorker> logger, IConfigurat
                 var settings = plan.Settings;
                 if (settings.Count > 0) simulationFailed = false;
                 var gpu = devices.Get(settings.Device);
+                if (desktop && (settings != previous || display.Elapsed.TotalSeconds >= 15))
+                {
+                    logger.LogInformation("{Active}/{Count} games | {Speed}x | {Device} | GPU batches: {Batches} | CPU {Load:F1}%",
+                        metrics.Active, settings.Count, settings.Speed, gpu == null ? "CPU" : devices.Devices[settings.Device].Name,
+                        gpu?.Batches ?? 0, metrics.Cpu);
+                    display.Restart();
+                    previous = settings;
+                }
                 var options = new ParallelOptions
                 {
                     MaxDegreeOfParallelism = Math.Min(settings.Threads, plan.Busy ? Math.Max(1, cores / 2) : cores),
@@ -97,7 +122,7 @@ internal sealed class TrainingWorker(ILogger<TrainingWorker> logger, IConfigurat
                     simulated += settings.Speed * GameLoop.StepSeconds;
                     foreach (var (id, match) in games)
                         if (match.Room.Result is { } result)
-                            results.Add(new(id, new TrainingScore().Add(result, match.Challengers)));
+                            results.Add(match.Finish(id, result));
 
                     double delay = Math.Max(plan.Busy ? 25 : 5, 250 - Stopwatch.GetElapsedTime(start).TotalMilliseconds);
                     await Task.Delay(TimeSpan.FromMilliseconds(delay), stop);
@@ -118,7 +143,7 @@ internal sealed class TrainingWorker(ILogger<TrainingWorker> logger, IConfigurat
                     100 * timings.Sum(t => t.World) / total, 100 * timings.Sum(t => t.Bots) / total,
                     100 * timings.Sum(t => t.Spatial) / total, gpuActive ? settings.Device : -1,
                     gpu?.Batches ?? 0, simulationFailed ? "Stopped after simulation error" :
-                    !gpuActive && settings.Device >= 0 ? "OpenCL → CPU" : null, OpenClIssue: devices.Issue);
+                    !gpuActive && settings.Device >= 0 ? "GPU → CPU" : null, OpenClIssue: devices.Issue);
             }
             catch (Exception ex) when (!stop.IsCancellationRequested)
             {

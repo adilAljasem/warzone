@@ -22,6 +22,8 @@ public sealed class GameHub(GameServer server) : Hub
     public RoomSummary[] ListRooms() => server.ListRooms();
     public RoomSnapshot? Resume() => server.Resume(Actor);
     public TrainingStatus AdminTraining() => server.AdminTraining(Actor);
+    public void AdminRestoreChampion(int id, int expected) => server.AdminRestoreChampion(Actor, id, expected);
+    public string AdminPairDesktop() => server.AdminPairDesktop(Actor);
     public void AdminSetTraining(TrainingSettings[] settings) => server.AdminSetTraining(Actor, settings);
 
     public bool CheckAdmin() => server.IsAdmin(Actor);

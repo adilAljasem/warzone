@@ -87,21 +87,23 @@ app.UseForwardedHeaders();
 var coordinator = app.Services.GetRequiredService<GameServer>();
 var expected = builder.Configuration["TRAINING_NODES"]?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? [];
 coordinator.Training.Initialize(Path.GetFullPath("bot-training/evolution-v1.json"), expected, app.Logger);
-if (trainingToken != null)
+var expectedHeader = System.Text.Encoding.UTF8.GetBytes("Bearer " + trainingToken);
+app.MapPost("/internal/training/poll", async (HttpContext ctx) =>
 {
-    var expectedHeader = System.Text.Encoding.UTF8.GetBytes("Bearer " + trainingToken);
-    app.MapPost("/internal/training/poll", async (HttpContext ctx) =>
+    var header = ctx.Request.Headers.Authorization.ToString();
+    string? desktopCode = null;
+    if (trainingToken == null || !System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
+        expectedHeader, System.Text.Encoding.UTF8.GetBytes(header)))
     {
-        var header = System.Text.Encoding.UTF8.GetBytes(ctx.Request.Headers.Authorization.ToString());
-        if (!System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(expectedHeader, header))
-            return Results.Unauthorized();
-        if (ctx.Request.ContentLength is > 65536) return Results.BadRequest();
-        var report = await ctx.Request.ReadFromJsonAsync<WorkerReport>();
-        if (report == null) return Results.BadRequest();
-        try { return Results.Ok(coordinator.Training.Poll(report, coordinator.HasOnlinePlayers())); }
-        catch (GameRuleException error) { return Results.Text(error.Message, statusCode: 409); }
-    });
-}
+        if (header.Length != 39 || !header.StartsWith("Bearer ", StringComparison.Ordinal) ||
+            !coordinator.Training.CanPair(header[7..])) return Results.Unauthorized();
+        desktopCode = header[7..];
+    }
+    var report = await ctx.Request.ReadFromJsonAsync<WorkerReport>();
+    if (report == null) return Results.BadRequest();
+    try { return Results.Ok(coordinator.Training.Poll(report, coordinator.HasOnlinePlayers(), desktopCode)); }
+    catch (GameRuleException error) { return Results.Text(error.Message, statusCode: 409); }
+}).WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(192 * 1024));
 
 GameCatalog.Validate();
 // Same-origin requests only, including WebSocket handshakes. No wildcard CORS.
