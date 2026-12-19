@@ -6,6 +6,7 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="ILGPU" Version="1.5.3" />
     <Content Remove="bot-training/**" />
     <Content Update="units.json" CopyToOutputDirectory="PreserveNewest" />
     <FrontendVersionInput Include="..\frontend\src\**\*;..\frontend\index.html;..\frontend\vite.config.ts;..\.git\logs\HEAD" Condition="'$(Configuration)' == 'Debug' And Exists('..\frontend\node_modules')" />

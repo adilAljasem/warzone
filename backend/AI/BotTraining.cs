@@ -112,13 +112,19 @@ public sealed record TrainingProgress
     public int Remaining => Sample - (Validating ? Challenge : Baseline).Games;
 
     // (1+1) evolution strategy. A fresh second sample must also beat the incumbent.
-    internal TrainingProgress Record(MatchResult match, HashSet<Guid> challengers)
+    internal TrainingProgress Record(MatchResult match, HashSet<Guid> challengers) =>
+        Record(new TrainingScore().Add(match, challengers));
+
+    internal TrainingProgress Record(TrainingScore outcome)
     {
+        var current = Validating ? Challenge : Baseline;
+        var score = new TrainingScore(current.Wins + outcome.Wins, current.Losses + outcome.Losses,
+            current.Draws + outcome.Draws, current.ScoreDifference + outcome.ScoreDifference);
         var next = this with
         {
             Completed = Completed + 1,
-            Baseline = Validating ? Baseline : Baseline.Add(match, challengers),
-            Challenge = Validating ? Challenge.Add(match, challengers) : Challenge
+            Baseline = Validating ? Baseline : score,
+            Challenge = Validating ? score : Challenge
         };
         if (next.Baseline.Games < Sample || (next.Baseline.Wins >= RequiredWins && next.Remaining > 0)) return next;
 
@@ -160,22 +166,14 @@ public sealed record TrainingProgress
     }
 }
 
-public sealed record TrainingSettings(int Count, int Speed);
-public sealed record TrainingStatus(TrainingProgress Progress, TrainingSettings Settings,
-    int Active = 0, double ActualSpeed = 0, double AverageMinutes = 0, bool Failed = false);
-
-internal sealed class BotTraining
+internal sealed class TrainingTimings
 {
-    internal bool LoadFailed { get; set; }
-    internal volatile TrainingSettings Settings = new(0, 5);
-    internal volatile TrainingStatus Status = new(new(), new(0, 5));
-
-    internal void Configure(int count, int speed)
+    internal long Economy, World, Bots, Spatial;
+    internal void Measure(ref long start, ref long counter)
     {
-        if (LoadFailed) throw new GameRuleException("training", "Cannot read training state. Check server logs.");
-        if (count is < 0 or > 100 || speed is not (1 or 5 or 10 or 20))
-            throw new GameRuleException("training", "Invalid training count or speed.");
-        Settings = new(count, speed);
+        long now = Stopwatch.GetTimestamp();
+        counter += now - start;
+        start = now;
     }
 }
 
@@ -185,83 +183,10 @@ internal sealed record TrainingMatch(GameRoom Room, HashSet<Guid> Challengers)
     {
         HashSet<Guid> challengers = [];
         var room = GameRoom.CreateTrainingMatch(challengers);
+        room.Timings = new();
+        room.BotOrchestrator.IntelCache.ThreatMap.Timings = room.Timings;
         room.BotOrchestrator.RegisterAgent(new UtilityV2BotAgent(
             progress.Validating ? progress.Champion : default, challengers, progress.Candidate));
         return new(room, challengers);
-    }
-}
-
-internal sealed class TrainingWorker(GameServer server, ILogger<TrainingWorker> logger) : BackgroundService
-{
-    private readonly BotTraining training = server.Training;
-    private readonly List<TrainingMatch> matches = [];
-    private readonly string path = Path.GetFullPath("bot-training/evolution-v1.json");
-
-    public override Task StartAsync(CancellationToken cancellationToken)
-    {
-        try { training.Status = new(TrainingProgress.Load(path), training.Settings); }
-        catch (Exception ex)
-        {
-            logger.LogError(ex, "Cannot load bot training state. Training disabled.");
-            training.LoadFailed = true;
-            training.Status = training.Status with { Failed = true };
-            return Task.CompletedTask;
-        }
-        return base.StartAsync(cancellationToken);
-    }
-
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
-    {
-        while (!stoppingToken.IsCancellationRequested)
-        {
-            var settings = training.Settings;
-            var progress = training.Status.Progress;
-            if (settings.Count == 0)
-            {
-                matches.Clear();
-                training.Status = new(progress, settings, Failed: training.Status.Failed);
-                await Task.Delay(500, stoppingToken);
-                continue;
-            }
-
-            try
-            {
-                var watch = Stopwatch.StartNew();
-                int target = Math.Min(settings.Count, progress.Remaining);
-                if (matches.Count > target) matches.RemoveRange(target, matches.Count - target);
-                // Ramp up allocations. Never schedule more matches than the current sample needs.
-                for (int i = 0; i < 5 && matches.Count < target; i++) matches.Add(TrainingMatch.Create(progress));
-
-                bool busy = server.HasOnlinePlayers();
-                var options = new ParallelOptions
-                {
-                    MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount / (busy ? 4 : 2)),
-                    CancellationToken = stoppingToken
-                };
-                Parallel.ForEach(matches, options, match =>
-                {
-                    if (match.Room.SpeedMultiplier != settings.Speed) match.Room.AdminSetSpeed(settings.Speed);
-                    match.Room.Advance(GameLoop.StepSeconds);
-                });
-
-                foreach (var match in matches)
-                    if (match.Room.Result is { } result)
-                        progress = progress.Record(result, match.Challengers);
-                if (matches.RemoveAll(m => m.Room.Result != null) > 0) progress.Save(path);
-
-                double minutes = matches.Count == 0 ? 0 : matches.Average(m => m.Room.ElapsedSeconds) / 60;
-                double delay = Math.Max(busy ? 25 : 5, 250 - watch.Elapsed.TotalMilliseconds);
-                await Task.Delay(TimeSpan.FromMilliseconds(delay), stoppingToken);
-                training.Status = new(progress, settings, matches.Count,
-                    settings.Speed * GameLoop.StepSeconds / watch.Elapsed.TotalSeconds, minutes);
-            }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
-            catch (Exception ex)
-            {
-                logger.LogError(ex, "Bot training stopped");
-                training.Configure(0, settings.Speed);
-                training.Status = new(training.Status.Progress, training.Settings, Failed: true);
-            }
-        }
     }
 }

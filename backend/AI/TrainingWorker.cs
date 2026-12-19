@@ -1,0 +1,128 @@
+using System.Diagnostics;
+using System.Net.Http.Headers;
+
+namespace Warzone;
+
+// The same loop runs standalone in a Swarm task or in process for a local developer.
+internal sealed class TrainingWorker(ILogger<TrainingWorker> logger, IConfiguration config, GameServer? local = null)
+    : BackgroundService
+{
+    internal static readonly string Version = Environment.GetEnvironmentVariable("APP_VERSION") ??
+        typeof(TrainingWorker).Assembly.ManifestModule.ModuleVersionId.ToString();
+    internal static string? Token(IConfiguration config) => config["TRAINING_TOKEN_FILE"] is { } file
+        ? File.ReadAllText(file).Trim() : config["TRAINING_TOKEN"];
+
+    private readonly Guid instance = Guid.NewGuid();
+    private readonly string name = config["TRAINING_NAME"] ?? Environment.MachineName;
+    private readonly Dictionary<Guid, TrainingMatch> games = [];
+    private readonly List<FinishedGame> results = [];
+    private readonly int cores = Environment.ProcessorCount;
+    private volatile bool connected;
+    internal bool Connected => connected;
+
+    protected override async Task ExecuteAsync(CancellationToken stop)
+    {
+        using var devices = new WorkerDevices(logger);
+        using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
+        if (local == null)
+        {
+            client.BaseAddress = new Uri(config["TRAINING_URL"]!);
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer",
+                Token(config) ?? throw new InvalidOperationException("Missing training token"));
+        }
+        using var process = Process.GetCurrentProcess();
+        var lastCpu = process.TotalProcessorTime;
+        var clock = Stopwatch.StartNew();
+        bool simulationFailed = false;
+        WorkerMetrics metrics = new(cores, devices.Devices);
+        while (!stop.IsCancellationRequested)
+        {
+            WorkPlan plan;
+            try
+            {
+                var report = new WorkerReport(name, instance, Version, metrics, results.ToArray());
+                if (local != null)
+                    plan = local.Training.Poll(report, local.HasOnlinePlayers());
+                else
+                {
+                    using var response = await client.PostAsJsonAsync("/internal/training/poll", report, stop);
+                    response.EnsureSuccessStatusCode();
+                    plan = (await response.Content.ReadFromJsonAsync<WorkPlan>(stop))!;
+                }
+                connected = true;
+                results.Clear();
+            }
+            catch (Exception ex) when (!stop.IsCancellationRequested)
+            {
+                if (connected || clock.Elapsed.TotalSeconds < 2) logger.LogWarning(ex, "Worker {Name} cannot reach coordinator", name);
+                connected = false;
+                await Task.Delay(3000, stop);
+                continue;
+            }
+
+            try
+            {
+                var assigned = plan.Games.ToHashSet();
+                foreach (var id in games.Keys.Where(id => !assigned.Contains(id)).ToArray()) games.Remove(id);
+                var settings = plan.Settings;
+                if (settings.Count > 0) simulationFailed = false;
+                var gpu = devices.Get(settings.Device);
+                var options = new ParallelOptions
+                {
+                    MaxDegreeOfParallelism = Math.Min(settings.Threads, plan.Busy ? Math.Max(1, cores / 2) : cores),
+                    CancellationToken = stop
+                };
+                var watch = Stopwatch.StartNew();
+                double simulated = 0;
+                do
+                {
+                    if (assigned.Count == 0) { await Task.Delay(1500, stop); break; }
+                    long start = Stopwatch.GetTimestamp();
+                    foreach (var id in assigned.Where(id => !games.ContainsKey(id)).Take(5))
+                        games.Add(id, TrainingMatch.Create(plan.Progress!));
+
+                    Parallel.ForEach(games.Values, options, match =>
+                    {
+                        var room = match.Room;
+                        room.BotOrchestrator.IntelCache.ThreatMap.Gpu = gpu;
+                        if (room.SpeedMultiplier != settings.Speed) room.AdminSetSpeed(settings.Speed);
+                        room.Advance(GameLoop.StepSeconds);
+                    });
+                    simulated += settings.Speed * GameLoop.StepSeconds;
+                    foreach (var (id, match) in games)
+                        if (match.Room.Result is { } result)
+                            results.Add(new(id, new TrainingScore().Add(result, match.Challengers)));
+
+                    double delay = Math.Max(plan.Busy ? 25 : 5, 250 - Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+                    await Task.Delay(TimeSpan.FromMilliseconds(delay), stop);
+                } while (results.Count == 0 && watch.ElapsedMilliseconds < 1000);
+
+                var timings = games.Values.Select(m => m.Room.Timings!).ToArray();
+                double total = Math.Max(1, timings.Sum(t => t.Bots + t.Economy + t.World));
+                foreach (var result in results) games.Remove(result.Id);
+                process.Refresh();
+                var cpu = process.TotalProcessorTime;
+                var load = 100 * (cpu - lastCpu).TotalSeconds / (cores * clock.Elapsed.TotalSeconds);
+                lastCpu = cpu;
+                clock.Restart();
+                bool gpuActive = gpu is { Failed: false };
+                metrics = new(cores, devices.Devices, games.Count, simulated / watch.Elapsed.TotalSeconds,
+                    games.Count == 0 ? 0 : games.Values.Average(g => g.Room.ElapsedSeconds) / 60,
+                    load, process.WorkingSet64 / 1048576, 100 * timings.Sum(t => t.Economy) / total,
+                    100 * timings.Sum(t => t.World) / total, 100 * timings.Sum(t => t.Bots) / total,
+                    100 * timings.Sum(t => t.Spatial) / total, gpuActive ? settings.Device : -1,
+                    gpu?.Batches ?? 0, simulationFailed ? "Stopped after simulation error" :
+                    !gpuActive && settings.Device >= 0 ? "OpenCL → CPU" : null);
+            }
+            catch (Exception ex) when (!stop.IsCancellationRequested)
+            {
+                games.Clear();
+                results.Clear();
+                simulationFailed = true;
+                metrics = new(cores, devices.Devices, Warning: "Simulation error", Failed: true);
+                logger.LogError(ex, "Training failed on {Name}", name);
+                await Task.Delay(3000, stop);
+            }
+        }
+    }
+}

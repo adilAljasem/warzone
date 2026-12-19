@@ -33,14 +33,32 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
       - name: Build and Push Docker Image
         uses: docker/build-push-action@v5
         with:
           context: .
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
           push: true
           tags: ghcr.io/adilaljasem/warzone:latest
           build-args: |
             APP_VERSION=${{ steps.version.outputs.app_version }}
+
+      - name: Package optional Linux training worker
+        run: |
+          docker pull --platform linux/amd64 ghcr.io/adilaljasem/warzone:latest
+          container=$(docker create ghcr.io/adilaljasem/warzone:latest)
+          docker cp "$container:/app/backend" ./training-worker
+          docker rm "$container"
+          printf '%s' '${{ steps.version.outputs.app_version }}' > training-worker/version.txt
+          cp training/worker.sh training/README.md training-worker/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: warzone-linux-training-worker
+          path: training-worker/
 
       # 1. Copy the updated warzone-stack.yml to the server
       - name: Copy Stack File to Server
@@ -60,18 +78,29 @@ jobs:
           GHCR_USER: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           WARZONE_ADMIN_PASSWORD: ${{ secrets.WARZONE_ADMIN_PASSWORD }}
+          TRAINING_TOKEN: ${{ secrets.WARZONE_TRAINING_TOKEN }}
         with:
           host: ${{ secrets.SERVER_IP }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SERVER_SSH_KEY }}
           port: 2222
-          envs: GHCR_USER,GHCR_TOKEN,WARZONE_ADMIN_PASSWORD
+          envs: GHCR_USER,GHCR_TOKEN,WARZONE_ADMIN_PASSWORD,TRAINING_TOKEN
           script: |
             set -e
             cd /home/adil/
 
             # Ensure external overlay network exists before deploying
             docker network inspect traefik_public >/dev/null 2>&1 || docker network create --driver=overlay --attachable traefik_public
+
+            # Only the coordinator and training tasks mount this Swarm secret.
+            if ! docker secret inspect warzone_training_token >/dev/null 2>&1; then
+              if [ -n "$TRAINING_TOKEN" ]; then
+                [ "${#TRAINING_TOKEN}" -ge 32 ] || exit 1
+                printf '%s' "$TRAINING_TOKEN" | docker secret create warzone_training_token -
+              else
+                openssl rand -hex 32 | docker secret create warzone_training_token -
+              fi
+            fi
 
             # Use a temporary DOCKER_CONFIG so existing server registry logins are untouched
             DOCKER_CFG=$(mktemp -d)

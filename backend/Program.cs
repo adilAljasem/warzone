@@ -28,6 +28,20 @@ builder.Services.Configure<ForwardedHeadersOptions>(options =>
         }
     }
 });
+if (!string.IsNullOrWhiteSpace(builder.Configuration["TRAINING_URL"]))
+{
+    builder.Services.AddSingleton<TrainingWorker>();
+    builder.Services.AddHostedService(sp => sp.GetRequiredService<TrainingWorker>());
+    var worker = builder.Build();
+    GameCatalog.Validate();
+    worker.MapGet("/health", (TrainingWorker service) => Results.Ok(new { connected = service.Connected }));
+    worker.Run();
+    return;
+}
+
+var trainingToken = TrainingWorker.Token(builder.Configuration);
+if (trainingToken != null && trainingToken.Length < 32)
+    throw new InvalidOperationException("Training token must be at least 32 characters.");
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton(sp => new GameServer(
     sp.GetRequiredService<TimeProvider>(),
@@ -35,7 +49,7 @@ builder.Services.AddSingleton(sp => new GameServer(
 {
     AmbientRoomsEnabled = true
 });
-builder.Services.AddHostedService<TrainingWorker>();
+if (trainingToken == null) builder.Services.AddHostedService<TrainingWorker>();
 builder.Services.AddHostedService<GameLoop>();
 builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme).AddCookie(options =>
 {
@@ -66,6 +80,25 @@ builder.Services.AddRateLimiter(options =>
 var app = builder.Build();
 app.UseForwardedHeaders();
 
+var coordinator = app.Services.GetRequiredService<GameServer>();
+var expected = builder.Configuration["TRAINING_NODES"]?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? [];
+coordinator.Training.Initialize(Path.GetFullPath("bot-training/evolution-v1.json"), expected, app.Logger);
+if (trainingToken != null)
+{
+    var expectedHeader = System.Text.Encoding.UTF8.GetBytes("Bearer " + trainingToken);
+    app.MapPost("/internal/training/poll", async (HttpContext ctx) =>
+    {
+        var header = System.Text.Encoding.UTF8.GetBytes(ctx.Request.Headers.Authorization.ToString());
+        if (!System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(expectedHeader, header))
+            return Results.Unauthorized();
+        if (ctx.Request.ContentLength is > 65536) return Results.BadRequest();
+        var report = await ctx.Request.ReadFromJsonAsync<WorkerReport>();
+        if (report == null) return Results.BadRequest();
+        try { return Results.Ok(coordinator.Training.Poll(report, coordinator.HasOnlinePlayers())); }
+        catch (GameRuleException) { return Results.Conflict(); }
+    });
+}
+
 GameCatalog.Validate();
 // Same-origin requests only, including WebSocket handshakes. No wildcard CORS.
 app.Use(async (context, next) =>
@@ -84,6 +117,19 @@ app.Use(async (context, next) =>
 app.UseAuthentication();
 app.UseAuthorization();
 app.UseRateLimiter();
+app.Use(async (ctx, next) =>
+{
+    if (ctx.Request.Path.Equals("/training.html", StringComparison.OrdinalIgnoreCase))
+    {
+        ctx.Response.Headers.CacheControl = "no-store";
+        if (!Guid.TryParse(ctx.User.FindFirstValue(ClaimTypes.NameIdentifier), out var actor) || !coordinator.IsAdmin(actor))
+        {
+            ctx.Response.StatusCode = 403;
+            return;
+        }
+    }
+    await next(ctx);
+});
 app.MapPost("/api/session", async (HttpContext context) =>
 {
     var id = context.User.FindFirstValue(ClaimTypes.NameIdentifier);

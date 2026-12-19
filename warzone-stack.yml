@@ -1,14 +1,45 @@
 version: '3.8'
 
+secrets:
+  warzone_training_token:
+    external: true
+
 volumes:
   bot_training:
 
 networks:
+  training:
+    driver: overlay
+    driver_opts:
+      encrypted: "true"
   # Shared external network for Traefik reverse proxy
   traefik_public:
     external: true
 
 services:
+  training-worker:
+    image: ghcr.io/adilaljasem/warzone:latest
+    environment:
+      TRAINING_URL: "http://warzone:8080"
+      TRAINING_NAME: "{{.Node.Hostname}}"
+      TRAINING_TOKEN_FILE: /run/secrets/warzone_training_token
+      Logging__LogLevel__Microsoft.AspNetCore: Warning
+    secrets:
+      - warzone_training_token
+    networks:
+      - training
+    deploy:
+      mode: global
+      placement:
+        constraints:
+          - node.platform.os == linux
+          - node.labels.warzone_training != disabled
+      update_config:
+        order: stop-first
+        failure_action: rollback
+      labels:
+        - "traefik.enable=false"
+
   # ==========================================
   # WARZONEE (UI + API + SignalR Real-Time Engine)
   # ==========================================
@@ -18,10 +49,15 @@ services:
       - ASPNETCORE_ENVIRONMENT=Production
       - ASPNETCORE_URLS=http://+:8080
       - WARZONE_ADMIN_PASSWORD=${WARZONE_ADMIN_PASSWORD}
+      - TRAINING_TOKEN_FILE=/run/secrets/warzone_training_token
+      - TRAINING_NODES=linux1,server-laptop,adel,armbian
+    secrets:
+      - warzone_training_token
     volumes:
       - bot_training:/app/backend/bot-training
     networks:
       - traefik_public
+      - training
     deploy:
       replicas: 1
       placement:

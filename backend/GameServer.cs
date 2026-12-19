@@ -188,7 +188,7 @@ public sealed class GameServer(TimeProvider time, ILogger<GameServer> logger)
         if (!admins.Contains(actor)) throw new GameRuleException("admin", "Admin cheat mode is not enabled.");
     }
 
-    internal BotTraining Training { get; } = new();
+    internal BotTraining Training { get; } = new(time);
 
     private void AddRoomLocked(GameRoom room)
     {
@@ -198,7 +198,7 @@ public sealed class GameServer(TimeProvider time, ILogger<GameServer> logger)
 
     private void ApplyChampion(GameRoom room)
     {
-        var champion = Training.Status.Progress.Champion;
+        var champion = Training.Progress.Champion;
         if (champion != default) room.BotOrchestrator.RegisterAgent(new AI.Core.UtilityV2BotAgent(champion));
     }
 
@@ -210,13 +210,13 @@ public sealed class GameServer(TimeProvider time, ILogger<GameServer> logger)
     public TrainingStatus AdminTraining(Guid actor)
     {
         lock (gate) RequireAdmin(actor);
-        return Training.Status with { Settings = Training.Settings };
+        return Training.GetStatus();
     }
 
-    public void AdminSetTraining(Guid actor, int count, int speed)
+    public void AdminSetTraining(Guid actor, TrainingSettings[] settings)
     {
         lock (gate) RequireAdmin(actor);
-        Training.Configure(count, speed);
+        Training.Configure(settings);
     }
 
     private void RemoveRoomLocked(GameRoom room)

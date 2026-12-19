@@ -1,0 +1,57 @@
+* { box-sizing: border-box }
+:root { color-scheme: dark; --line: #2b3d49; --gold: #f0cb86; --muted: #9aafbf; --green: #67dbc2 }
+body { margin: 0; min-height: 100vh; background: radial-gradient(ellipse at 75% 0, #172f3b, transparent 52%), #091119; color: #edf4f7; font: 15px/1.6 "Segoe UI", Tahoma, sans-serif; font-variant-numeric: tabular-nums }
+main { max-width: 1160px; margin: auto; padding: 24px 28px 88px }
+header, .intro, .controls, .head, footer { display: flex; align-items: center; flex-wrap: wrap; gap: 10px }
+header, .intro, .head { justify-content: space-between }
+header { padding-bottom: 18px; border-bottom: 1px solid var(--line); color: var(--gold); font: 14px monospace; letter-spacing: 2px }
+header i { color: var(--muted); margin: 0 6px }
+a { color: #c9d9e4; font: 14px "Segoe UI", Tahoma, sans-serif; letter-spacing: 0 }
+h1 { font-size: clamp(25px,4vw,36px); margin: 22px 0 18px }
+h2 { margin: 0; font-size: 19px }
+p, #updated, #summary, .fields, .live, .head span { font-size: 14px; color: var(--muted) }
+#summary, #nodes, #evaluation, .fields, #history div { display: grid; gap: 14px }
+#summary { grid-template-columns: repeat(6,1fr); gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: 12px; overflow: hidden }
+#summary div { padding: 15px; background: #101d27 }
+strong { display: block; font: 600 26px/1.5 "Segoe UI", sans-serif; color: var(--gold); direction: ltr; text-align: match-parent }
+.controls { margin: 30px 0 0 }
+.controls h2 { margin-inline-end: auto }
+button, input, select { font: inherit; padding: 8px 12px; border-radius: 7px; border: 1px solid #395263; color: #ebf3f8; background: #142532; accent-color: var(--green) }
+button, select, .head label { cursor: pointer }
+button:hover:enabled { filter: brightness(1.22) }
+button:disabled, select:disabled, input:disabled { opacity: .5; cursor: default }
+.primary { background: var(--gold); border-color: var(--gold); color: #17212b; font-weight: 650 }
+.danger { color: #ffab9f; background: #2c2024; border-color: #643d40 }
+#nodes, #evaluation { grid-template-columns: repeat(2,minmax(0,1fr)) }
+article { padding: 20px; border: 1px solid var(--line); border-radius: 13px; background: #101c26 }
+.running { border-color: #397f74 }
+.head label { display: inline-flex; align-items: center; gap: 10px; font: 600 19px monospace; min-width: 0; overflow-wrap: anywhere }
+.head span { color: var(--green) }
+.offline .head span { color: #f5ac9c }
+input[type=checkbox] { width: 19px; height: 19px; margin: 0 }
+.fields { margin: 16px 0; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 10px }
+.fields input, select { width: 100%; margin-top: 4px; padding: 7px; background: #08141d }
+.wide { grid-column: 1/-1 }
+.live { color: #e1ecf3 }
+progress { width: 100%; height: 8px; accent-color: var(--green); margin: 9px 0 }
+article p { margin: 3px 0; font-size: 13px }
+.usage { direction: ltr; text-align: match-parent }
+.warning { color: var(--gold) }
+footer { margin-top: 14px }
+footer button { padding: 6px 14px; font-size: 14px }
+#evaluation { margin: 24px 0; color: #c8d6e0 }
+#history div { grid-template-columns: .6fr 1fr 1fr .25fr; padding: 10px; border-top: 1px solid var(--line) }
+#history b { color: var(--green) }
+#message:not(:empty) { position: fixed; inset-inline-start: 50%; bottom: 14px; transform: translateX(-50%); background: #152735; border: 1px solid #43798c; border-radius: 10px; padding: 12px 22px; color: #fff; width: max-content; max-width: 90vw }
+[dir=rtl] #message { transform: translateX(50%) }
+@media(max-width: 840px) {
+    #summary { grid-template-columns: repeat(3,1fr) }
+    #nodes, #evaluation { grid-template-columns: 1fr }
+    main { padding: 14px 14px 74px }
+    .controls h2 { flex-basis: 100% }
+    article { padding: 14px }
+    button { padding: 7px; font-size: 13px }
+    #summary div { padding: 9px; font-size: 12px }
+    .intro { margin-bottom: 12px; gap: 0 }
+    #history div { font-size: 12px; gap: 6px }
+}

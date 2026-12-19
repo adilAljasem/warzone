@@ -82,6 +82,9 @@ internal sealed class StrategicNode
 /// </summary>
 internal sealed class NodeThreatMap
 {
+    internal TrainingGpu? Gpu { get; set; }
+    private double[] distances = [];
+    internal TrainingTimings? Timings { get; set; }
     public const double NearbyThreatRadius = 600.0;
 
     private readonly List<StrategicNode> pool = [];
@@ -177,8 +180,10 @@ internal sealed class NodeThreatMap
         byId[castleNode.Id] = castleNode;
         CastleNode = castleNode;
 
+        var started = Timings == null ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
         // 4. Bucket active armies into nearby strategic nodes in one pass
         var armies = world.Armies;
+        bool accelerated = Gpu?.Compute(armies, activeNodes, ref distances) == true;
         var radiusSq = NearbyThreatRadius * NearbyThreatRadius;
         for (var i = 0; i < armies.Count; i++)
         {
@@ -195,9 +200,14 @@ internal sealed class NodeThreatMap
             for (var n = 0; n < activeNodes.Count; n++)
             {
                 var node = activeNodes[n];
-                var dx = ax - node.Position.X;
-                var dy = ay - node.Position.Y;
-                var distSq = dx * dx + dy * dy;
+                double distSq;
+                if (accelerated) distSq = distances[i * activeNodes.Count + n];
+                else
+                {
+                    var dx = ax - node.Position.X;
+                    var dy = ay - node.Position.Y;
+                    distSq = dx * dx + dy * dy;
+                }
                 var isApproachingThis = army.TargetId == node.Id
                     && army.Order is "Approaching" or "Occupying" or "Burning" or "Blockading" or "Capturing";
                 if (distSq <= radiusSq || isApproachingThis)
@@ -207,6 +217,7 @@ internal sealed class NodeThreatMap
             }
         }
 
+        if (Timings != null) Timings.Measure(ref started, ref Timings.Spatial);
         // 5. Record active convoy corridors (for interception and camp placement in Sprint 3+)
         var convoys = world.Convoys;
         for (var i = 0; i < convoys.Count; i++)

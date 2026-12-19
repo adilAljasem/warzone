@@ -4,6 +4,7 @@
 .vs
 .idea
 **/bot-training
+**/training-token.txt
 **/bin
 **/obj
 **/node_modules

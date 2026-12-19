@@ -1,5 +1,5 @@
 # Stage 1: Build the Vite + TypeScript client bundle
-FROM node:22-alpine AS frontend-build
+FROM --platform=$BUILDPLATFORM node:22-alpine AS frontend-build
 WORKDIR /src/frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
@@ -9,17 +9,17 @@ ENV VITE_APP_VERSION=$APP_VERSION
 RUN npm run build
 
 # Stage 2: Publish the ASP.NET Core 10.0 server
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS backend-build
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:10.0 AS backend-build
 WORKDIR /src/backend
 COPY backend/Warzone.csproj ./
 RUN dotnet restore Warzone.csproj
 COPY backend/ ./
-RUN dotnet publish Warzone.csproj -c Release -o /app/backend --no-restore
+RUN dotnet publish Warzone.csproj -p:UseAppHost=false -c Release -o /app/backend --no-restore
 
 # Stage 3: Minimal production runtime
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl \
+    && apt-get install -y --no-install-recommends curl ocl-icd-libopencl1 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app/backend

@@ -777,13 +777,18 @@ public sealed partial class GameRoom : IGameCommands
             AdvanceStep(seconds);
     }
 
+    internal TrainingTimings? Timings { get; set; }
+
     private void AdvanceStep(double seconds)
     {
         if (Status != RoomStatus.Running) return;
         var step = Math.Min(seconds, Settings.DurationMinutes * 60 - ElapsedSeconds);
         ElapsedSeconds += step;
+        var started = Timings == null ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
         world!.AdvanceEconomies(step, ElapsedSeconds, Settings.ResourceSpeed);
+        if (Timings != null) Timings.Measure(ref started, ref Timings.Economy);
         world.Advance(step, ElapsedSeconds, Settings.ShieldMinutes * 60, Settings.DurationMinutes * 60);
+        if (Timings != null) Timings.Measure(ref started, ref Timings.World);
         if (world.CrownWinner is not null || world.Dominated || ElapsedSeconds >= Settings.DurationMinutes * 60)
         {
             Status = RoomStatus.Finished;
@@ -796,6 +801,7 @@ public sealed partial class GameRoom : IGameCommands
                 if (p.Economy is not null && (p.Economy.Ruined || p.Economy.Village.OwnerId != p.Id))
                     p.Economy = world.Primary(p.Id);
             botOrchestrator.Tick(this, world, worldReadContext!, ElapsedSeconds);
+            if (Timings != null) Timings.Measure(ref started, ref Timings.Bots);
         }
         Revision++;
     }

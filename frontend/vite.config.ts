@@ -27,6 +27,7 @@ export default defineConfig({
     rollupOptions: {
       input: {
         main: resolve(rootDir, "index.html"),
+        training: resolve(rootDir, "training.html"),
         en: resolve(rootDir, "en/index.html"),
         ar: resolve(rootDir, "ar/index.html"),
       },
