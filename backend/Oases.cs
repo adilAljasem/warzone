@@ -136,8 +136,14 @@ internal sealed class ResourceOasis(Position position, ResourceType resource)
 
 public sealed partial class LogisticsWorld
 {
-    private bool OasisUnderAttack(ResourceOasis oasis) => armies.Any(a => a.OwnerId != oasis.OwnerId &&
-        (a.Order is "Occupying" or "Blockading" or "Burning" && a.TargetId == oasis.Id || a.Order == "Battle" && (a.TargetId == oasis.Id || OasisReached(a, oasis))));
+    private bool OasisUnderAttack(ResourceOasis oasis)
+    {
+        foreach (var a in armies)
+            if (a.OwnerId != oasis.OwnerId &&
+                (a.Order is "Occupying" or "Blockading" or "Burning" && a.TargetId == oasis.Id ||
+                 a.Order == "Battle" && (a.TargetId == oasis.Id || OasisReached(a, oasis)))) return true;
+        return false;
+    }
     private OasisSnapshot OasisView(ResourceOasis oasis, Guid viewer, bool omniscient = false)
     {
         var mine = oasis.OwnerId == viewer;

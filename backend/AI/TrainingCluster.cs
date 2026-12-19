@@ -1,13 +1,17 @@
 namespace Warzone;
 
-public sealed record TrainingSettings(string Name, int Count, int Speed = 5, int Threads = 1, int Device = -1);
+public sealed record TrainingSettings(string Name, int Count, int Speed = 5, int Threads = 1, int Device = -1,
+    bool Dedicated = false, bool AutoTune = false);
 public sealed record TrainingDevice(string Name, double Speedup, string Backend = "OpenCL");
 public sealed record GpuUsage(int Percent, int UsedMiB, int TotalMiB);
 public sealed record BatchMetrics(double PairsPerSecond, double BatchesPerSecond, double RoomsPerBatch, double Milliseconds);
+public sealed record TrainingProfile(int ThreadLimit, int PeakThreads, double AverageThreads, bool Protected,
+    double StepsPerSecond, double PollMs, double QueueMs, double GpuWaitMs, double GcPauseMsPerSecond,
+    double AllocatedMiBPerSecond, int Collections, int PendingResults);
 public sealed record WorkerMetrics(int Cores, TrainingDevice[] Devices, int Active = 0, double Speed = 0,
     double Minutes = 0, double Cpu = 0, long MemoryMb = 0, double Economy = 0, double World = 0,
-    double Bots = 0, double Spatial = 0, int Device = -1, long GpuBatches = 0, string? Warning = null, bool Failed = false, string? OpenClIssue = null, BatchMetrics? Batch = null, GpuUsage? Gpu = null);
-public sealed record TrainingNode(TrainingSettings Settings, WorkerMetrics Metrics, bool Online, int Completed, int Assigned, int LastHour, int LastMinute);
+    double Bots = 0, double Spatial = 0, int Device = -1, long GpuBatches = 0, string? Warning = null, bool Failed = false, string? OpenClIssue = null, BatchMetrics? Batch = null, GpuUsage? Gpu = null, TrainingProfile? Profile = null);
+public sealed record TrainingNode(TrainingSettings Settings, WorkerMetrics Metrics, bool Online, int Completed, int Assigned, int LastHour, int LastMinute, int Target);
 public sealed record TrainingStatus(TrainingProgress Progress, TrainingNode[] Nodes, bool Failed, int[] ActiveTrials, int PromotionsToday);
 internal sealed record FinishedGame(Guid Id, TrainingScore Score, long?[]? TribeGaps = null);
 internal sealed record WorkerReport(string Name, Guid Instance, string Version, WorkerMetrics Metrics, FinishedGame[] Results);
@@ -45,6 +49,56 @@ internal sealed class BotTraining(TimeProvider time)
         internal Guid Instance;
         internal DateTimeOffset Seen;
         internal int Completed;
+        internal int Target;
+        private DateTimeOffset sampleStart;
+        private double rateSum, previousRate;
+        private int samples, previousTarget;
+        private bool? protectedMode;
+
+        internal void ResetTarget()
+        {
+            Target = Settings.AutoTune ? Math.Min(Settings.Count, Math.Max(8, Settings.Threads * 4)) : Settings.Count;
+            previousRate = 0;
+            protectedMode = null;
+            ResetSample();
+        }
+
+        private void ResetSample()
+        {
+            sampleStart = default;
+            rateSum = 0;
+            samples = 0;
+        }
+
+        internal void Tune()
+        {
+            if (!Settings.AutoTune || Settings.Count == 0 || Metrics.Profile is not { } p) return;
+            if (protectedMode != p.Protected)
+            {
+                ResetSample();
+                previousRate = 0;
+                protectedMode = p.Protected;
+            }
+            // Drain excess leases naturally and avoid sampling while rooms are starting up.
+            if (Games.Count != Target || Metrics.Active < Target * .85 || p.StepsPerSecond <= 0) return;
+            if (Seen < sampleStart) return;
+            if (sampleStart == default) sampleStart = Seen;
+            rateSum += p.StepsPerSecond;
+            if (++samples < 8 || Seen - sampleStart < TimeSpan.FromSeconds(15)) return;
+            double rate = rateSum / samples;
+            ResetSample();
+            if (previousRate > 0 && rate < previousRate * 1.05)
+            {
+                Target = previousTarget;
+                previousRate = 0;
+                sampleStart = Seen.AddSeconds(45);
+                return;
+            }
+            previousRate = rate;
+            previousTarget = Target;
+            Target = Math.Min(Settings.Count, Target + Math.Max(4, Target / 2));
+            if (Target == previousTarget) previousRate = 0;
+        }
         internal readonly Queue<(DateTimeOffset At, int Count)> Recent = [];
         internal readonly Dictionary<long, int> Completions = [];
 
@@ -86,7 +140,7 @@ internal sealed class BotTraining(TimeProvider time)
             foreach (var node in nodes.Values) node.Prune(now);
             var active = nodes.Values.Where(Online).SelectMany(n => n.Games).Select(g => g.Trial).Distinct().ToArray();
             return new(Progress, nodes.Values.Select(n => new TrainingNode(n.Settings, n.Metrics,
-                Online(n), n.Completed, Online(n) ? n.Games.Count : 0, n.Completions.Values.Sum(), n.Recent.Sum(r => r.Count))).ToArray(),
+                Online(n), n.Completed, Online(n) ? n.Games.Count : 0, n.Completions.Values.Sum(), n.Recent.Sum(r => r.Count), n.Target)).ToArray(),
                 failed, active, Progress.PromotionTimes.Count(t => t > now.AddDays(-1)));
         }
     }
@@ -123,7 +177,12 @@ internal sealed class BotTraining(TimeProvider time)
             foreach (var s in changes)
             {
                 var node = nodes[s.Name];
-                node.Settings = s.Count == 0 ? new(node.Settings.Name, 0) : s;
+                var settings = s.Count == 0 ? new(node.Settings.Name, 0) : s;
+                if (node.Settings != settings)
+                {
+                    node.Settings = settings;
+                    node.ResetTarget();
+                }
                 if (node.Games.Count > s.Count) node.Games.RemoveRange(s.Count, node.Games.Count - s.Count);
             }
             Allocate();
@@ -137,7 +196,7 @@ internal sealed class BotTraining(TimeProvider time)
             if (!Online(node)) node.Games.Clear();
         var workers = nodes.Values.Where(n => Online(n) && n.Settings.Count > 0).ToArray();
         if (workers.Length == 0) return;
-        int slots = workers.Sum(n => n.Settings.Count - n.Games.Count);
+        int slots = workers.Sum(n => Math.Max(0, n.Target - n.Games.Count));
         if (slots == 0) return;
         var reserved = workers.SelectMany(n => n.Games).GroupBy(g => g.Trial).ToDictionary(g => g.Key, g => g.Count());
         int cursor = 0;
@@ -149,7 +208,7 @@ internal sealed class BotTraining(TimeProvider time)
             {
                 var node = workers[cursor];
                 cursor = (cursor + 1) % workers.Length;
-                if (node.Games.Count >= node.Settings.Count) continue;
+                if (node.Games.Count >= node.Target) continue;
                 node.Games.Add(new(Guid.NewGuid(), trial.Id, trial.Validation != null));
                 slots--;
                 available--;
@@ -197,6 +256,7 @@ internal sealed class BotTraining(TimeProvider time)
             if (!Online(node)) node.Games.Clear();
             else if (node.Instance != report.Instance)
                 throw new GameRuleException("worker", "Worker name in use.");
+            var previous = node.Settings;
             if (node.Settings.Device >= 0 && (node.Settings.Device >= report.Metrics.Devices.Length ||
                 node.Metrics.Devices[node.Settings.Device].Name != report.Metrics.Devices[node.Settings.Device].Name))
                 node.Settings = node.Settings with { Device = -1 };
@@ -210,6 +270,8 @@ internal sealed class BotTraining(TimeProvider time)
                 node.Games.Clear();
                 node.Settings = new(node.Settings.Name, 0);
             }
+            if (node.Settings != previous) node.ResetTarget();
+            node.Tune();
             var next = Progress;
             long minute = node.Seen.ToUnixTimeSeconds() / 60;
             foreach (var result in report.Results)

@@ -2,16 +2,20 @@ import { HubConnectionBuilder, HubConnectionState, LogLevel } from "@microsoft/s
 import { currentLanguage } from "./locale";
 import "./training.css";
 
-interface Settings { name: string; count: number; speed: number; threads: number; device: number }
+interface Settings { name: string; count: number; speed: number; threads: number; device: number; dedicated: boolean; autoTune: boolean }
 interface WorkerNode {
     settings: Settings;
     online: boolean;
+    target: number;
     assigned: number;
     lastHour: number;
     lastMinute: number;
     completed: number;
     metrics: {
         devices: { name: string; speedup: number; backend: string }[];
+        profile: { threadLimit: number; peakThreads: number; averageThreads: number; protected: boolean;
+            stepsPerSecond: number; pollMs: number; queueMs: number; gpuWaitMs: number; gcPauseMsPerSecond: number;
+            allocatedMiBPerSecond: number; collections: number; pendingResults: number } | null;
         device: number; cores: number; active: number; speed: number; minutes: number;
         cpu: number; memoryMb: number; economy: number; world: number; bots: number; spatial: number;
         gpu: { percent: number; usedMiB: number; totalMiB: number } | null;
@@ -65,6 +69,7 @@ main.innerHTML = `
 <button id="hide-code">${l("إخفاء","Hide")}</button>
 </div>
 <p>${l("التطبيق يشغّل المحدد ويوقف غير المحدد. حتى ٥٠٠ مباراة لكل جهاز، و٨ بوتات لكل مباراة. لكل مرشح ١٠٠ مباراة ضد الأصل، ويتأهل كل من يفوز بـ٦٠ منها لمواجهة المعتمد في ١٠٠ مباراة جديدة. بعد ٦٠ فوزًا على المعتمد يحتاج المرشح ١٨٠ فوزًا في ٣٠٠ مباراة تأكيد جديدة. تبدأ الخانات المتاحة مرشحين جدد أثناء التحقق. الإيقاف يلغي المباريات غير المكتملة.","Apply starts checked servers and stops unchecked ones. Up to 500 games per machine. Each candidate plays 100 games of 8 bots. Every candidate with 60 wins plays 100 more against the champion. After 60 wins there, promotion requires 180 wins in 300 fresh games. Spare slots test new candidates. Stopping drops unfinished games.")}</p>
+<p>${l("الجهاز المخصص يتجاوز تخفيض الحمل عند اتصال اللاعبين. الضبط التلقائي يجرّب أعدادًا مختلفة حتى السقف المحدد ويقارن عدد خطوات المحاكاة بالثانية.","Dedicated mode bypasses player load protection. Auto-tune compares simulation steps per second up to the configured game limit.")}</p>
 <section id="nodes"></section>
 <p>${l("السرعة المفتوحة تزيل انتظار المحاكاة وقد ترفع الحمل. يحسب الكرت المسافات وأوزان التهديد ودرجات القرب للأهداف. الاستهلاك والذاكرة للكرت كاملًا عند توفر قراءات NVIDIA. المعامل بجوار الكرت يخص اختبار الدفعة فقط.","Unlimited removes pacing and can increase load. GPU batches compute distances, threat weights and target proximity scores. NVIDIA load and VRAM cover the whole card when available. The multiplier benchmarks a batch only.")}</p>
 <section id="evaluation"></section>
@@ -87,6 +92,8 @@ main.innerHTML = `
 const element = (id: string) => document.getElementById(id)!;
 const button = (id: string) => element(id) as HTMLButtonElement;
 const controls = (card: HTMLElement) => ({
+    dedicated: card.querySelector<HTMLInputElement>("[name=dedicated]")!,
+    autoTune: card.querySelector<HTMLInputElement>("[name=autoTune]")!,
     enabled: card.querySelector<HTMLInputElement>("[name=enabled]")!,
     count: card.querySelector<HTMLInputElement>("[name=count]")!,
     speed: card.querySelector<HTMLSelectElement>("[name=speed]")!,
@@ -102,9 +109,15 @@ function createCard(name: string) {
         <label>${l("السرعة","Speed")}<select name="speed" dir="ltr">${[1,5,10,20].map(n=>`<option value="${n}">×${n}</option>`).join("")}<option value="0">${l("مفتوحة","Unlimited")}</option></select></label>
         <label>${l("خيوط المعالج","CPU threads")}<input name="threads" type="number" min="1" value="1" required></label>
         <label class="wide">${l("جهاز الحساب","Compute device")}<select name="device" dir="ltr"></select></label></div>
+        <div class="modes">
+        <label><input name="dedicated" type="checkbox">${l("جهاز مخصص للتدريب","Dedicated training")}</label>
+        <label><input name="autoTune" type="checkbox">${l("ضبط المباريات تلقائيًا","Auto-tune games")}</label>
+        </div>
         <div class="live"></div><progress max="30" value="0"></progress>
         <p class="usage"></p><p class="timing"></p><p class="warning"></p>
         <p class="hardware"></p><p class="batch"></p>
+        <details class="profiler" open><summary>${l("تحليل الأداء","Performance Profiler")} <small>${ar?"Performance Profiler":""}</small></summary>
+        <div class="profile-data"></div></details>
         <footer><button class="primary">${l("تشغيل / تحديث","Start / update")}</button>
         <button class="danger">${l("إيقاف","Stop")}</button></footer>`;
     card.querySelector("bdi")!.textContent = name;
@@ -126,6 +139,39 @@ function gpuIssue(issue: string | null) {
     }
 }
 
+function renderProfiler(card: HTMLElement, node: WorkerNode) {
+    const { settings: s, metrics: m } = node;
+    const out = card.querySelector<HTMLElement>(".profile-data")!;
+    const p = m.profile;
+    if (!node.online || !p || !s.count) {
+        out.textContent = l("تظهر القياسات أثناء التدريب.", "Metrics appear during training.");
+        return;
+    }
+    const reasons = [];
+    if (p.protected) reasons.push(l("حماية اللاعبين مفعّلة","Player protection active"));
+    if (s.speed) reasons.push(l("سرعة محددة","Paced speed")+" ×"+s.speed);
+    if (s.autoTune) reasons.push(l("الهدف التلقائي","Auto target")+" "+node.target+" / "+s.count);
+    if (node.assigned > node.target) reasons.push(l("إنهاء المباريات الزائدة","Draining excess games"));
+    if (s.threads < m.cores) reasons.push(l("حد الخيوط اليدوي","Manual thread limit"));
+    if (m.warning) reasons.push(l("راجع تحذير العامل","Check worker warning"));
+    const cell = (label: string, value: string) => `<span>${label}<b dir="ltr">${value}</b></span>`;
+    const ms = (value: number) => value.toFixed(2)+" ms";
+    out.innerHTML = `<p class="limits">${reasons.join(" · ") || l("لا يوجد قيد سرعة نشط","No active pacing limit")}</p>
+        <div class="readings">
+        ${cell(l("خطوات/ثانية","Steps/s"),Math.round(p.stepsPerSecond).toLocaleString())}
+        ${cell(l("مكتمل آخر دقيقة","Last minute"),String(node.lastMinute))}
+        ${cell(l("خيوط مطلوبة / متاحة","Requested / effective"),s.threads+" / "+p.threadLimit)}
+        ${cell(l("خيوط مشغولة / ذروة","Busy avg / peak"),p.averageThreads.toFixed(1)+" / "+p.peakThreads)}
+        ${cell(l("انتظار دور المعالج","CPU queue"),ms(p.queueMs))}
+        ${cell(l("انتظار دفعة الكرت","GPU wait"),m.device < 0 ? "—" : ms(p.gpuWaitMs))}
+        ${cell(l("رد المنسق","Coordinator RTT"),ms(p.pollMs))}
+        ${cell(l("نتائج قيد الإرسال","Pending results"),String(p.pendingResults))}
+        ${cell(l("توقفات GC","GC pauses"),ms(p.gcPauseMsPerSecond)+"/s")}
+        ${cell(l("تخصيص الذاكرة","Allocations"),p.allocatedMiBPerSecond.toFixed(1)+" MiB/s")}
+        </div>
+        <p>${l("متوسط الانتظار لكل دور أو دفعة. الاتصال يعمل بالتوازي. دورات GC في العينة","Wait per turn or batch. Polls overlap simulation. GC cycles this sample")} ${p.collections}</p>`;
+}
+
 function updateCard(node: WorkerNode) {
     const { settings: s, metrics: m, online } = node;
     const card = cards.get(s.name) ?? createCard(s.name);
@@ -140,12 +186,15 @@ function updateCard(node: WorkerNode) {
     c.threads.max = String(Math.max(1,m.cores));
     if (!card.dataset.dirty && card.dataset.settings !== JSON.stringify(s)) {
         c.enabled.checked = s.count > 0;
+        c.dedicated.checked = s.dedicated;
+        c.autoTune.checked = s.autoTune;
         c.count.value = String(s.count || 5);
         c.speed.value = String(s.speed);
         c.threads.value = String(s.threads);
         c.device.value = String(s.device);
         card.dataset.settings = JSON.stringify(s);
     }
+    renderProfiler(card,node);
     card.classList.toggle("offline", !online);
     card.classList.toggle("running", online && !!s.count);
     card.querySelector(".head span")!.textContent = !online ? l("غير متصل","Offline") : s.count && !node.assigned ? l("بانتظار مهمة","Waiting for work") : s.count ? l("قيد التدريب","Enabled") : l("جاهز","Ready");
@@ -249,7 +298,7 @@ function render(s: Status) {
     const p = s.progress;
     const stat = (title: string, value: string | number) => `<div>${title}<strong>${value}</strong></div>`;
     const online = s.nodes.filter(n => n.online);
-    const capacity = online.reduce((sum,n) => sum + n.settings.count, 0);
+    const capacity = online.reduce((sum,n) => sum + Math.max(n.target,n.assigned), 0);
     const active = online.reduce((sum,n) => sum + Math.min(n.metrics.active, n.assigned), 0);
     const validating = p.trials.filter(t => t.validation);
     const waiting = validating.filter(t => !s.activeTrials.includes(t.id)).length;
@@ -292,7 +341,8 @@ async function apply(names: string[], action: "start"|"stop"|"selection") {
         const start = action === "start" || action === "selection" && c.enabled.checked;
         if (start && (!c.count.reportValidity() || !c.threads.reportValidity())) return;
         changes.push({name, count:start ? Number(c.count.value) : 0, speed:Number(c.speed.value),
-            threads:Number(c.threads.value), device:Number(c.device.value)});
+            threads:Number(c.threads.value), device:Number(c.device.value),
+            dedicated:c.dedicated.checked, autoTune:c.autoTune.checked});
     }
     if (!changes.length) return;
     busy = true;

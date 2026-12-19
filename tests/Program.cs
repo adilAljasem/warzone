@@ -118,6 +118,35 @@ if (args.Length == 0 || args.Contains("--evolution"))
     Check(WorkerDevices.GpuBackend(ILGPU.Runtime.CPU.CPUDevice.Default) == null
         && WorkerDevices.GpuBackend(ILGPU.Runtime.CPU.CPUDevice.Nvidia) == null,
         "Exclude CPU accelerators, including simulated NVIDIA devices, from GPU choices");
+    var shared = new TrainingSettings("local", 100, 0, 14);
+    Check(TrainingPipeline.ThreadLimit(shared, true, 16) == 8 &&
+        TrainingPipeline.ThreadLimit(shared with { Dedicated = true }, true, 16) == 14 &&
+        TrainingPipeline.ThreadLimit(shared, false, 16) == 14, "Dedicated override applies only to player protection");
+    var tuningClock = new ManualTime();
+    var tuning = new BotTraining(tuningClock);
+    tuning.Poll(local,false);
+    tuning.Configure([new("local", 20, 0, 2, AutoTune:true)]);
+    var autoPlan = tuning.Poll(local,false);
+    Check(autoPlan.Games.Length == 8 && autoPlan.Settings.Count == 20, "Auto starts below configured ceiling");
+    void MeasureRate(int active, double rate)
+    {
+        var speedSample = new TrainingProfile(2,2,2,false,rate,0,0,0,0,0,0,0);
+        for (int i = 0; i < 9; i++)
+        {
+            tuningClock.Advance(TimeSpan.FromSeconds(2));
+            autoPlan = tuning.Poll(local with { Metrics = local.Metrics with { Active=active, Profile=speedSample } }, false);
+        }
+    }
+    MeasureRate(8,1000);
+    Check(autoPlan.Games.Length == 12, "Probe a larger active set");
+    MeasureRate(12,900);
+    Check(autoPlan.Games.Length == 12 && tuning.GetStatus().Nodes.Single().Target == 8,
+        "Lower target without cancelling in-flight leases");
+    var drain = autoPlan.Games.Take(4).Select(g => new FinishedGame(g.Id,new(Wins:1))).ToArray();
+    Check(tuning.Poll(local with { Results=drain },false).Games.Length == 8, "Drain excess on completion");
+    tuning.Configure([new("local",20,0,2)]);
+    Check(tuning.Poll(local,false).Games.Length == 20, "Manual mode fills the configured limit");
+
     var desktop = new BotTraining(clock);
     var code = desktop.PairDesktop();
     var pc = local with { Name = "win-test", Version = TrainingWorker.DesktopVersion };
@@ -374,11 +403,19 @@ if (args.Length == 0 || args.Contains("--evolution"))
 
         var match = TrainingMatch.Create(progress, progress.Generation);
         var batched = Enumerable.Range(0, 12).Select(i => TrainingMatch.Create(progress, progress.Generation)).ToArray();
-        var parallel = new ParallelOptions { MaxDegreeOfParallelism = 4 };
         using var devices = new WorkerDevices(NullLogger.Instance);
         if (devices.Get(0) is { } gpu)
         {
-            TrainingWorker.Simulate(batched, parallel, gpu, 20);
+            foreach (var m in batched) m.StepsLeft = 20;
+            while (batched.Any(m => m.StepsLeft > 0 || m.Map.Pending))
+            {
+                foreach (var m in batched)
+                {
+                    m.AdvanceUntilBatch();
+                    if (m.Map.Pending) gpu.Queue(m.Map);
+                }
+                gpu.Flush();
+            }
             Check(!gpu.Failed && gpu.Batches > 0 && gpu.Rooms > gpu.Batches, "GPU batches contain multiple rooms");
             Check(batched.All(m => m.Room.ElapsedSeconds == 5 && !m.Map.Pending && m.Map.Accelerated),
                 "Batch boundaries preserve all 20 simulation steps");
@@ -393,8 +430,25 @@ if (args.Length == 0 || args.Contains("--evolution"))
                     Math.Abs(score.Weight - Warzone.AI.Core.UtilityCurves.InverseLinear(distance,250,2200)) < 1e-10,
                     "GPU village rows and oasis scores match the CPU in each room");
             }
-            TrainingWorker.Simulate(batched, parallel, null, 10);
+            foreach (var m in batched) { m.Room.AdminSetSpeed(10); m.Room.Advance(GameLoop.StepSeconds); }
             Check(batched.All(m => m.Room.ElapsedSeconds == 7.5 && !m.Map.Accelerated), "CPU switch refreshes all map caches");
+        }
+        using (var pipeline = new TrainingPipeline(NullLogger.Instance))
+        {
+            var job = new TrainingJob(Guid.NewGuid(),progress.Generation,false);
+            var settings = new TrainingSettings("local",1,0,2,Dedicated:true);
+            WorkPlan plan = new(settings,[job],progress,true);
+            pipeline.Apply(plan,null,4,false);
+            var clean = new WorkerMetrics(4,[]);
+            Check(SpinWait.SpinUntil(() => pipeline.Report(clean,-1,0).Results.Length > 0, TimeSpan.FromSeconds(20)),
+                "Simulation finishes independently while the coordinator is idle");
+            var delivery = pipeline.Report(clean,-1,12);
+            Check(delivery.Results.Single().Id == job.Id && delivery.Metrics.Profile is
+                { Protected: false, ThreadLimit: 1, PendingResults: 1, PollMs: 12 }, "Retain results and profile until acknowledged");
+            pipeline.Apply(plan,null,4,false);
+            Check(pipeline.Report(clean,-1,0).Results.Single().Id == job.Id, "Stale plan cannot restart a completed lease");
+            pipeline.Apply(new(settings with {Count=0},[],null,false),null,4,false);
+            Check(pipeline.Report(clean,-1,0).Results.Length == 0, "Discard acknowledged or revoked leases");
         }
         Check(match.Room.Players.Values.GroupBy(p => p.Tribe).All(pair => pair.Count() == 2
             && pair.Count(p => match.Challengers.Contains(p.Id)) == 1 && pair.Select(p => p.Personality).Distinct().Count() == 1),

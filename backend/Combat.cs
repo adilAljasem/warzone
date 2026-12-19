@@ -34,7 +34,14 @@ internal sealed class BattleState(Army attacker, Army defender, double now, Conv
     public Dictionary<(Guid ArmyId, string UnitId), double> DamagePool { get; } = [];
     public IEnumerable<BattleMember> Members => Attackers.Concat(Defenders);
     public bool Contains(Army army) => Members.Any(m=>m.Army==army);
-    public bool ActiveContains(Army army) => Members.Any(m => !m.Withdrawn && m.Army == army);
+    public bool ActiveContains(Army army)
+    {
+        foreach (var member in Attackers)
+            if (!member.Withdrawn && member.Army == army) return true;
+        foreach (var member in Defenders)
+            if (!member.Withdrawn && member.Army == army) return true;
+        return false;
+    }
     public double Ended { get; set; }
 }
 internal sealed class SiegeState(Army attacker, VillageEconomy city, double now)
@@ -89,9 +96,16 @@ public sealed partial class LogisticsWorld
     private static int Count(Army army) => army.Troops.Sum(x => x.Count);
     private static int RoleCount(Army army, UnitRole role) => army.Troops.Where(x => x.Unit.Definition.Role == role).Sum(x => x.Count);
     private static int Fighters(Army army) => army.Troops.Where(x => x.Unit is not SupplyWagon && x.Unit.Definition.Role != UnitRole.Governor).Sum(x => x.Count);
-    private bool Engaged(Army army) => battles.Any(x => x.Status == "Active" && x.ActiveContains(army))
-        || sieges.Any(x => x.Attackers.Contains(army) && x.Status == "Active")
-        || oasisSieges.Any(x => x.Attackers.Contains(army) && x.Status == "Active");
+    private bool Engaged(Army army)
+    {
+        foreach (var battle in battles)
+            if (battle.Status == "Active" && battle.ActiveContains(army)) return true;
+        foreach (var siege in sieges)
+            if (siege.Status == "Active" && siege.Attackers.Contains(army)) return true;
+        foreach (var siege in oasisSieges)
+            if (siege.Status == "Active" && siege.Attackers.Contains(army)) return true;
+        return false;
+    }
 
     private bool ApplyWarfare(Guid actor, GameCommand command, double now, double shieldUntil)
     {
@@ -209,40 +223,45 @@ public sealed partial class LogisticsWorld
     }
 
     internal readonly record struct SelectionEllipse(double CenterX, double ScreenY, double Rx, double RyScreen);
-    private readonly record struct FigureLayout(int Columns, int Rows, int Width, (double X, double Y)[] Points);
+    private readonly record struct FigureLayout(int Columns, int Rows, int Width, int Count)
+    {
+        internal (double X, double Y) Point(int i)
+        {
+            int row = i / Columns;
+            int size = Math.Min(Columns, Count - row * Columns);
+            return ((i % Columns - (size - 1) / 2.0) * 23.0 + (row % 2 != 0 ? 4.0 : 0.0), (row - Rows + 1) * 17.0);
+        }
+    }
     private static int FigureCount(int units) => units > 0 ? (int)Math.Ceiling(units / 10.0) : 0;
 
     // Mirror frontend/src/army-visual.ts armyFigureLayout so engagement distance matches the rendered selection ellipse.
     private static FigureLayout BuildFigureLayout(int count)
     {
-        if (count <= 0) return new(0, 0, 54, []);
+        if (count <= 0) return new(0, 0, 54, 0);
         var columns = (int)Math.Ceiling(Math.Sqrt(count * 1.3));
         var rows = (int)Math.Ceiling(count / (double)Math.Max(1, columns));
         var width = count <= 2 ? 54 : count <= 8 ? 46 : 40;
-        var points = new (double X, double Y)[count];
-        for (var i = 0; i < count; i++)
-        {
-            var row = i / columns;
-            var size = Math.Min(columns, count - row * columns);
-            points[i] = ((i % columns - (size - 1) / 2.0) * 23.0 + (row % 2 != 0 ? 4.0 : 0.0), (row - rows + 1) * 17.0);
-        }
-        return new(columns, rows, width, points);
+        return new(columns, rows, width, count);
     }
 
     private static SelectionEllipse BuildSelectionEllipse(Position pos, IReadOnlyList<TroopStack> troops, bool isArmy)
     {
-        var soldiers = troops.Where(t => t.Unit is not SupplyWagon).Sum(t => t.Count);
-        var wagons = troops.Where(t => t.Unit is SupplyWagon).Sum(t => t.Count);
-        var formationIds = new List<string>();
-        if (isArmy && soldiers > 0)
+        // Only Persian cavalry has a different width. Count its range in ordinal
+        // formation order without sorting or expanding stacks into individual IDs.
+        int soldiers = 0, wagons = 0, figures = 0, wideStart = 0, wideCount = 0;
+        for (int i = 0; i < troops.Count; i++)
         {
-            foreach (var stack in troops.Where(t => t.Count > 0 && t.Unit is not SupplyWagon).OrderBy(t => t.Unit.UnitId, StringComparer.Ordinal))
-            {
-                var figs = FigureCount(stack.Count);
-                for (var i = 0; i < figs; i++) formationIds.Add(stack.Unit.UnitId);
-            }
+            var stack = troops[i];
+            if (stack.Unit is SupplyWagon) { wagons += stack.Count; continue; }
+            soldiers += stack.Count;
+            if (!isArmy) continue;
+            int count = FigureCount(stack.Count);
+            figures += count;
+            int order = string.CompareOrdinal(stack.Unit.UnitId, "persians-cavalry");
+            if (order < 0) wideStart += count;
+            else if (order == 0) wideCount += count;
         }
-        var layout = BuildFigureLayout(formationIds.Count);
+        var layout = BuildFigureLayout(figures);
         var wagonCount = FigureCount(wagons);
         var wagonLayout = BuildFigureLayout(wagonCount);
         var escortCount = isArmy ? 0 : FigureCount(soldiers);
@@ -269,13 +288,15 @@ public sealed partial class LogisticsWorld
         var flagCount = isArmy ? Math.Min(12, 1 + Math.Max(0, soldiers) / 250) : 1;
         var cornerX = -13.0 - Math.Max(0, Math.Max(layout.Columns, wagonLayout.Columns) - 1) * 9.0;
         var cornerRowY = -Math.Max(0, layout.Rows - 1) * 17.0;
-        var flagSlots = new List<(double X, double Top, double Base)> { (cornerX, cornerRowY - 50.0, cornerRowY - 12.0) };
+        Span<(double X, double Top, double Base)> flagSlots = stackalloc (double, double, double)[12];
+        int placed = 1;
+        flagSlots[0] = (cornerX, cornerRowY - 50.0, cornerRowY - 12.0);
         if (flagCount > 1)
         {
-            if (layout.Points.Length == 0)
+            if (layout.Count == 0)
             {
                 for (var i = 1; i < flagCount; i++)
-                    flagSlots.Add((cornerX + i * 12.0, cornerRowY - 50.0 - (i % 2) * 4.0, cornerRowY - 12.0 - (i % 2) * 4.0));
+                    flagSlots[placed++] = (cornerX + i * 12.0, cornerRowY - 50.0 - (i % 2) * 4.0, cornerRowY - 12.0 - (i % 2) * 4.0);
             }
             else
             {
@@ -284,12 +305,12 @@ public sealed partial class LogisticsWorld
                 {
                     var bestIdx = -1;
                     var bestDist = -1.0;
-                    for (var idx = 0; idx < layout.Points.Length; idx++)
+                    for (var idx = 0; idx < layout.Count; idx++)
                     {
                         if (used.Contains(idx)) continue;
-                        var pt = layout.Points[idx];
+                        var pt = layout.Point(idx);
                         var minDist = double.PositiveInfinity;
-                        foreach (var s in flagSlots)
+                        foreach (var s in flagSlots[..placed])
                         {
                             var fdx = pt.X - s.X;
                             var fdy = pt.Y - (s.Base + 12.0);
@@ -300,19 +321,19 @@ public sealed partial class LogisticsWorld
                     }
                     if (bestIdx < 0) break;
                     used.Add(bestIdx);
-                    var bestPt = layout.Points[bestIdx];
-                    flagSlots.Add((bestPt.X + 6.0, bestPt.Y - 50.0 - (i % 2) * 3.0, bestPt.Y - 12.0 - (i % 2) * 3.0));
+                    var bestPt = layout.Point(bestIdx);
+                    flagSlots[placed++] = (bestPt.X + 6.0, bestPt.Y - 50.0 - (i % 2) * 3.0, bestPt.Y - 12.0 - (i % 2) * 3.0);
                 }
             }
         }
-        foreach (var s in flagSlots)
+        foreach (var s in flagSlots[..placed])
             Include(s.X - 21.0, s.Top - 5.0, s.X + 2.5, s.Base);
 
         // Soldier sprites
-        for (var i = 0; i < formationIds.Count; i++)
+        for (var i = 0; i < figures; i++)
         {
-            var size = formationIds[i] == "persians-cavalry" ? Math.Round(layout.Width * 1.35) : layout.Width;
-            var pt = layout.Points[i];
+            var size = i >= wideStart && i < wideStart + wideCount ? Math.Round(layout.Width * 1.35) : layout.Width;
+            var pt = layout.Point(i);
             Include(pt.X - size * 0.5, pt.Y - size * 0.9, pt.X + size * 0.5, pt.Y + size * 0.1);
         }
 
@@ -320,8 +341,8 @@ public sealed partial class LogisticsWorld
         var wagonSize = isArmy ? 40.0 : 55.0;
         for (var i = 0; i < wagonCount; i++)
         {
-            var pt = wagonLayout.Points[i];
-            var wy = pt.Y + Math.Max(0, wagonLayout.Rows - 1) * 17.0 + (formationIds.Count > 0 ? 22.0 : 0.0);
+            var pt = wagonLayout.Point(i);
+            var wy = pt.Y + Math.Max(0, wagonLayout.Rows - 1) * 17.0 + (figures > 0 ? 22.0 : 0.0);
             Include(pt.X - wagonSize * 0.5, wy - wagonSize * 0.9, pt.X + wagonSize * 0.5, wy + wagonSize * 0.1);
         }
 

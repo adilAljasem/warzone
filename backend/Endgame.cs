@@ -403,10 +403,22 @@ public sealed partial class LogisticsWorld
     {
         if (siteId is not { } id) return false;
         if (villages.TryGetValue(id, out var v))
-            return sieges.Any(s => s.Status == "Active" && s.City == v)
-                || armies.Any(a => !a.Routing && a.Order == "Approaching" && a.TargetId == id && !CampAllied(v.Village.OwnerId, a.OwnerId));
-        if (oases.Find(o => o.Id == id) is { } oasis)
-            return OasisUnderAttack(oasis) || oasisSieges.Any(s => s.Status == "Active" && s.Oasis == oasis);
+        {
+            foreach (var siege in sieges)
+                if (siege.Status == "Active" && siege.City == v) return true;
+            foreach (var army in armies)
+                if (!army.Routing && army.Order == "Approaching" && army.TargetId == id &&
+                    !CampAllied(v.Village.OwnerId, army.OwnerId)) return true;
+            return false;
+        }
+        foreach (var oasis in oases)
+        {
+            if (oasis.Id != id) continue;
+            if (OasisUnderAttack(oasis)) return true;
+            foreach (var siege in oasisSieges)
+                if (siege.Status == "Active" && siege.Oasis == oasis) return true;
+            break;
+        }
         return false;
     }
 }
