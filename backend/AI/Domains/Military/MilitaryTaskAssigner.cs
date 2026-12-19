@@ -99,6 +99,8 @@ internal sealed class MilitaryTaskAssigner
 
         if (bestTask.TargetId is { } assignedTid && (!isStillExecutingOrder || oldTargetId != assignedTid))
             reservedTargetCounts[assignedTid] = reservedTargetCounts.GetValueOrDefault(assignedTid) + 1;
+        if (bestTask.Kind is MilitaryTaskKind.RaidVillage or MilitaryTaskKind.SiegeVillage)
+            blackboard.LastVillageAttackAt = elapsed;
         if (bestTask.Kind == MilitaryTaskKind.ScoutSite)
             blackboard.NextScoutDispatchAt = elapsed + diffProfile.ScoutIntervalSeconds;
 
@@ -249,13 +251,7 @@ internal sealed class MilitaryTaskAssigner
                 : 1.0;
 
             var purpose = task.PreferredPurpose;
-            var archetypeReserve = persProfile.Archetype switch
-            {
-                BotArchetype.Fortress => 14,
-                BotArchetype.Merchant or BotArchetype.Boomer or BotArchetype.Opportunist => 8,
-                _ => 4
-            };
-            var reserve = task.IsEmergency ? 0 : archetypeReserve;
+            var reserve = persProfile.HomeReserve(garrisonFighters, task.IsEmergency);
             int minFighters;
             int maxFighters;
 
@@ -298,14 +294,14 @@ internal sealed class MilitaryTaskAssigner
 
             PlannedFormation? planned = null;
             if (task.Kind == MilitaryTaskKind.CaptureOasis && task.ExpectedDefense.TotalFighters == 0)
-                planned = FormationPlanner.PlanFormation(village, task.Position, FormationPurpose.FastRaid, maxFighters, minFighters, reserve, difficulty);
-            planned ??= FormationPlanner.PlanFormation(village, task.Position, purpose, maxFighters, minFighters, reserve, difficulty);
+                planned = FormationPlanner.PlanFormation(village, task.Position, FormationPurpose.FastRaid, maxFighters, minFighters, reserve, difficulty, persProfile.Tactics);
+            planned ??= FormationPlanner.PlanFormation(village, task.Position, purpose, maxFighters, minFighters, reserve, difficulty, persProfile.Tactics);
             if (planned is null && task.Kind == MilitaryTaskKind.CastleContest)
-                planned = FormationPlanner.PlanFormation(village, task.Position, FormationPurpose.FastRaid, maxFighters, minFighters, reserve, difficulty);
+                planned = FormationPlanner.PlanFormation(village, task.Position, FormationPurpose.FastRaid, maxFighters, minFighters, reserve, difficulty, persProfile.Tactics);
             if (planned is null && purpose == FormationPurpose.FastRaid
                 && task.Kind is MilitaryTaskKind.RaidVillage or MilitaryTaskKind.DefendOasis or MilitaryTaskKind.AttackArmy)
             {
-                planned = FormationPlanner.PlanFormation(village, task.Position, FormationPurpose.OasisCapture, maxFighters, minFighters, reserve, difficulty);
+                planned = FormationPlanner.PlanFormation(village, task.Position, FormationPurpose.OasisCapture, maxFighters, minFighters, reserve, difficulty, persProfile.Tactics);
             }
             if (planned is null) continue;
 
@@ -338,7 +334,8 @@ internal sealed class MilitaryTaskAssigner
                 else if (!nearestOwnerCity.Besieged && !nearestOwnerCity.Relocating && !nearestOwnerCity.FoodShortage && nearestOwnerCity.Resources.Wheat >= 300 && dist > nearestDist * 1.25)
                 {
                     var nearGar = cache.GetVillageGarrisonProfile(nearestOwnerCity.Village.Id);
-                    if (nearGar.TotalFighters - nearGar.ScoutCount >= minFighters + reserve)
+                    var nearbyFighters = nearGar.TotalFighters - nearGar.ScoutCount;
+                    if (nearbyFighters >= minFighters + persProfile.HomeReserve(nearbyFighters, task.IsEmergency))
                         continue;
                 }
             }
@@ -397,6 +394,8 @@ internal sealed class MilitaryTaskAssigner
 
         if (bestTask.TargetId is { } reservedTid)
             reservedTargetCounts[reservedTid] = reservedTargetCounts.GetValueOrDefault(reservedTid) + 1;
+        if (bestTask.Kind is MilitaryTaskKind.RaidVillage or MilitaryTaskKind.SiegeVillage)
+            blackboard.LastVillageAttackAt = elapsed;
         if (bestTask.Kind == MilitaryTaskKind.ScoutSite)
             blackboard.NextScoutDispatchAt = elapsed + diffProfile.ScoutIntervalSeconds;
 

@@ -1,5 +1,7 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using Warzone;
+using Warzone.AI.Domains;
+using Warzone.AI.Profiles;
 
 var checks = 0;
 void Check(bool condition, string message)
@@ -94,6 +96,97 @@ if (args.Length == 0 || args.Contains("--quick"))
         && (practice.EndReason == "Domination" || practice.ElapsedSeconds == 420), "Practice ends within seven minutes");
 }
 if (args.Contains("--quick")) { Console.WriteLine($"Passed {checks} quick match checks."); return; }
+if (args.Length == 0 || args.Contains("--evolution"))
+{
+    var server = new GameServer(TimeProvider.System, NullLogger<GameServer>.Instance);
+    var actor = Guid.NewGuid();
+    Reject(() => server.AdminTraining(actor), "admin");
+    Reject(() => server.AdminSetTraining(actor, 100, 20), "admin");
+    server.EnableCheat(actor, "aa123456");
+    Reject(() => server.AdminSetTraining(actor, 101, 20), "training");
+    Reject(() => server.AdminSetTraining(actor, 1, 21), "training");
+    server.AdminSetTraining(actor, 100, 20);
+    Check(server.AdminTraining(actor).Settings == new TrainingSettings(100, 20), "Admin can request 100 training rooms");
+    server.AdminSetTraining(actor, 0, 1);
+    var candidate = Guid.NewGuid();
+    var opponent = Guid.NewGuid();
+    HashSet<Guid> group = [candidate];
+    MatchResult Result(params Guid[] winners) => new("TimeLimit", winners, []);
+    var progress = new TrainingProgress();
+    progress = progress.Record(Result(candidate, opponent), group);
+    Check(progress.Baseline.Draws == 1, "Shared win across versions is a draw");
+    for (int i = 0; i < 99; i++) progress = progress.Record(Result(i < 59 ? candidate : opponent), group);
+    Check(progress.Generation == 2 && progress.Champion == default, "Reject below threshold");
+    for (int i = 0; i < 100; i++) progress = progress.Record(Result(candidate), group);
+    Check(progress.Validating && progress.Champion == default, "Baseline wins alone cannot promote");
+    for (int i = 0; i < 100; i++) progress = progress.Record(Result(opponent), group);
+    Check(progress.Generation == 3 && progress.Champion == default, "Failed validation keeps incumbent");
+    var expected = progress.Candidate;
+    for (int i = 0; i < 200; i++) progress = progress.Record(Result(i % 100 < 60 ? candidate : opponent), group);
+    Check(progress.Champion == expected && progress.ChampionGeneration == 3 && progress.ChampionBaselineWins == 60 && progress.Completed == 500, "Promotion after independent validation");
+    var file = Path.GetTempFileName();
+    try
+    {
+        File.WriteAllText(file, """{"Generation":8,"Champion":{"Economy":0.13},"Candidate":{"Raid":0.08},"Baseline":{"Wins":4}}""");
+        var legacy = TrainingProgress.Load(file);
+        Check(legacy.Generation == 8 && legacy.Baseline.Wins == 4 &&
+            Enum.GetValues<TribeType>().All(t => legacy.Champion.For(t).Economy == .13
+                && legacy.Candidate.For(t).Raid == .08 && legacy.Champion.For(t).Tactics == null),
+            "Shared weights and unfinished evaluations survive migration");
+        progress.Save(file);
+        var restored = TrainingProgress.Load(file);
+        Check(restored.Champion == expected && restored.Candidate == progress.Candidate && restored.History.Last().Promoted, "Restore evolution state");
+    }
+    finally { File.Delete(file); }
+    if (args.Contains("--evolution"))
+    {
+        var profiles = Enum.GetValues<TribeType>().Select(t => progress.Candidate.For(t)).ToArray();
+        Check(profiles.Distinct().Count() == 5 && profiles.All(p => p.Tactics != null), "Independent mutations for five tribes");
+        var tactics = progress.Candidate.Romans.Tactics! with
+        {
+            AttackDelay = 30, AttackInterval = 15, ReserveShare = .30,
+            CavalryShare = .50, SpearShare = .40, Wall = .2, Stable = -.1
+        };
+        Check(!tactics.CanAttack(329, 300, 0) && tactics.CanAttack(330, 300, 0)
+            && !tactics.CanAttack(344, 300, 330) && tactics.CanAttack(345, 300, 330), "Respect protection and attack spacing");
+        Check(tactics.BuildingPriority(BuildingType.Wall) == .2 && tactics.BuildingPriority(BuildingType.Stable) == -.1,
+            "Distinct building priorities");
+        var personality = BotPersonalityProfile.Resolve(candidate, BotPersonality.Aggressive);
+        var trained = (progress.Candidate.Romans with { Tactics = tactics }).Apply(personality);
+        Check(trained.HomeReserve(100, false) == 30 && trained.HomeReserve(100, true) == 0
+            && trained.HomeReserve(10, false) == 4 && personality.HomeReserve(100, false) == 4, "Learned reserve, emergency, floor and baseline");
+        var village = new VillageEconomy(candidate, TribeType.Romans, new(500, 500));
+        village.ReplaceGarrison([
+            new(BaseUnit.Create(GameCatalog.Units["romans-heavycavalry"]), 20),
+            new(BaseUnit.Create(GameCatalog.Units["romans-spearman"]), 30),
+            new(BaseUnit.Create(GameCatalog.Units["romans-swordsman"]), 50)
+        ]);
+        var mixed = FormationPlanner.PlanFormation(village, new(510, 500), FormationPurpose.OasisCapture, 40, 10, 30, tactics: tactics)!;
+        Check(mixed.Units["romans-heavycavalry"] == 20 && mixed.Units["romans-spearman"] == 8 &&
+            mixed.Units["romans-swordsman"] == 12, "Learned cavalry share and infantry mix");
+        var limited = FormationPlanner.PlanFormation(village, new(510, 500), FormationPurpose.OasisCapture, 100, 10, 30,
+            tactics: tactics with { CavalryShare = 1 })!;
+        Check(limited.Profile.TotalFighters == 70 && limited.Units["romans-heavycavalry"] == 20, "Fill shortages and keep reserves");
+        var raid = FormationPlanner.PlanFormation(village, new(510, 500), FormationPurpose.FastRaid, 15, 10, 30,
+            tactics: tactics with { CavalryShare = 0 })!;
+        Check(raid.Units["romans-heavycavalry"] == 15, "Fast raids stay mounted and count infantry left at home");
+
+        var match = TrainingMatch.Create(progress);
+        Check(match.Room.Players.Values.GroupBy(p => p.Tribe).All(pair => pair.Count() == 2
+            && pair.Count(p => match.Challengers.Contains(p.Id)) == 1 && pair.Select(p => p.Personality).Distinct().Count() == 1),
+            "Mirror tribes and personalities across competing versions");
+        Check(match.Challengers.Count == 4 && match.Room.Players.Count == 8, "Balanced assignment");
+        match.Room.AdminSetSpeed(20);
+        for (int i = 0; i < 360 && match.Room.Result == null; i++) match.Room.Advance(GameLoop.StepSeconds);
+        Check(match.Room.Result != null, "Complete real training match");
+        var final = match.Room.Result!;
+        var other = match.Room.Players.Keys.Except(match.Challengers).ToHashSet();
+        Check(progress.Record(final, match.Challengers).Baseline.AverageScoreGap ==
+            -progress.Record(final, other).Baseline.AverageScoreGap, "Score gap is relative to candidate group");
+        Console.WriteLine($"Passed {checks} evolution checks.");
+        return;
+    }
+}
 if (args.Contains("--ai"))
 {
     checks += AiCoreChecks.Run();

@@ -63,7 +63,8 @@ internal static class FormationPlanner
         int desiredMaxFighters,
         int minFighters,
         int reserveAtHome,
-        BotDifficulty difficulty = BotDifficulty.Normal)
+        BotDifficulty difficulty = BotDifficulty.Normal,
+        BotTactics? tactics = null)
     {
         if (home.Ruined) return null;
 
@@ -78,6 +79,12 @@ internal static class FormationPlanner
         };
 
         var available = CountAvailableForRoles(home, roleOrder);
+        // Infantry left behind already counts toward the village reserve on mounted raids.
+        if (tactics != null && roleOrder == FastCavalryOrder && reserveAtHome > 0)
+        {
+            int infantry = CountAvailableForRoles(home, AssaultCombatOrder) - available;
+            reserveAtHome = Math.Max(0, reserveAtHome - infantry);
+        }
         var budget = Math.Min(Math.Min(desiredMaxFighters, 9500), Math.Max(0, available - reserveAtHome));
         if (budget < minFighters) return null;
 
@@ -92,7 +99,7 @@ internal static class FormationPlanner
         var currentBudget = budget;
         while (currentBudget >= minFighters)
         {
-            var form = BuildCandidate(home, roleOrder, currentBudget, includeSiege, needGovernor, difficulty);
+            var form = BuildCandidate(home, roleOrder, currentBudget, includeSiege, needGovernor, difficulty, tactics);
             if (form is not null && FinalizeWithSupply(home, destination, form, purpose, smithyLevel) is { } finalized)
                 return finalized;
 
@@ -252,27 +259,31 @@ internal static class FormationPlanner
         int fighterBudget,
         bool includeSiege,
         bool includeGovernor,
-        BotDifficulty difficulty)
+        BotDifficulty difficulty,
+        BotTactics? tactics)
     {
         var form = new Dictionary<string, int>();
         var remaining = fighterBudget;
 
-        for (var i = 0; i < roleOrder.Length && remaining > 0; i++)
+        // Aim for the learned mix first, then fill shortages in the normal role order.
+        if (tactics != null && roleOrder != FastCavalryOrder)
         {
-            var targetRole = roleOrder[i];
-            foreach (var kv in home.RawGarrison)
-            {
-                if (remaining <= 0) break;
-                if (kv.Value <= 0 || !GameCatalog.Units.TryGetValue(kv.Key, out var def) || def.Role != targetRole) continue;
-                var already = form.GetValueOrDefault(kv.Key);
-                var avail = kv.Value - already;
-                var take = Math.Min(remaining, avail);
-                if (take > 0)
-                {
-                    form[kv.Key] = already + take;
-                    remaining -= take;
-                }
-            }
+            int cavalry = (int)Math.Round(fighterBudget * tactics.CavalryShare);
+            int infantry = fighterBudget - cavalry;
+            int spears = (int)Math.Round(infantry * tactics.SpearShare);
+            foreach (var role in FastCavalryOrder)
+                cavalry -= TakeRoleAcrossTribes(home, form, role, cavalry);
+            TakeRoleAcrossTribes(home, form, UnitRole.Spearman, spears);
+            int melee = infantry - spears;
+            melee -= TakeRoleAcrossTribes(home, form, UnitRole.Swordsman, melee);
+            TakeRoleAcrossTribes(home, form, UnitRole.Infantry, melee);
+            remaining -= form.Values.Sum();
+        }
+
+        foreach (var role in roleOrder)
+        {
+            if (remaining == 0) break;
+            remaining -= TakeRoleAcrossTribes(home, form, role, remaining);
         }
 
         if (form.Count == 0) return null;
@@ -294,7 +305,7 @@ internal static class FormationPlanner
         return form;
     }
 
-    private static void TakeRoleAcrossTribes(VillageEconomy home, Dictionary<string, int> form, UnitRole role, int maxCount)
+    private static int TakeRoleAcrossTribes(VillageEconomy home, Dictionary<string, int> form, UnitRole role, int maxCount)
     {
         var remaining = maxCount;
         foreach (var kv in home.RawGarrison)
@@ -309,6 +320,7 @@ internal static class FormationPlanner
                 remaining -= take;
             }
         }
+        return maxCount - remaining;
     }
 
     private static PlannedFormation? FinalizeWithSupply(

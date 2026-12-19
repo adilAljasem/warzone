@@ -472,6 +472,8 @@ internal sealed class EconomyBrain
                 break;
         }
 
+        score += persProfile.Tactics?.BuildingPriority(b.Type) ?? 0;
+
         // StrategicDirector alignment: boost the active short-term TechGoal and stance-aligned facilities
         if (plan.TechGoal == b.Type)
             score += 0.14;

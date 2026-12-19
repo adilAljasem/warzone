@@ -36,12 +36,6 @@ internal sealed class MilitaryWaveCoordinator
         ref int dispatchesDone)
     {
         var difficulty = diffProfile.Difficulty;
-        var reserveBase = persProfile.Archetype switch
-        {
-            BotArchetype.Fortress => 14,
-            BotArchetype.Merchant or BotArchetype.Boomer or BotArchetype.Opportunist => 8,
-            _ => 4
-        };
         var archetypeConfDelta = persProfile.Archetype switch
         {
             BotArchetype.Conqueror or BotArchetype.Raider => -0.03,
@@ -114,7 +108,7 @@ internal sealed class MilitaryWaveCoordinator
 
                 var gp = cache.GetVillageGarrisonProfile(city.Village.Id);
                 var fighters = gp.TotalFighters - gp.ScoutCount;
-                var reserve = task.IsEmergency ? 0 : reserveBase;
+                var reserve = persProfile.HomeReserve(fighters, task.IsEmergency);
                 var usable = Math.Min(Math.Max(0, fighters - reserve), (int)(fighters * 0.78));
                 if (usable < 18) continue;
 
@@ -172,14 +166,14 @@ internal sealed class MilitaryWaveCoordinator
 
             var gp = cache.GetVillageGarrisonProfile(city.Village.Id);
             var fighters = gp.TotalFighters - gp.ScoutCount;
-            var reserve = waveTask.IsEmergency ? 0 : reserveBase;
+            var reserve = persProfile.HomeReserve(fighters, waveTask.IsEmergency);
             var maxF = Math.Max(18, (int)(fighters * 0.88));
             if (fighters - reserve < 18) continue;
 
             var purpose = waveTask.PreferredPurpose;
-            var planned = FormationPlanner.PlanFormation(city, waveTask.Position, purpose, maxF, 18, reserve, difficulty);
+            var planned = FormationPlanner.PlanFormation(city, waveTask.Position, purpose, maxF, 18, reserve, difficulty, persProfile.Tactics);
             if (planned is null && purpose is FormationPurpose.Conquest or FormationPurpose.Raze or FormationPurpose.FastRaid)
-                planned = FormationPlanner.PlanFormation(city, waveTask.Position, FormationPurpose.OasisCapture, maxF, 18, reserve, difficulty);
+                planned = FormationPlanner.PlanFormation(city, waveTask.Position, FormationPurpose.OasisCapture, maxF, 18, reserve, difficulty, persProfile.Tactics);
             if (planned is not null)
                 waveVillageBuffer.Add((city, planned));
         }
@@ -257,6 +251,8 @@ internal sealed class MilitaryWaveCoordinator
             }
         }
 
+        if (launched > 0 && waveTask.Kind is MilitaryTaskKind.RaidVillage or MilitaryTaskKind.SiegeVillage)
+            blackboard.LastVillageAttackAt = elapsed;
         if (launched >= 2)
             blackboard.NextWaveLaunchAt = elapsed + 10.0;
 

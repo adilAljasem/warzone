@@ -35,6 +35,7 @@ builder.Services.AddSingleton(sp => new GameServer(
 {
     AmbientRoomsEnabled = true
 });
+builder.Services.AddHostedService<TrainingWorker>();
 builder.Services.AddHostedService<GameLoop>();
 builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme).AddCookie(options =>
 {

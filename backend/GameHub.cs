@@ -21,6 +21,9 @@ public sealed class GameHub(GameServer server) : Hub
     }
     public RoomSummary[] ListRooms() => server.ListRooms();
     public RoomSnapshot? Resume() => server.Resume(Actor);
+    public TrainingStatus AdminTraining() => server.AdminTraining(Actor);
+    public void AdminSetTraining(int count, int speed) => server.AdminSetTraining(Actor, count, speed);
+
     public bool CheckAdmin() => server.IsAdmin(Actor);
     public void SetSnapshotCompression(bool enabled) => server.SetSnapshotCompression(Context.ConnectionId, enabled);
     public bool EnableCheat(string password) => server.EnableCheat(Actor, password);

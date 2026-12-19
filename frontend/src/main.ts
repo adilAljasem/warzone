@@ -26,7 +26,7 @@ import { WorldMap, type MapPlayer, type MapSelection, type WorldView, type RankV
 import { buildingArt } from "./art";
 import { marketPanel, marketOffersSection, estimateTradeWagons, type MarketDraft } from "./market";
 import { DebugOverlay, type ServerDebugTelemetry } from "./debug-overlay";
-import { AdminOverlay } from "./admin-overlay";
+import { AdminOverlay, type TrainingStatus } from "./admin-overlay";
 import { initMobileShell, isMobilePhone } from "./mobile-shell";
 import "./mobile.css";
 import "./compact.css";
@@ -185,7 +185,16 @@ let adminEnabled = false;
 let onlinePlayersList: AdminOnlinePlayer[] = [];
 let menuChatVisible = false;
 const syncDebugButton = (open: boolean) => document.getElementById("toggle-debug")?.setAttribute("aria-pressed", String(open));
+async function refreshTraining() {
+    const status = await connection.invoke<TrainingStatus>("AdminTraining");
+    adminOverlay.updateTraining(status);
+}
+
 const adminOverlay = new AdminOverlay({
+    onSetTraining: async (count, speed) => {
+        await connection.invoke("AdminSetTraining", count, speed);
+        await refreshTraining();
+    },
     onSetSpeed: async (multiplier, allBotRooms) => {
         const snap = await connection.invoke<Snapshot | null>("AdminSetSpeed", multiplier, allBotRooms);
         if (snap) render(snap);
@@ -223,6 +232,7 @@ const adminOverlay = new AdminOverlay({
         render(snap);
     },
     onVisibilityChange: (open) => {
+        if (open) void refreshTraining().catch(err => notice(String(err)));
         document.getElementById("view-admin")?.setAttribute("aria-pressed", String(open));
     }
 });
@@ -4605,6 +4615,7 @@ window.setInterval(async () => {
         try {
             onlinePlayersList = await connection.invoke<AdminOnlinePlayer[]>("AdminListOnlinePlayers");
             syncAdminOverlay();
+            if (adminOverlay.isOpen()) await refreshTraining();
             if (panel === "online-players") renderDrawer();
         } catch (err) {
             if (String(err).includes("admin:")) {

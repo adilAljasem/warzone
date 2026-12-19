@@ -188,6 +188,37 @@ public sealed class GameServer(TimeProvider time, ILogger<GameServer> logger)
         if (!admins.Contains(actor)) throw new GameRuleException("admin", "Admin cheat mode is not enabled.");
     }
 
+    internal BotTraining Training { get; } = new();
+
+    private void AddRoomLocked(GameRoom room)
+    {
+        if (room.Status == RoomStatus.Running) ApplyChampion(room);
+        rooms.Add(room.Id, room);
+    }
+
+    private void ApplyChampion(GameRoom room)
+    {
+        var champion = Training.Status.Progress.Champion;
+        if (champion != default) room.BotOrchestrator.RegisterAgent(new AI.Core.UtilityV2BotAgent(champion));
+    }
+
+    internal bool HasOnlinePlayers()
+    {
+        lock (gate) return OnlineIds().Any(id => !admins.Contains(id));
+    }
+
+    public TrainingStatus AdminTraining(Guid actor)
+    {
+        lock (gate) RequireAdmin(actor);
+        return Training.Status with { Settings = Training.Settings };
+    }
+
+    public void AdminSetTraining(Guid actor, int count, int speed)
+    {
+        lock (gate) RequireAdmin(actor);
+        Training.Configure(count, speed);
+    }
+
     private void RemoveRoomLocked(GameRoom room)
     {
         Guid[] viewerIds;
@@ -261,7 +292,7 @@ public sealed class GameServer(TimeProvider time, ILogger<GameServer> logger)
             var room = new GameRoom(actor, playerName, tribe, time.GetUtcNow());
             matchmakingQueue.RemoveAll(entry => entry.PlayerId == actor);
             if (memberships.ContainsKey(actor)) LeaveLocked(actor);
-            rooms.Add(room.Id, room);
+            AddRoomLocked(room);
             memberships.Add(actor, room.Id);
             return room.Snapshot(actor, Online);
         }
@@ -274,7 +305,7 @@ public sealed class GameServer(TimeProvider time, ILogger<GameServer> logger)
             var activeNames = CollectActivePlayerNamesLocked();
             var room = new GameRoom(actor, playerName, tribe, name, settings, time.GetUtcNow(), activeNames);
             if (memberships.ContainsKey(actor)) LeaveLocked(actor);
-            rooms.Add(room.Id, room);
+            AddRoomLocked(room);
             memberships.Add(actor, room.Id);
             roomsDirty = true;
             lock (room.SyncRoot) return room.Snapshot(actor, Online);
@@ -399,7 +430,12 @@ public sealed class GameServer(TimeProvider time, ILogger<GameServer> logger)
     public RoomSnapshot Start(Guid actor)
     {
         var room = ResolveRoom(actor);
-        lock (room.SyncRoot) { room.Start(actor, Online); return room.Snapshot(actor, Online); }
+        lock (room.SyncRoot)
+        {
+            room.Start(actor, Online);
+            ApplyChampion(room);
+            return room.Snapshot(actor, Online);
+        }
     }
     public void Leave(Guid actor)
     {
@@ -494,7 +530,7 @@ public sealed class GameServer(TimeProvider time, ILogger<GameServer> logger)
             for (var i = 0; i < count; i++)
             {
                 var room = GameRoom.CreateBotMatch($"Bot Arena #{++botRoomSeq}", settings, now, speedMultiplier, activeNames);
-                rooms.Add(room.Id, room);
+                AddRoomLocked(room);
             }
             snapshot = [.. rooms.Values];
         }
@@ -683,7 +719,7 @@ public sealed class GameServer(TimeProvider time, ILogger<GameServer> logger)
                 if (memberships.ContainsKey(entry.PlayerId)) LeaveLocked(entry.PlayerId);
                 memberships[entry.PlayerId] = room.Id;
             }
-            rooms.Add(room.Id, room);
+            AddRoomLocked(room);
             roomsDirty = true;
 
             lock (room.SyncRoot)
@@ -797,7 +833,7 @@ public sealed class GameServer(TimeProvider time, ILogger<GameServer> logger)
                     foreach (var room in built)
                     {
                         if (rooms.Count >= 90) break;
-                        rooms.Add(room.Id, room);
+                        AddRoomLocked(room);
                         roomsDirty = true;
                     }
                 }

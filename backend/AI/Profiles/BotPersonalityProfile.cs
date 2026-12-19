@@ -31,6 +31,20 @@ internal readonly record struct BotPersonalityProfile(
     double BetrayalWillingness,
     double GrudgeSensitivity)
 {
+    internal BotTactics? Tactics { get; init; }
+
+    internal int HomeReserve(int fighters, bool emergency)
+    {
+        if (emergency) return 0;
+        var minimum = Archetype switch
+        {
+            BotArchetype.Fortress => 14,
+            BotArchetype.Merchant or BotArchetype.Boomer or BotArchetype.Opportunist => 8,
+            _ => 4
+        };
+        return Math.Max(minimum, (int)Math.Ceiling(fighters * (Tactics?.ReserveShare ?? 0)));
+    }
+
     public static BotPersonalityProfile Resolve(Guid playerId, BotPersonality personality)
     {
         var bit = Math.Abs(HashCode.Combine(playerId, 0x41524348)) & 1;

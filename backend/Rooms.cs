@@ -131,7 +131,7 @@ public sealed partial class GameRoom : IGameCommands
         Start(hostId, _ => true);
     }
 
-    private GameRoom(string name, RoomSettings settings, DateTimeOffset now, double speedMultiplier, bool isAmbient = false, bool maskBots = false, HashSet<string>? reservedNames = null)
+    private GameRoom(string name, RoomSettings settings, DateTimeOffset now, double speedMultiplier, bool isAmbient = false, bool maskBots = false, HashSet<string>? reservedNames = null, HashSet<Guid>? challengers = null)
     {
         settings.Validate(allowBotOnly: true);
         if (settings.BotCount < 2) throw new GameRuleException("settings", "Bot-only rooms require at least 2 bots.");
@@ -144,6 +144,7 @@ public sealed partial class GameRoom : IGameCommands
         MaskBots = maskBots;
         SpeedMultiplier = ClampSpeed(speedMultiplier);
         SyncBots(reservedNames);
+        if (challengers != null) AssignTrainingPairs(challengers);
         StartInternal();
     }
 
@@ -163,6 +164,28 @@ public sealed partial class GameRoom : IGameCommands
         }
         SyncBots(reservedNames);
         StartInternal();
+    }
+
+    internal static GameRoom CreateTrainingMatch(HashSet<Guid> challengers) =>
+        new("Training", new RoomSettings(DurationMinutes: 30, BotCount: 8, ShieldMinutes: 0, CastleUnlockMinutes: 20),
+            DateTimeOffset.UtcNow, 1, challengers: challengers);
+
+    private void AssignTrainingPairs(HashSet<Guid> challengers)
+    {
+        // Draw four tribes per match. Mirror tribe and personality, randomize sides and slots.
+        var tribes = Enum.GetValues<TribeType>();
+        var bots = players.Values.ToArray();
+        Random.Shared.Shuffle(tribes);
+        Random.Shared.Shuffle(bots);
+        for (int i = 0; i < bots.Length; i += 2)
+        {
+            var a = bots[i];
+            var b = bots[i + 1];
+            a.RandomTribe = b.RandomTribe = false;
+            a.Tribe = b.Tribe = tribes[i / 2];
+            b.Personality = a.Personality;
+            challengers.Add(a.Id);
+        }
     }
 
     public static GameRoom CreateBotMatch(string name, RoomSettings settings, DateTimeOffset now, double speedMultiplier = 1, HashSet<string>? reservedNames = null)

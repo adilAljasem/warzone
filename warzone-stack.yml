@@ -1,5 +1,8 @@
 version: '3.8'
 
+volumes:
+  bot_training:
+
 networks:
   # Shared external network for Traefik reverse proxy
   traefik_public:
@@ -15,6 +18,8 @@ services:
       - ASPNETCORE_ENVIRONMENT=Production
       - ASPNETCORE_URLS=http://+:8080
       - WARZONE_ADMIN_PASSWORD=${WARZONE_ADMIN_PASSWORD}
+    volumes:
+      - bot_training:/app/backend/bot-training
     networks:
       - traefik_public
     deploy:

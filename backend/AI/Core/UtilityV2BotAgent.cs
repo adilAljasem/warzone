@@ -12,7 +12,7 @@ namespace Warzone.AI.Core;
 /// All army commands are strictly gated through the single ArmyCommandGate instance.
 /// Zero legacy delegation, zero Snapshot() calls, 100% fair on all difficulties.
 /// </summary>
-internal sealed class UtilityV2BotAgent : IBotAgent
+internal sealed class UtilityV2BotAgent(TribalWeights weights = default, HashSet<Guid>? challengers = null, TribalWeights candidate = default) : IBotAgent
 {
     private readonly StrategicDirector strategicDirector = new();
     private readonly EconomyBrain economyBrain = new();
@@ -32,6 +32,8 @@ internal sealed class UtilityV2BotAgent : IBotAgent
         // 0. Resolve deterministic skill, personality sub-archetype, and tribe doctrine profiles
         var diffProfile = DifficultyProfile.For(diff);
         var persProfile = BotPersonalityProfile.Resolve(player.Id, player.Personality ?? BotPersonality.Economic);
+        if (diff != BotDifficulty.Easy)
+            persProfile = (challengers?.Contains(player.Id) == true ? candidate : weights).For(player.Tribe).Apply(persProfile);
         var tribeProfile = TribeStrategyProfile.For(player.Tribe);
 
         // 1. Update fair per-bot episodic memory (grudges, observed enemy unit mix, danger zones)

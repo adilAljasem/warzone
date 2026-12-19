@@ -48,6 +48,7 @@ internal sealed class BotBlackboard
     public double NextStrategicEvalAt { get; set; }
     public double NextMicroAt { get; set; }
     public double NextScoutDispatchAt { get; set; }
+    public double LastVillageAttackAt { get; set; } = double.NegativeInfinity;
     public double NextWaveLaunchAt { get; set; }
     public double RegroupUntil { get; set; }
     public Dictionary<Guid, ArmyAssignment> ArmyAssignments { get; } = [];

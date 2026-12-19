@@ -32,7 +32,28 @@ export interface AdminStateView {
     rooms: AdminRoomInfo[];
 }
 
+interface TrainingScore { games: number; wins: number; draws: number; averageScoreGap: number }
+export interface TrainingStatus {
+    active: number;
+    actualSpeed: number;
+    averageMinutes: number;
+    failed: boolean;
+    settings: { count: number; speed: number };
+    progress: {
+        generation: number;
+        championGeneration: number;
+        championBaselineWins: number | null;
+        promotions: number;
+        completed: number;
+        baseline: TrainingScore;
+        challenge: TrainingScore;
+        validating: boolean;
+        history: { generation: number; baselineWins: number; championWins: number | null; promoted: boolean }[];
+    };
+}
+
 export interface AdminHandlers {
+    onSetTraining: (count: number, speed: number) => Promise<void>;
     onSetSpeed: (multiplier: number, allBotRooms: boolean) => Promise<void>;
     onGiveResources: (targetPlayerId: string, wood: number, iron: number, stone: number, wheat: number) => Promise<void>;
     onGiveTroops: (targetPlayerId: string, unitId: string, count: number) => Promise<void>;
@@ -75,6 +96,10 @@ export class AdminOverlay {
     private giveTroopsBtn!: HTMLButtonElement;
     private inMatchQuickBtns: HTMLButtonElement[] = [];
 
+    private trainingCount = document.createElement("select");
+    private trainingSpeed = document.createElement("select");
+    private trainingStats = document.createElement("div");
+    private training?: TrainingStatus;
     private botCountInput!: HTMLInputElement;
     private botCapacityInput!: HTMLInputElement;
     private botDifficultySelect!: HTMLSelectElement;
@@ -126,6 +151,7 @@ export class AdminOverlay {
         this.lastTroopTribe = "";
         this.lastRoomsKey = "";
         this.updateLabels();
+        if (this.training) this.updateTraining(this.training);
         this.refreshDynamicControls();
     }
 
@@ -365,11 +391,75 @@ export class AdminOverlay {
         this.statusMsg = document.createElement("div");
         this.statusMsg.className = "admin-muted";
 
-        this.body.append(speedSec, this.inMatchSection, botSec, this.statusMsg);
+        this.body.append(this.trainingSection(), speedSec, this.inMatchSection, botSec, this.statusMsg);
         this.root.append(this.header, this.body);
         document.body.append(this.root);
 
         this.updateLabels();
+    }
+
+    private trainingSection(): HTMLElement {
+        const section = document.createElement("div");
+        section.className = "admin-section";
+        section.innerHTML = '<div class="admin-section-title" data-lbl="training"></div>';
+        for (const n of [1, 5, 10, 25, 50, 75, 100]) this.trainingCount.add(new Option(String(n), String(n)));
+        for (const n of [1, 5, 10, 20]) this.trainingSpeed.add(new Option(`×${n}`, String(n)));
+        this.trainingCount.value = "5";
+        this.trainingSpeed.value = "5";
+        const fields = document.createElement("div");
+        fields.className = "admin-grid-2";
+        fields.append(this.labeledField("training-count", this.trainingCount), this.labeledField("training-speed", this.trainingSpeed));
+        const actions = document.createElement("div");
+        actions.className = "admin-row";
+        for (const stop of [false, true]) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = stop ? "admin-btn danger" : "admin-btn primary";
+            btn.dataset.lbl = stop ? "training-stop" : "training-start";
+            btn.onclick = () => void this.runAction(() => this.handlers.onSetTraining(
+                stop ? 0 : Number(this.trainingCount.value), Number(this.trainingSpeed.value)));
+            actions.append(btn);
+        }
+        this.trainingStats.className = "admin-training-stats";
+        const note = document.createElement("div");
+        note.className = "admin-muted";
+        note.dataset.lbl = "training-note";
+        section.append(fields, actions, this.trainingStats, note);
+        return section;
+    }
+
+    updateTraining(status: TrainingStatus): void {
+        const { progress: p, settings } = status;
+        if (!this.training || this.training.settings.count !== settings.count || this.training.settings.speed !== settings.speed) {
+            if (settings.count) this.trainingCount.value = String(settings.count);
+            this.trainingSpeed.value = String(settings.speed);
+        }
+        this.training = status;
+        const lines: string[] = [];
+        if (status.failed) lines.push(this.L("تعذّر التدريب. راجع سجل السيرفر", "Training failed. Check server logs"));
+        else if (!settings.count) lines.push(this.L("التدريب متوقف", "Training stopped"));
+        else {
+            lines.push(`${this.L("مباريات نشطة", "Active games")} ${status.active}/${settings.count} · ${this.L("فعلي", "Actual")} ×${status.actualSpeed.toFixed(1)} / ×${settings.speed}`);
+            lines.push(`${this.L("متوسط وقت المباراة", "Mean game clock")} ${status.averageMinutes.toFixed(1)} / 30 ${this.L("د", "min")}`);
+        }
+        lines.push(`${this.L("الجيل", "Generation")} ${p.generation} · ${this.L("المعتمد", "Champion")} ${p.championGeneration} · ${this.L("الترقيات", "Promotions")} ${p.promotions}`);
+        lines.push(`${this.L("إجمالي المباريات المكتملة", "Total finished games")} ${p.completed}`);
+        if (p.championBaselineWins != null)
+            lines.push(`${this.L("فوز المعتمد ضد الأصل عند الترقية", "Champion vs baseline at promotion")} ${p.championBaselineWins}%`);
+        const score = (label: string, s: TrainingScore) => {
+            const rate = s.games ? (100 * s.wins / s.games).toFixed(1) + "%" : "—";
+            lines.push(`${label} ${rate} (${s.wins}/${s.games}) · ${this.L("تعادل", "Draws")} ${s.draws}`);
+            if (s.games) lines.push(`${this.L("متوسط فرق النقاط لكل بوت", "Mean score gap per bot")} ${s.averageScoreGap > 0 ? "+" : ""}${s.averageScoreGap.toFixed(1)}`);
+        };
+        score(this.L("فوز المرشح ضد الأصل", "Candidate vs baseline"), p.baseline);
+        if (p.validating) score(this.L("فوز المرشح ضد المعتمد", "Candidate vs champion"), p.challenge);
+        if (p.history.length) {
+            lines.push(this.L("آخر الأجيال · ضد الأصل / ضد المعتمد", "Recent generations · baseline / champion"));
+            for (const h of p.history.slice(-5).reverse()) {
+                lines.push(`#${h.generation}   ${h.baselineWins}%   /   ${h.championWins == null ? "—" : h.championWins + "%"}   ${h.promoted ? "✓" : ""}`);
+            }
+        }
+        this.trainingStats.textContent = lines.join("\n");
     }
 
     private numInput(value: number, min = 0, max = 10000000): HTMLInputElement {
@@ -469,6 +559,12 @@ export class AdminOverlay {
 
     private updateLabels(): void {
         const dict: Record<string, string> = {
+            "training": this.L("تدريب البوتات التطوّري", "Bot evolution"),
+            "training-count": this.L("المباريات المتزامنة", "Concurrent games"),
+            "training-speed": this.L("السرعة المطلوبة", "Target speed"),
+            "training-start": this.L("تشغيل / تطبيق", "Start / apply"),
+            "training-stop": this.L("إيقاف التدريب", "Stop training"),
+            "training-note": this.L("٤ بوتات لكل نسخة في مباراة حرة. يُعتمد المرشح تلقائيًا إذا فاز في ٦٠ من ١٠٠ ضد كل نسخة. التدريب منفصل ويستمر مع اللاعبين. الإيقاف يلغي المباريات غير المكتملة.", "4 bots per version in a free-for-all. Auto-promote with 60 wins in 100 against each version. Private training continues with players online. Stopping discards unfinished games."),
             "speed-title": this.L("⚡ سرعة الجيم", "⚡ Game Speed"),
             "all-bots-speed": this.L("تطبيق على جميع رومات البوتات النشطة", "Apply to all active bot rooms"),
             "cheats-title": this.L("🎁 الموارد والجنود الفوري", "🎁 Instant Resources & Troops"),

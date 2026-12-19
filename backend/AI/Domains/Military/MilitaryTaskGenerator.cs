@@ -42,7 +42,9 @@ internal sealed class MilitaryTaskGenerator
         {
             GenerateCorridorInterceptionTasks(actorId, world, cache, in plan, crownRole, tasks);
             GenerateFieldCombatTasks(actorId, world, cache, blackboard.Memory, in plan, ownVillages, coalitionFocusOwner, tasks);
-            GenerateVillageAttackTasks(actorId, in persProfile, in diffProfile, in tribeProfile, world, cache, blackboard.Memory, in plan, ownVillages, ownArmies, coalitionFocusOwner, crownRole, tasks);
+            if (persProfile.Tactics is not { } tactics || tactics.CanAttack(elapsed, world.ProtectionUntilSeconds, blackboard.LastVillageAttackAt)
+                || (world.Castle.Active && world.Castle.Progress >= 120))
+                GenerateVillageAttackTasks(actorId, in persProfile, in diffProfile, in tribeProfile, world, cache, blackboard.Memory, in plan, ownVillages, ownArmies, coalitionFocusOwner, crownRole, tasks);
             GenerateCorridorCampTasks(actorId, diffProfile.Difficulty, world, cache, in plan, ownArmies, crownRole, tasks);
         }
 
