@@ -12,7 +12,7 @@ interface WorkerNode {
         devices: { name: string; speedup: number }[];
         device: number; cores: number; active: number; speed: number; minutes: number;
         cpu: number; memoryMb: number; economy: number; world: number; bots: number; spatial: number;
-        warning: string | null; gpuBatches: number;
+        openClIssue: string | null; warning: string | null; gpuBatches: number;
     };
 }
 interface Score { wins: number; games: number; draws: number; averageScoreGap: number }
@@ -21,8 +21,8 @@ interface Status {
     nodes: WorkerNode[];
     progress: {
         generation: number; championGeneration: number; championBaselineWins: number | null;
-        completed: number; promotions: number; baseline: Score; challenge: Score;
-        history: { generation: number; baselineWins: number; championWins: number | null; promoted: boolean }[];
+        completed: number; promotions: number; trials: { baseline: Score }[]; finalist: number | null; challenge: Score;
+        history: { candidates: number; best: number; generation: number; baselineWins: number; championWins: number | null; promoted: boolean }[];
     };
 }
 
@@ -46,7 +46,7 @@ main.innerHTML = `
 <button id="select">${l("تحديد المتصل","Select online")}</button>
 <button id="apply" class="primary">${l("تطبيق الاختيارات","Apply selection")}</button>
 <button id="stop" class="danger">${l("إيقاف الكل","Stop all")}</button></div>
-<p>${l("التطبيق يشغّل المحدد ويوقف غير المحدد. لكل مباراة ٨ بوتات. تتوزع ١٠٠ مباراة في كل مرحلة، ويُلغي الإيقاف المباريات غير المكتملة.","Apply starts checked servers and stops unchecked ones. Each stage shares 100 games of 8 bots. Stopping drops unfinished games.")}</p>
+<p>${l("التطبيق يشغّل المحدد ويوقف غير المحدد. لكل مباراة ٨ بوتات. لكل مرشح ١٠٠ مباراة ضد الأصل، ثم يواجه الأفضل المؤهّل المعتمد في ١٠٠ مباراة جديدة. الإيقاف يلغي المباريات غير المكتملة.","Apply starts checked servers and stops unchecked ones. Each candidate plays 100 games of 8 bots. Only the best qualifier plays 100 more against the champion. Stopping drops unfinished games.")}</p>
 <section id="nodes"></section>
 <p>${l("تسريع OpenCL اختياري لحساب المسافات فقط. معامل أقل من ×1 يعني أن المعالج أسرع في الاختبار. النسب الزمنية تخص المحاكاة، وحساب المسافات جزء من قرارات البوتات.","OpenCL is optional for distance calculations only. Below ×1 the CPU was faster in the test. Simulation timings include distances within bot decisions.")}</p>
 <section id="evaluation"></section>
@@ -83,6 +83,16 @@ function createCard(name: string) {
     return card;
 }
 
+function gpuIssue(issue: string | null) {
+    switch (issue) {
+        case "no-render": return l("العامل لا يرى جهاز الرسوميات. تحقق من تمرير /dev/dri/renderD* إلى الحاوية.","GPU not visible. Check the container’s /dev/dri/renderD* device mapping.");
+        case "no-icd": return l("لم يجد العامل تعريف OpenCL في /etc/OpenCL/vendors.","OpenCL driver missing from /etc/OpenCL/vendors.");
+        case "access": return l("تعذّر الوصول إلى ملفات جهاز الرسوميات.","Cannot access GPU device files.");
+        case "kernel": return l("تعذّر تشغيل اختبار OpenCL بالدقة المزدوجة. راجع سجل العامل.","OpenCL double-precision test failed. Check worker logs.");
+        default: return l("لم يكتشف OpenCL كرتًا متوافقًا. تحقق من التعريف والصلاحيات.","No compatible OpenCL GPU. Check driver and permissions.");
+    }
+}
+
 function updateCard(node: WorkerNode) {
     const { settings: s, metrics: m, online } = node;
     const card = cards.get(s.name) ?? createCard(s.name);
@@ -105,7 +115,7 @@ function updateCard(node: WorkerNode) {
     }
     card.classList.toggle("offline", !online);
     card.classList.toggle("running", online && !!s.count);
-    card.querySelector(".head span")!.textContent = !online ? l("غير متصل","Offline") : s.count ? l("قيد التدريب","Enabled") : l("جاهز","Ready");
+    card.querySelector(".head span")!.textContent = !online ? l("غير متصل","Offline") : s.count && !node.assigned ? l("بانتظار مهمة","Waiting for work") : s.count ? l("قيد التدريب","Enabled") : l("جاهز","Ready");
     card.querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLSelectElement>("input,select,button.primary")
         .forEach(control => control.disabled = !online || !!latest?.failed);
     card.querySelector<HTMLButtonElement>(".danger")!.disabled = s.count === 0;
@@ -116,7 +126,7 @@ function updateCard(node: WorkerNode) {
     card.querySelector(".timing")!.textContent = online && m.active
         ? `${l("قرارات","AI")} ${m.bots.toFixed()}% · ${l("العالم","World")} ${m.world.toFixed()}% · ${l("الاقتصاد","Economy")} ${m.economy.toFixed()}% · ${l("المسافات","Distances")} ${m.spatial.toFixed(1)}%` : "";
     card.querySelector(".warning")!.textContent = !online ? "" : m.warning ??
-        (m.device >= 0 ? `OpenCL · ${m.gpuBatches} ${l("دفعة","batches")}` : !m.devices.length ? l("لم يتوفر كرت OpenCL متوافق","No compatible OpenCL GPU") : "CPU");
+        (m.device >= 0 ? `OpenCL · ${m.gpuBatches} ${l("دفعة","batches")}` : !m.devices.length ? gpuIssue(m.openClIssue) : "CPU");
 }
 
 function render(s: Status) {
@@ -135,10 +145,14 @@ function render(s: Status) {
         <strong>${r.games ? (100*r.wins/r.games).toFixed(1)+"%" : "—"}</strong>
         <progress value="${r.games}" max="100"></progress>
         ${r.games}/100 · ${l("فوز","Wins")} ${r.wins} · ${l("تعادل","Draws")} ${r.draws} · ${l("فرق النقاط لكل بوت","Score gap per bot")} ${r.averageScoreGap.toFixed(1)}</article>`;
-    element("evaluation").innerHTML = score(l("المرشح ضد الأصل","Candidate vs baseline"),p.baseline)
-        + score(l("المرشح ضد المعتمد","Candidate vs champion"),p.challenge);
+    element("evaluation").innerHTML = p.trials.map((trial, i) =>
+        score(l(`المرشح ${i+1} ضد الأصل`, `Candidate ${i+1} vs baseline`), trial.baseline)).join("");
+    if (p.finalist != null) {
+        const n = p.finalist + 1;
+        element("evaluation").innerHTML += score(l(`المتأهل ${n} ضد المعتمد`, `Finalist ${n} vs champion`), p.challenge);
+    }
     element("history").innerHTML = `<p>${l("الترقية تتطلب ٦٠ فوزًا في كل مرحلة. فوز المعتمد ضد الأصل عند الترقية","Promotion requires 60 wins in each stage. Champion vs baseline at promotion")} ${p.championBaselineWins == null ? "—" : p.championBaselineWins+"%"}</p>`
-        + [...p.history].reverse().map(h=>`<div><b>#${h.generation}</b><span>${l("الأصل","Baseline")} ${h.baselineWins}%</span><span>${l("المعتمد","Champion")} ${h.championWins == null ? "—" : h.championWins+"%"}</span><b>${h.promoted ? "✓" : "—"}</b></div>`).join("");
+        + [...p.history].reverse().map(h=>`<div><b>#${h.generation} · ${l("الأفضل","Best")} ${h.best}/${h.candidates}</b><span>${l("الأصل","Baseline")} ${h.baselineWins}%</span><span>${l("المعتمد","Champion")} ${h.championWins == null ? "—" : h.championWins+"%"}</span><b>${h.promoted ? "✓" : "—"}</b></div>`).join("");
     button("apply").disabled = s.failed || !s.nodes.some(n=>n.online);
     if (s.failed) message.textContent = l("تعذر حفظ أو تحميل التدريب. راجع سجل السيرفر.","Training storage error. Check server logs.");
 }

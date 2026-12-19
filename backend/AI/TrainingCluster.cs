@@ -4,12 +4,13 @@ public sealed record TrainingSettings(string Name, int Count, int Speed = 5, int
 public sealed record TrainingDevice(string Name, double Speedup);
 public sealed record WorkerMetrics(int Cores, TrainingDevice[] Devices, int Active = 0, double Speed = 0,
     double Minutes = 0, double Cpu = 0, long MemoryMb = 0, double Economy = 0, double World = 0,
-    double Bots = 0, double Spatial = 0, int Device = -1, long GpuBatches = 0, string? Warning = null, bool Failed = false);
+    double Bots = 0, double Spatial = 0, int Device = -1, long GpuBatches = 0, string? Warning = null, bool Failed = false, string? OpenClIssue = null);
 public sealed record TrainingNode(TrainingSettings Settings, WorkerMetrics Metrics, bool Online, int Completed, int Assigned);
 public sealed record TrainingStatus(TrainingProgress Progress, TrainingNode[] Nodes, bool Failed);
 internal sealed record FinishedGame(Guid Id, TrainingScore Score);
 internal sealed record WorkerReport(string Name, Guid Instance, string Version, WorkerMetrics Metrics, FinishedGame[] Results);
-internal sealed record WorkPlan(TrainingSettings Settings, Guid[] Games, TrainingProgress? Progress, bool Busy);
+internal readonly record struct TrainingJob(Guid Id, int Trial);
+internal sealed record WorkPlan(TrainingSettings Settings, TrainingJob[] Games, TrainingProgress? Progress, bool Busy);
 
 internal sealed class BotTraining(TimeProvider time)
 {
@@ -20,7 +21,7 @@ internal sealed class BotTraining(TimeProvider time)
         internal Guid Instance;
         internal DateTimeOffset Seen;
         internal int Completed;
-        internal readonly List<Guid> Games = [];
+        internal readonly List<TrainingJob> Games = [];
     }
 
     private readonly Dictionary<string, Node> nodes = new(StringComparer.OrdinalIgnoreCase);
@@ -79,17 +80,36 @@ internal sealed class BotTraining(TimeProvider time)
     {
         foreach (var node in nodes.Values)
             if (!Online(node)) node.Games.Clear();
-        int free = Progress.Remaining - nodes.Values.Sum(n => n.Games.Count);
-        while (free > 0)
+        var workers = nodes.Values.Where(n => Online(n) && n.Settings.Count > 0).ToArray();
+        if (workers.Length == 0) return;
+        Progress = Progress.Expand(workers.Sum(n => n.Settings.Count));
+
+        // Each ID reserves one remaining result for one candidate, even before the worker starts.
+        var free = new int[Progress.Trials.Length];
+        if (Progress.Finalist is int best)
+            free[best] = TrainingProgress.Sample - Progress.Challenge.Games;
+        else
+            for (int i = 0; i < free.Length; i++)
+                free[i] = TrainingProgress.Sample - Progress.Trials[i].Baseline.Games;
+        foreach (var node in workers)
+            foreach (var game in node.Games) free[game.Trial]--;
+
+        int slots = workers.Sum(n => n.Settings.Count - n.Games.Count);
+        int remaining = Math.Min(slots, free.Sum());
+        int cursor = 0;
+        while (remaining > 0)
         {
-            int before = free;
-            foreach (var node in nodes.Values)
+            foreach (var node in workers)
             {
-                if (!Online(node) || node.Games.Count >= node.Settings.Count) continue;
-                node.Games.Add(Guid.NewGuid());
-                if (--free == 0) break;
+                if (node.Games.Count >= node.Settings.Count) continue;
+                while (free[cursor] == 0) cursor = (cursor + 1) % free.Length;
+                node.Games.Add(new(Guid.NewGuid(), cursor));
+                free[cursor]--;
+                cursor = (cursor + 1) % free.Length;
+                if (--remaining == 0) break;
             }
-            if (before == free) break;
+            // Rotate so paired workers do not always run different candidates.
+            cursor = (cursor + 1) % free.Length;
         }
     }
 
@@ -126,9 +146,12 @@ internal sealed class BotTraining(TimeProvider time)
             var next = Progress;
             foreach (var result in report.Results)
             {
-                if (failed || result?.Score is not { Games: 1, Wins: >= 0, Losses: >= 0, Draws: >= 0 } score
-                    || !node.Games.Remove(result.Id)) continue;
-                next = next.Record(score);
+                if (failed || result?.Score is not { Games: 1, Wins: >= 0, Losses: >= 0, Draws: >= 0 } score) continue;
+                int slot = node.Games.FindIndex(game => game.Id == result.Id);
+                if (slot < 0) continue;
+                int trial = node.Games[slot].Trial;
+                node.Games.RemoveAt(slot);
+                next = next.Record(score, trial);
                 node.Completed++;
             }
             if (next != Progress)

@@ -34,7 +34,7 @@ internal sealed class TrainingWorker(ILogger<TrainingWorker> logger, IConfigurat
         var lastCpu = process.TotalProcessorTime;
         var clock = Stopwatch.StartNew();
         bool simulationFailed = false;
-        WorkerMetrics metrics = new(cores, devices.Devices);
+        WorkerMetrics metrics = new(cores, devices.Devices, OpenClIssue: devices.Issue);
         while (!stop.IsCancellationRequested)
         {
             WorkPlan plan;
@@ -62,7 +62,7 @@ internal sealed class TrainingWorker(ILogger<TrainingWorker> logger, IConfigurat
 
             try
             {
-                var assigned = plan.Games.ToHashSet();
+                var assigned = plan.Games.Select(job => job.Id).ToHashSet();
                 foreach (var id in games.Keys.Where(id => !assigned.Contains(id)).ToArray()) games.Remove(id);
                 var settings = plan.Settings;
                 if (settings.Count > 0) simulationFailed = false;
@@ -78,8 +78,8 @@ internal sealed class TrainingWorker(ILogger<TrainingWorker> logger, IConfigurat
                 {
                     if (assigned.Count == 0) { await Task.Delay(1500, stop); break; }
                     long start = Stopwatch.GetTimestamp();
-                    foreach (var id in assigned.Where(id => !games.ContainsKey(id)).Take(5))
-                        games.Add(id, TrainingMatch.Create(plan.Progress!));
+                    foreach (var job in plan.Games.Where(job => !games.ContainsKey(job.Id)).Take(5))
+                        games.Add(job.Id, TrainingMatch.Create(plan.Progress!, job.Trial));
 
                     Parallel.ForEach(games.Values, options, match =>
                     {
@@ -112,7 +112,7 @@ internal sealed class TrainingWorker(ILogger<TrainingWorker> logger, IConfigurat
                     100 * timings.Sum(t => t.World) / total, 100 * timings.Sum(t => t.Bots) / total,
                     100 * timings.Sum(t => t.Spatial) / total, gpuActive ? settings.Device : -1,
                     gpu?.Batches ?? 0, simulationFailed ? "Stopped after simulation error" :
-                    !gpuActive && settings.Device >= 0 ? "OpenCL → CPU" : null);
+                    !gpuActive && settings.Device >= 0 ? "OpenCL → CPU" : null, OpenClIssue: devices.Issue);
             }
             catch (Exception ex) when (!stop.IsCancellationRequested)
             {

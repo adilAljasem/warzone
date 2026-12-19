@@ -116,6 +116,17 @@ internal sealed class WorkerDevices : IDisposable
     private readonly Context? context;
     private readonly List<TrainingGpu> gpus = [];
     internal TrainingDevice[] Devices { get; } = [];
+    internal string? Issue { get; }
+
+    private static string NoDeviceReason()
+    {
+        if (!OperatingSystem.IsLinux()) return "no-device";
+        if (!File.Exists("/dev/nvidia0") && (!Directory.Exists("/dev/dri") ||
+            !Directory.EnumerateFiles("/dev/dri", "renderD*").Any())) return "no-render";
+        if (!Directory.Exists("/etc/OpenCL/vendors") ||
+            !Directory.EnumerateFiles("/etc/OpenCL/vendors", "*.icd").Any()) return "no-icd";
+        return "no-device";
+    }
     internal TrainingGpu? Get(int index) => index >= 0 && index < gpus.Count && !gpus[index].Failed ? gpus[index] : null;
 
     internal WorkerDevices(ILogger logger)
@@ -138,6 +149,7 @@ internal sealed class WorkerDevices : IDisposable
                 }
                 catch (Exception ex)
                 {
+                    Issue = "kernel";
                     accelerator?.Dispose();
                     logger.LogWarning(ex, "Skipping incompatible OpenCL device {Device}", device.Name);
                 }
@@ -145,6 +157,12 @@ internal sealed class WorkerDevices : IDisposable
             Devices = devices.ToArray();
         }
         catch (Exception ex) { logger.LogInformation("OpenCL unavailable: {Message}", ex.Message); }
+        if (Devices.Length == 0 && Issue == null)
+        {
+            try { Issue = NoDeviceReason(); }
+            catch (UnauthorizedAccessException) { Issue = "access"; }
+            catch (IOException) { Issue = "no-device"; }
+        }
     }
 
     public void Dispose()

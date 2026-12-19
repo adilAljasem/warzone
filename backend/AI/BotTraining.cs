@@ -92,7 +92,9 @@ public sealed record TrainingScore(int Wins = 0, int Losses = 0, int Draws = 0, 
     }
 }
 
-public sealed record GenerationResult(int Generation, int BaselineWins, int? ChampionWins, bool Promoted);
+public sealed record TrainingTrial(TribalWeights Weights, TrainingScore Baseline);
+public sealed record GenerationResult(int Generation, int BaselineWins, int? ChampionWins, bool Promoted,
+    int Candidates = 1, int Best = 1);
 
 public sealed record TrainingProgress
 {
@@ -104,39 +106,65 @@ public sealed record TrainingProgress
     public int Promotions { get; init; }
     public int Completed { get; init; }
     public TribalWeights Champion { get; init; }
-    public TribalWeights Candidate { get; init; } = new TribalWeights().Mutate();
-    public TrainingScore Baseline { get; init; } = new();
+    public TrainingTrial[] Trials { get; init; } = [new(new TribalWeights().Mutate(), new())];
     public TrainingScore Challenge { get; init; } = new();
     public GenerationResult[] History { get; init; } = [];
-    public bool Validating => Baseline.Games == Sample;
-    public int Remaining => Sample - (Validating ? Challenge : Baseline).Games;
+    public int? Finalist { get; init; }
+    public bool Validating => Finalist.HasValue;
+    internal TribalWeights Candidate => Trials[Finalist ?? 0].Weights;
+    internal TrainingScore Baseline => Trials[Finalist ?? 0].Baseline;
 
-    // (1+1) evolution strategy. A fresh second sample must also beat the incumbent.
-    internal TrainingProgress Record(MatchResult match, HashSet<Guid> challengers) =>
-        Record(new TrainingScore().Add(match, challengers));
-
-    internal TrainingProgress Record(TrainingScore outcome)
+    // All mutations in this generation descend from the same frozen champion.
+    internal TrainingProgress Expand(int capacity)
     {
-        var current = Validating ? Challenge : Baseline;
+        int count = (capacity + Sample - 1) / Sample;
+        if (Validating || count <= Trials.Length) return this;
+        var trials = new TrainingTrial[count];
+        Trials.CopyTo(trials, 0);
+        for (int i = Trials.Length; i < count; i++) trials[i] = new(Champion.Mutate(), new());
+        return this with { Trials = trials };
+    }
+
+    internal TrainingProgress Record(MatchResult match, HashSet<Guid> challengers) =>
+        Record(new TrainingScore().Add(match, challengers), Finalist ?? 0);
+
+    internal TrainingProgress Record(TrainingScore outcome, int index)
+    {
+        var current = Validating ? Challenge : Trials[index].Baseline;
         var score = new TrainingScore(current.Wins + outcome.Wins, current.Losses + outcome.Losses,
             current.Draws + outcome.Draws, current.ScoreDifference + outcome.ScoreDifference);
-        var next = this with
+        var next = this with { Completed = Completed + 1 };
+        if (Finalist is int finalist)
         {
-            Completed = Completed + 1,
-            Baseline = Validating ? Baseline : score,
-            Challenge = Validating ? score : Challenge
-        };
-        if (next.Baseline.Games < Sample || (next.Baseline.Wins >= RequiredWins && next.Remaining > 0)) return next;
+            next = next with { Challenge = score };
+            return score.Games < Sample ? next : next.Finish(finalist);
+        }
 
-        bool promote = next.Challenge.Wins >= RequiredWins;
-        var champion = promote ? Candidate : Champion;
-        var result = new GenerationResult(Generation, next.Baseline.Wins, Validating ? next.Challenge.Wins : null, promote);
+        var trials = (TrainingTrial[])Trials.Clone();
+        trials[index] = trials[index] with { Baseline = score };
+        next = next with { Trials = trials };
+        if (trials.Any(t => t.Baseline.Games < Sample)) return next;
+
+        int best = Enumerable.Range(0, trials.Length)
+            .OrderByDescending(i => trials[i].Baseline.Wins)
+            .ThenByDescending(i => trials[i].Baseline.ScoreDifference).First();
+        return trials[best].Baseline.Wins >= RequiredWins ? next with { Finalist = best } : next.Finish(best);
+    }
+
+    private TrainingProgress Finish(int best)
+    {
+        bool promote = Challenge.Wins >= RequiredWins;
+        var winner = Trials[best];
+        var champion = promote ? winner.Weights : Champion;
+        var result = new GenerationResult(Generation, winner.Baseline.Wins, Validating ? Challenge.Wins : null,
+            promote, Trials.Length, best + 1);
         return new TrainingProgress
         {
-            Completed = next.Completed, Generation = Generation + 1,
+            Completed = Completed, Generation = Generation + 1,
             ChampionGeneration = promote ? Generation : ChampionGeneration,
-            ChampionBaselineWins = promote ? next.Baseline.Wins : ChampionBaselineWins,
-            Promotions = Promotions + (promote ? 1 : 0), Champion = champion, Candidate = champion.Mutate(),
+            ChampionBaselineWins = promote ? winner.Baseline.Wins : ChampionBaselineWins,
+            Promotions = Promotions + (promote ? 1 : 0), Champion = champion,
+            Trials = [new(champion.Mutate(), new())],
             History = History.Append(result).TakeLast(10).ToArray()
         };
     }
@@ -154,15 +182,24 @@ public sealed record TrainingProgress
         using var file = JsonDocument.Parse(File.ReadAllText(path));
         var root = file.RootElement;
         var progress = root.Deserialize<TrainingProgress>() ?? throw new JsonException("Empty training state");
-        if (!root.GetProperty("Champion").TryGetProperty("Economy", out _)) return progress;
+        if (root.TryGetProperty("Trials", out _)) return progress;
 
-        // Old saves used one shared profile. Finish the current trial with its original weights.
-        TribalWeights Expand(string key)
+        // A legacy file contains one trial, possibly already in validation.
+        TribalWeights ReadWeights(string key)
         {
-            var shared = root.GetProperty(key).Deserialize<BotWeights>();
+            var value = root.GetProperty(key);
+            if (value.TryGetProperty("Romans", out _) || value.TryGetProperty("Germans", out _) ||
+                value.TryGetProperty("Greeks", out _) || value.TryGetProperty("Mongols", out _) ||
+                value.TryGetProperty("Persians", out _)) return value.Deserialize<TribalWeights>();
+            var shared = value.Deserialize<BotWeights>();
             return new(shared, shared, shared, shared, shared);
         }
-        return progress with { Champion = Expand("Champion"), Candidate = Expand("Candidate") };
+        var baseline = root.GetProperty("Baseline").Deserialize<TrainingScore>()!;
+        return progress with
+        {
+            Champion = ReadWeights("Champion"), Trials = [new(ReadWeights("Candidate"), baseline)],
+            Finalist = baseline.Games == Sample ? 0 : null
+        };
     }
 }
 
@@ -179,14 +216,14 @@ internal sealed class TrainingTimings
 
 internal sealed record TrainingMatch(GameRoom Room, HashSet<Guid> Challengers)
 {
-    internal static TrainingMatch Create(TrainingProgress progress)
+    internal static TrainingMatch Create(TrainingProgress progress, int index = 0)
     {
         HashSet<Guid> challengers = [];
         var room = GameRoom.CreateTrainingMatch(challengers);
         room.Timings = new();
         room.BotOrchestrator.IntelCache.ThreatMap.Timings = room.Timings;
         room.BotOrchestrator.RegisterAgent(new UtilityV2BotAgent(
-            progress.Validating ? progress.Champion : default, challengers, progress.Candidate));
+            progress.Validating ? progress.Champion : default, challengers, progress.Trials[index].Weights));
         return new(room, challengers);
     }
 }
