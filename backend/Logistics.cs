@@ -138,8 +138,6 @@ public sealed partial class LogisticsWorld
         army.NextSupplyAt = now;
         return army;
     }
-    private static string? TryUnitId(VillageEconomy economy, UnitRole role) => economy.Training.FirstOrDefault(x => x.Unit.Role == role)?.Unit.UnitId;
-    private static string UnitId(VillageEconomy economy, UnitRole role) => economy.Training.Single(x => x.Unit.Role == role).Unit.UnitId;
     private static int WagonCount(IEnumerable<TroopStack> troops) => troops.Where(x => x.Unit is SupplyWagon).Sum(x => x.Count);
     private void ValidateSupply(VillageEconomy home, GameCommand command)
     {
@@ -211,7 +209,7 @@ public sealed partial class LogisticsWorld
                 if (site.Owner is null) throw new GameRuleException("target", "Capture an unclaimed oasis before reinforcing it.");
                 destination = site.Position;
             }
-            var wagonId = UnitId(home, UnitRole.Wagon);
+            var wagonId = home.Wagon.UnitId;
             if (!requested.Keys.Any(id => GameCatalog.Units[id].Role == UnitRole.Wagon) && command.Wagons > 0) requested[wagonId] = command.Wagons;
             if (requested.Values.Sum() > 10000) throw new GameRuleException("quantity", "The formation limit includes its wagons.");
             var upkeep = requested.Sum(x => x.Value * GameCatalog.Units[x.Key].Stats.WheatUpkeep) / 60;
@@ -346,6 +344,20 @@ public sealed partial class LogisticsWorld
         return step;
     }
 
+    private Army? FindArmy(Guid? id)
+    {
+        foreach (var army in armies)
+            if (army.Id == id) return army;
+        return null;
+    }
+
+    private Convoy? FindConvoy(Guid? id)
+    {
+        foreach (var convoy in convoys)
+            if (convoy.Id == id) return convoy;
+        return null;
+    }
+
     public void Advance(double seconds, double now, double shieldUntil, double duration = 1800)
     {
         AdvanceOasisSieges(now);
@@ -358,14 +370,14 @@ public sealed partial class LogisticsWorld
             if (army.Order == "Returning") army.Destination = home.Village.Position;
             if (army.Order == "Intercepting")
             {
-                var target = convoys.FirstOrDefault(x => x.Id == army.TargetId);
+                var target = FindConvoy(army.TargetId);
                 if (target is null || now < shieldUntil || target.OwnerId == army.OwnerId || CampAllied(army.OwnerId, target.OwnerId)) { army.Order = "Idle"; army.TargetId = null; army.Destination = army.Position; }
                 else army.Destination = target.Position;
             }
             UpdateWarDestination(army);
             var engaged = army.Order is "Battle" or "Sieging" or "Blockading" or "Burning"
                 || (army.Order == "Approaching" && villages.GetValueOrDefault(army.TargetId ?? Guid.Empty) is { Ruined: false } targetCity && CityReached(army, targetCity))
-                || (army.Order == "Occupying" && oases.Find(o => o.Id == army.TargetId) is { } targetOasis && OasisReached(army, targetOasis));
+                || (army.Order == "Occupying" && FindOasis(army.TargetId) is { } targetOasis && OasisReached(army, targetOasis));
             var blockedReturn = army.Order=="Returning" && home.Besieged && Distance(army.Position,home.Village.Position)<=65;
             var distance = engaged || blockedReturn ? 0 : Move(army, army.Destination, army.Speed * seconds * (army.Routing ? 1.25 : 1));
             var demand = army.Upkeep * seconds;
@@ -411,9 +423,10 @@ public sealed partial class LogisticsWorld
                 army.Order = "Camped"; army.CampRadius = CampRadius; army.Destination = army.Position;
                 Note(army.OwnerId, now, $"Your camp is established. Hostile armies and caravans within {CampRadius:0} map units will be engaged automatically.");
             }
-            AdvanceOasisAndReinforcements(army, seconds, now, shieldUntil);
+            if (army.Order is "Reinforcing" or "Guarding" or "Occupying" or "Blockading" or "Burning")
+                AdvanceOasisAndReinforcements(army, seconds, now, shieldUntil);
             if (army.Order == "Intercepting"
-                && convoys.FirstOrDefault(x => x.Id == army.TargetId && !x.InBattle) is { } targetConvoy
+                && FindConvoy(army.TargetId) is { InBattle: false } targetConvoy
                 && (ArmyConvoyCollide(army, targetConvoy) || Distance(army.Position, targetConvoy.Position) < 12))
             {
                 StartConvoyBattle(army, targetConvoy, now);
@@ -431,7 +444,7 @@ public sealed partial class LogisticsWorld
             if (convoy.Kind == ConvoyKind.Oasis) { AdvanceOasisConvoy(convoy, seconds, now); continue; }
             if (convoy.Kind is ConvoyKind.Trade or ConvoyKind.Shipment) { AdvanceVillageDelivery(convoy, seconds, now); continue; }
             var home = villages[convoy.SourceVillageId];
-            var target = armies.FirstOrDefault(x => x.Id == convoy.TargetArmyId);
+            var target = FindArmy(convoy.TargetArmyId);
             if (target is null || target.Order == "Returning" || OasisFoodSource(target) is not null) convoy.Returning = true;
             var destination = convoy.Returning ? ConvoyCityDestination(convoy,home) : target!.Position;
             Move(convoy, destination, convoy.Speed * seconds);
@@ -501,15 +514,16 @@ public sealed partial class LogisticsWorld
     {
         if(OasisFoodSource(army) is not null){army.SupplyStatus="Supplied by oasis wheat";return;}
         if (army.Order == "Returning") { army.SupplyStatus = "Returning home"; return; }
-        if (convoys.Any(x => x.TargetArmyId == army.Id && !x.Returning)) { army.SupplyStatus = "Convoy in transit"; return; }
+        foreach (var convoy in convoys)
+            if (convoy.TargetArmyId == army.Id && !convoy.Returning) { army.SupplyStatus = "Convoy in transit"; return; }
         if (now < army.NextSupplyAt) return;
         var home = villages[army.SupplyVillageId];
         if (home.Besieged) { army.SupplyStatus = "Source village blockaded"; return; }
         if (home.Relocating) { army.SupplyStatus = "Village relocating"; return; }
-        var wagonId = UnitId(home, UnitRole.Wagon);
-        var escortId = UnitId(home, UnitRole.Infantry);
-        var speed = GameCatalog.Units[wagonId].Stats.Speed;
-        if (army.Escorts > 0) speed = Math.Min(speed, GameCatalog.Units[escortId].Stats.Speed);
+        var wagonId = home.Wagon.UnitId;
+        var escortId = home.Infantry.UnitId;
+        var speed = home.Wagon.Stats.Speed;
+        if (army.Escorts > 0) speed = Math.Min(speed, home.Infantry.Stats.Speed);
         var travel = Distance(home.Village.Position, army.Position) / speed;
 
         var desiredFood = DesiredArmyProvisions(army, travel);
@@ -524,7 +538,7 @@ public sealed partial class LogisticsWorld
         if (!army.AutoSupplyEnabled && !lootFull) { army.SupplyStatus = "Manual supply"; return; }
         if (!needsFood && !lootFull) { army.SupplyStatus = "Well supplied"; return; }
 
-        var wagonCapacity = GameCatalog.Units[wagonId].Stats.CarryCapacity;
+        var wagonCapacity = home.Wagon.Stats.CarryCapacity;
         var foodWagons = Math.Clamp((int)Math.Ceiling(desiredFood / wagonCapacity), 1, 20);
         var lootWagons = lootFull ? (int)Math.Max(1, Math.Ceiling(Math.Max(1, collectibleLoot.Total) / (double)wagonCapacity)) : 0;
         var wagonsNeeded = army.SupplyWagons == 0 ? Math.Max(foodWagons, lootWagons) : Math.Max(army.SupplyWagons, lootWagons);
@@ -535,8 +549,8 @@ public sealed partial class LogisticsWorld
         { army.SupplyStatus = "Waiting for escorts"; army.NextSupplyAt = now + 5; return; }
 
         var count = Math.Min(wagonsNeeded, availWagons);
-        var escortUpkeep = army.Escorts * GameCatalog.Units[escortId].Stats.WheatUpkeep / 60;
-        var wagonUpkeep = GameCatalog.Units[wagonId].Stats.WheatUpkeep / 60;
+        var escortUpkeep = army.Escorts * home.Infantry.Stats.WheatUpkeep / 60;
+        var wagonUpkeep = home.Wagon.Stats.WheatUpkeep / 60;
         var convoyTripProvisions = (long)Math.Ceiling((escortUpkeep + count * wagonUpkeep) * (2 * travel + 60));
 
         var wheatToDeliver = needsFood ? (long)Math.Floor(Math.Min(desiredFood, Math.Max(0.0, Math.Min(count * wagonCapacity - convoyTripProvisions, (double)(home.Resources.Wheat - convoyTripProvisions))))) : 0L;
@@ -971,7 +985,7 @@ public sealed partial class LogisticsWorld
         }
         army.Troops = survivors.AsReadOnly();
         army.Wheat = Math.Min(army.Wheat, army.Capacity);
-        var remainingCargo = Math.Max(0, army.Troops.Sum(x => (double)x.Count * x.Unit.CarryCapacity) - army.Wheat);
+        var remainingCargo = Math.Max(0, army.Capacity - army.Wheat);
         if (army.Loot.Total > remainingCargo) army.Loot = army.Loot.Fraction(remainingCargo / Math.Max(1, army.Loot.Total));
     }
 

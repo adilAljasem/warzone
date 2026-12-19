@@ -249,7 +249,7 @@ public sealed partial class LogisticsWorld
     private void AdvanceOasisConvoy(Convoy convoy, double seconds, double now)
     {
         var home = villages[convoy.SourceVillageId];
-        var oasis = oases.Find(o => o.Id == convoy.OasisId);
+        var oasis = FindOasis(convoy.OasisId);
         if (oasis is null || oasis.OwnerId != convoy.OwnerId || oasis.VillageId != convoy.SourceVillageId) convoy.Returning = true;
         if (!convoy.Returning && oasis is not null && OasisBlockaded(oasis)) convoy.Returning = true;
         var destination = convoy.Returning ? ConvoyCityDestination(convoy,home) : oasis!.Position;
@@ -269,10 +269,16 @@ public sealed partial class LogisticsWorld
             convoy.Cargo = cargo; convoy.Returning = true;
         }
     }
+    private ResourceOasis? FindOasis(Guid? id)
+    {
+        foreach (var oasis in oases)
+            if (oasis.Id == id) return oasis;
+        return null;
+    }
     private (Position Position, Guid? Owner) DefenseSite(Guid id)
     {
         if (villages.GetValueOrDefault(id) is { Ruined: false } city) return (city.Village.Position, city.Village.OwnerId);
-        if (oases.Find(o => o.Id == id) is { } oasis)
+        if (FindOasis(id) is { } oasis)
         {
             if (oasis.BurnedUntil > warTime) throw new GameRuleException("burned", "This oasis is burned and in ruins.");
             return (oasis.Position, oasis.OwnerId);
@@ -291,10 +297,18 @@ public sealed partial class LogisticsWorld
     }
     private void MergeOasisGuards(Guid siteId)
     {
-        if (oases.FirstOrDefault(o => o.Id == siteId && o.BurnedUntil <= warTime) is not { } oasis) return;
-        var groups = armies
-            .Where(a => a.DefendingSiteId == siteId && a.Order == "Guarding" && !Engaged(a) && !a.Routing && Count(a) > 0
-                && Distance(a.Position, oasis.Position) <= 4)
+        if (FindOasis(siteId) is not { } oasis || oasis.BurnedUntil > warTime) return;
+        Army? first = null;
+        List<Army>? candidates = null;
+        foreach (var army in armies)
+        {
+            if (army.DefendingSiteId != siteId || army.Order != "Guarding" || army.Routing || Count(army) == 0
+                || Engaged(army) || Distance(army.Position, oasis.Position) > 4) continue;
+            if (first is null) first = army;
+            else (candidates ??= [first]).Add(army);
+        }
+        if (candidates is null) return;
+        var groups = candidates
             .GroupBy(a => a.OwnerId)
             .Where(g => g.Count() > 1)
             .ToArray();
@@ -359,7 +373,7 @@ public sealed partial class LogisticsWorld
             if (army.Order == "Guarding" && army.DefendingSiteId is { } guardSiteId && !Engaged(army)) MergeOasisGuards(guardSiteId);
         }
         if (army.Order is not ("Occupying" or "Blockading" or "Burning")) return;
-        var oasis = oases.Find(o => o.Id == army.TargetId);
+        var oasis = FindOasis(army.TargetId);
         if (oasis is null || oasis.BurnedUntil > now) { CompleteAttack(army); return; }
         if (!OasisReached(army, oasis)) return;
         if (oasis.OwnerId is { } allyOwner && allyOwner != army.OwnerId && CampAllied(army.OwnerId, allyOwner))

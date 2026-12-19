@@ -21,7 +21,12 @@ public sealed partial class LogisticsWorld
     private readonly List<OasisSiegeState> oasisSieges=[];
     private bool ValidOasisArmy(OasisSiegeState s,Army a)=>armies.Contains(a)&&!a.Routing&&Fighters(a)>0&&a.Order is "Occupying" or "Blockading" or "Burning" or "Battle"&&a.TargetId==s.Oasis.Id&&a.OwnerId!=s.Defender&&OasisReached(a,s.Oasis);
     private bool ValidOasisSiege(OasisSiegeState s)=>s.Status=="Active"&&s.Oasis.OwnerId==s.Defender&&s.Attackers.Any(a=>ValidOasisArmy(s,a));
-    private bool OasisBlockaded(ResourceOasis oasis)=>oasisSieges.Any(s=>s.Oasis==oasis&&ValidOasisSiege(s));
+    private bool OasisBlockaded(ResourceOasis oasis)
+    {
+        foreach (var siege in oasisSieges)
+            if (siege.Oasis == oasis && ValidOasisSiege(siege)) return true;
+        return false;
+    }
     private void BeginOasisSiege(Army army,ResourceOasis oasis,double now)
     {
         var ongoing=oasisSieges.Find(s=>s.Oasis==oasis&&s.Status=="Active");
@@ -63,8 +68,14 @@ public sealed partial class LogisticsWorld
         RefreshOasisBonuses();
     }
     private OasisSiegeSnapshot[] OasisSiegeViews()=>oasisSieges.Where(ValidOasisSiege).Select(s=>new OasisSiegeSnapshot(s.Id,s.Attacker.Id,s.Oasis.Id,s.Attacker.OwnerId,s.Defender,s.Oasis.Position,warTime-s.Started,s.Mode,s.Oasis.WallHealth,s.Oasis.WallMaximum,s.Round,s.Attackers.Where(a=>ValidOasisArmy(s,a)).Select(a=>a.Id).ToArray(),s.Attackers.Where(a=>ValidOasisArmy(s,a)).Select(a=>a.OwnerId).Distinct().ToArray())).ToArray();
-    private ResourceOasis? OasisFoodSource(Army army)=>army.Order is "Guarding" or "Battle"
-        ? oases.Find(o=>o.Id==army.DefendingSiteId&&o.OwnerId==army.OwnerId&&army.SupportedOwnerId==o.OwnerId&&OasisReached(army,o)):null;
+    private ResourceOasis? OasisFoodSource(Army army)
+    {
+        if (army.Order is not ("Guarding" or "Battle") || army.SupportedOwnerId != army.OwnerId
+            || army.DefendingSiteId is not { } id) return null;
+        foreach (var oasis in oases)
+            if (oasis.Id == id && oasis.OwnerId == army.OwnerId && OasisReached(army, oasis)) return oasis;
+        return null;
+    }
     private double FeedArmy(Army army,double demand)
     {
         if(OasisFoodSource(army) is { } oasis)

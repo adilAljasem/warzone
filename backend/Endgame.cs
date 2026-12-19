@@ -263,9 +263,9 @@ public sealed partial class LogisticsWorld
         economies[formerOwner] = fallback;
     }
     private Position ConvoyDestination(Convoy convoy) => convoy.Returning ? ConvoyCityDestination(convoy,villages[convoy.SourceVillageId])
-        : convoy.OasisId is { } oasisId && oases.Find(o => o.Id == oasisId) is { } oasis ? oasis.Position
+        : convoy.OasisId is { } oasisId && FindOasis(oasisId) is { } oasis ? oasis.Position
         : convoy.TargetVillageId is { } cityId && villages.TryGetValue(cityId, out var city) ? ConvoyCityDestination(convoy,city)
-        : armies.FirstOrDefault(a => a.Id == convoy.TargetArmyId)?.Position ?? villages[convoy.SourceVillageId].Village.Position;
+        : FindArmy(convoy.TargetArmyId)?.Position ?? villages[convoy.SourceVillageId].Village.Position;
     public Guid? CrownWinner { get; private set; }
     private readonly HashSet<Guid> hardBotOwners = [];
     private readonly HashSet<Guid> fairHardBotOwners = [];

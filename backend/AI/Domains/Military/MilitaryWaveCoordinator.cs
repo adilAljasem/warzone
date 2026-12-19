@@ -138,11 +138,10 @@ internal sealed class MilitaryWaveCoordinator
             }
         }
 
-        if (bestWaveTask is null || !bestHasSpecialistArmy) return 0;
+        if (bestWaveTask is not { } waveTask || !bestHasSpecialistArmy) return 0;
 
         waveArmyBuffer.Clear();
         waveVillageBuffer.Clear();
-        var waveTask = bestWaveTask;
         var waveLastStand = lastVillageBesieged && waveTask.Kind == MilitaryTaskKind.DefendHome;
         var waveNeedGov = waveTask.Kind == MilitaryTaskKind.SiegeVillage && waveTask.AttackObjective == AttackObjective.Conquest;
         var waveNeedCat = waveTask.Kind == MilitaryTaskKind.SiegeVillage && waveTask.AttackObjective == AttackObjective.Raze;

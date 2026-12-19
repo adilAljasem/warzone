@@ -172,8 +172,18 @@ public sealed class VillageEconomy
     public double[] OasisBonuses { get; } = new double[4];
     public int OwnedOases { get; internal set; }
     public int ReservedTradeWagons { get; internal set; }
-    private double HomeUpkeep => garrison.Sum(x => GameCatalog.Units[x.Key].Stats.WheatUpkeep * x.Value)
-        + ReservedTradeWagons * Training.Single(t => t.Unit.Role == UnitRole.Wagon).Unit.Stats.WheatUpkeep;
+    internal UnitDefinition Wagon { get; }
+    internal UnitDefinition Infantry { get; }
+    private double HomeUpkeep
+    {
+        get
+        {
+            double upkeep = 0;
+            foreach (var (id, count) in garrison)
+                upkeep += GameCatalog.Units[id].Stats.WheatUpkeep * count;
+            return upkeep + ReservedTradeWagons * Wagon.Stats.WheatUpkeep;
+        }
+    }
     public int AutoSlots => GameCatalog.Tribes[Village.Tribe].StartingAutoQueueSlots + (Village.Level - 1) / 5;
     public Resources Resources => new((long)stock[0], (long)stock[1], (long)stock[2], (long)stock[3]);
     public bool FoodShortage { get; private set; }
@@ -215,8 +225,10 @@ public sealed class VillageEconomy
             .OrderBy(x => x.Role).Select(x => new UnitTraining(x, 5, UnitTrack(x.TrainingCost))).ToArray());
         targets = Village.Buildings.Cast<UpgradeableTarget>().Concat(Training).ToArray();
         bonuses = GameCatalog.Tribes[tribe].Bonuses;
-        garrison.Add(Training.Single(x => x.Unit.Role == UnitRole.Infantry).Unit.UnitId, 20);
-        garrison.Add(Training.Single(x => x.Unit.Role == UnitRole.Wagon).Unit.UnitId, 2);
+        Infantry = Training.Single(x => x.Unit.Role == UnitRole.Infantry).Unit;
+        Wagon = Training.Single(x => x.Unit.Role == UnitRole.Wagon).Unit;
+        garrison.Add(Infantry.UnitId, 20);
+        garrison.Add(Wagon.UnitId, 2);
     }
 
     public int BuildingLevel(BuildingType type)
@@ -275,8 +287,14 @@ public sealed class VillageEconomy
             if (string.Equals(jobs[i].Lane, lane, StringComparison.Ordinal)) return true;
         return false;
     }
-    public bool ContainsTarget(Guid id) => targets.Any(x => x.QueueId == id);
-    private UpgradeableTarget Find(Guid id) => targets.FirstOrDefault(x => x.QueueId == id)
+    private UpgradeableTarget? FindTarget(Guid id)
+    {
+        foreach (var target in targets)
+            if (target.QueueId == id) return target;
+        return null;
+    }
+    public bool ContainsTarget(Guid id) => FindTarget(id) is not null;
+    private UpgradeableTarget Find(Guid id) => FindTarget(id)
         ?? throw new GameRuleException("not_owned", "This target does not belong to your village.");
     private static BuildingType Facility(UnitTraining target) => target.Unit.TrainingBuilding;
     private bool Unlocked(UnitTraining target) => BuildingLevel(Facility(target)) >= target.Unit.RequiredBuildingLevel;
@@ -529,20 +547,27 @@ public sealed class VillageEconomy
         healingProgress = Math.Min(10, healingProgress + seconds * BuildingLevel(BuildingType.Hospital) * bonuses.HealingMultiplier / 10);
         while (healingProgress >= 1 && Resources.Covers(new(0, 1, 0, 1)))
         {
-            var idx = wounded.FindIndex(x => x.ReadyAt <= now);
-            if (idx < 0) break;
+            int idx = 0;
+            while (idx < wounded.Count && wounded[idx].ReadyAt > now) idx++;
+            if (idx == wounded.Count) break;
             var patient = wounded[idx];
             Pay(new(0, 1, 0, 1)); healingProgress--;
             garrison[patient.UnitId] = garrison.GetValueOrDefault(patient.UnitId) + 1;
             if (patient.Count > 1) wounded[idx] = patient with { Count = patient.Count - 1 };
             else wounded.RemoveAt(idx);
         }
-        foreach (var job in jobs.Where(x => x.CompletesAt <= now + 1e-9).ToArray())
+        for (int i = 0; i < jobs.Count;)
         {
+            var job = jobs[i];
+            if (job.CompletesAt > now + 1e-9)
+            {
+                i++;
+                continue;
+            }
             var training = (UnitTraining)Find(job.TargetId);
             garrison[training.Unit.UnitId] = garrison.GetValueOrDefault(training.Unit.UnitId) + job.Quantity;
             training.TrainedCount += job.Quantity;
-            jobs.Remove(job);
+            jobs.RemoveAt(i);
             OnEvent?.Invoke("train", $"{job.Quantity} {TargetName(training)} ready for duty.", now, null);
         }
         for (var i = autoOrder.Count - 1; i >= 0; i--)

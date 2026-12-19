@@ -6,7 +6,7 @@ using Warzone.AI.Spatial;
 
 namespace Warzone.AI.Domains;
 
-internal sealed record MilitaryTask(
+internal readonly record struct MilitaryTask(
     MilitaryTaskKind Kind,
     Guid? TargetId,
     Position Position,
@@ -177,7 +177,7 @@ internal static class MilitaryHelpers
         in ForceProfile reinforcingForce,
         double travelDistance,
         double travelSpeed,
-        MilitaryTask task,
+        in MilitaryTask task,
         in DifficultyProfile diffProfile,
         out double winConfidence)
     {

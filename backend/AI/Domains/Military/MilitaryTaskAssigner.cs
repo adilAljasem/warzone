@@ -34,7 +34,7 @@ internal sealed class MilitaryTaskAssigner
         var hasPrev = blackboard.ArmyAssignments.TryGetValue(army.Id, out var prev);
         var isStillExecutingOrder = army.Order is not ("Idle" or "Guarding" or "Camped");
 
-        MilitaryTask? bestTask = null;
+        MilitaryTask? selected = null;
         var bestScore = 0.0;
 
         for (var i = 0; i < tasks.Count; i++)
@@ -71,11 +71,11 @@ internal sealed class MilitaryTaskAssigner
             if (score > bestScore)
             {
                 bestScore = score;
-                bestTask = evalTask;
+                selected = evalTask;
             }
         }
 
-        if (bestTask is null || bestScore < 0.25) return false;
+        if (selected is not { } bestTask || bestScore < 0.25) return false;
 
         var isTargetUpgrade = hasPrev && prev!.TargetId == bestTask.TargetId && (
             (prev.Kind == MilitaryTaskKind.CastlePrepMove && bestTask.Kind == MilitaryTaskKind.CastleContest)
@@ -110,7 +110,7 @@ internal sealed class MilitaryTaskAssigner
     public static double ScoreArmyForTask(
         Army army,
         ForceProfile profile,
-        MilitaryTask task,
+        in MilitaryTask task,
         bool isCurrentAssignment,
         in DifficultyProfile diffProfile,
         double elapsed,
@@ -224,7 +224,7 @@ internal sealed class MilitaryTaskAssigner
         var regroupTargetSize = Math.Clamp((int)(largestEnemy * 0.72), 42, 85);
         var inRegroupHold = elapsed < blackboard.RegroupUntil && garrisonFighters < regroupTargetSize;
 
-        MilitaryTask? bestTask = null;
+        MilitaryTask? selected = null;
         PlannedFormation? bestPlan = null;
         var bestScore = 0.0;
 
@@ -381,12 +381,12 @@ internal sealed class MilitaryTaskAssigner
             if (score > bestScore)
             {
                 bestScore = score;
-                bestTask = task;
+                selected = task;
                 bestPlan = planned;
             }
         }
 
-        if (bestTask is null || bestPlan is null || bestScore < 0.28) return false;
+        if (selected is not { } bestTask || bestPlan is null || bestScore < 0.28) return false;
 
         var commitDuration = bestTask.Kind is MilitaryTaskKind.InterceptConvoy or MilitaryTaskKind.AttackArmy ? 8.0 : 12.0;
         var result = gate.TryDispatchVillageTask(village, bestTask, bestPlan, difficulty, bestScore, commitDuration);

@@ -93,7 +93,7 @@ public sealed partial class LogisticsWorld
         until = 0;
         return false;
     }
-    private static int Count(Army army) => army.Troops.Sum(x => x.Count);
+    private static int Count(Army army) => army.TroopCount;
     private static int RoleCount(Army army, UnitRole role) => army.Troops.Where(x => x.Unit.Definition.Role == role).Sum(x => x.Count);
     private static int Fighters(Army army) => army.Troops.Where(x => x.Unit is not SupplyWagon && x.Unit.Definition.Role != UnitRole.Governor).Sum(x => x.Count);
     private bool Engaged(Army army)
@@ -176,16 +176,16 @@ public sealed partial class LogisticsWorld
         {
             if (villages.TryGetValue(army.TargetId ?? Guid.Empty, out var scoutCity) && !scoutCity.Ruined && scoutCity.Village.OwnerId != army.OwnerId)
                 army.Destination = scoutCity.Village.Position;
-            else if (oases.Find(o => o.Id == army.TargetId) is { } scoutOasis && scoutOasis.OwnerId != army.OwnerId)
+            else if (FindOasis(army.TargetId) is { } scoutOasis && scoutOasis.OwnerId != army.OwnerId)
                 army.Destination = scoutOasis.Position;
-            else if (armies.FirstOrDefault(x => x.Id == army.TargetId && x.OwnerId != army.OwnerId) is { } scoutEnemy)
+            else if (FindArmy(army.TargetId) is { } scoutEnemy && scoutEnemy.OwnerId != army.OwnerId)
                 army.Destination = scoutEnemy.Position;
             else CompleteAttack(army);
         }
         if (army.Order == "Attacking")
         {
-            var enemy = armies.FirstOrDefault(x => x.Id == army.TargetId && x.OwnerId != army.OwnerId && !CampAllied(army.OwnerId, x.OwnerId));
-            if (enemy is not null) army.Destination = enemy.Position;
+            var enemy = FindArmy(army.TargetId);
+            if (enemy is not null && enemy.OwnerId != army.OwnerId && !CampAllied(army.OwnerId, enemy.OwnerId)) army.Destination = enemy.Position;
             else { army.Order = "Idle"; army.TargetId = null; army.Destination = army.Position; }
         }
         if (army.Order == "Approaching")
@@ -580,7 +580,7 @@ public sealed partial class LogisticsWorld
         if (surviving.Count > 0)
         {
             army.Wheat = Math.Min(army.Wheat, army.Capacity);
-            var remainingCargo = Math.Max(0, army.Troops.Sum(x => (double)x.Count * x.Unit.CarryCapacity) - army.Wheat);
+            var remainingCargo = Math.Max(0, army.Capacity - army.Wheat);
             if (army.Loot.Total > remainingCargo) army.Loot = army.Loot.Fraction(remainingCargo / Math.Max(1, army.Loot.Total));
         }
         return losses;
@@ -640,7 +640,7 @@ public sealed partial class LogisticsWorld
             }
             if (army.Order == "Attacking" && now >= shieldUntil)
             {
-                var enemy = armies.FirstOrDefault(x => x.Id == army.TargetId);
+                var enemy = FindArmy(army.TargetId);
                 if (enemy is not null && ArmiesCollide(army, enemy))
                 {
                     if (!CanAttackIntoActiveBattle(army, enemy))

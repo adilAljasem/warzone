@@ -16,7 +16,7 @@ public sealed partial class LogisticsWorld
     };
     private static Dictionary<string, int> TransportWagons(VillageEconomy city, long cargo)
     {
-        var id = UnitId(city, UnitRole.Wagon);
+        var id = city.Wagon.UnitId;
         var stats = GameCatalog.Units[id].Stats;
         var provisions = Math.Ceiling(stats.WheatUpkeep / 60 * (2 * Math.Sqrt(2) * (MapMaximum - MapMinimum) / stats.Speed + 60));
         var count = (int)Math.Ceiling(cargo / Math.Max(1, stats.CarryCapacity - provisions));

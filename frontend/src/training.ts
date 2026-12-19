@@ -168,6 +168,8 @@ function renderProfiler(card: HTMLElement, node: WorkerNode) {
         ${cell(l("نتائج قيد الإرسال","Pending results"),String(p.pendingResults))}
         ${cell(l("توقفات GC","GC pauses"),ms(p.gcPauseMsPerSecond)+"/s")}
         ${cell(l("تخصيص الذاكرة","Allocations"),p.allocatedMiBPerSecond.toFixed(1)+" MiB/s")}
+        ${cell(l("تخصيص لكل خطوة","Allocated per step"),p.stepsPerSecond > 0 ? (p.allocatedMiBPerSecond * 1024 / p.stepsPerSecond).toFixed(1)+" KiB" : "—")}
+        ${cell(l("نسبة وقت توقف GC","GC pause share"),(p.gcPauseMsPerSecond / 10).toFixed(1)+"%")}
         </div>
         <p>${l("متوسط الانتظار لكل دور أو دفعة. الاتصال يعمل بالتوازي. دورات GC في العينة","Wait per turn or batch. Polls overlap simulation. GC cycles this sample")} ${p.collections}</p>`;
 }

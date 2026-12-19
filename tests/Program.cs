@@ -391,6 +391,23 @@ if (args.Length == 0 || args.Contains("--evolution"))
             new(BaseUnit.Create(GameCatalog.Units["romans-spearman"]), 30),
             new(BaseUnit.Create(GameCatalog.Units["romans-swordsman"]), 50)
         ]);
+        var roster = village.Garrison();
+        var expedition = new Army(candidate, village.Village.Position, village.Village.Id, roster);
+        void CheckArmyTotals()
+        {
+            var stacks = expedition.Troops;
+            Check(expedition.TroopCount == stacks.Sum(t => t.Count)
+                && expedition.Capacity == stacks.Sum(t => (double)t.Count * t.Unit.CarryCapacity)
+                && expedition.Upkeep == stacks.Sum(t => t.Count * t.Unit.WheatUpkeep) / 60
+                && expedition.Speed == (stacks.Count == 0 ? 0 : stacks.Min(t => t.Unit.Speed)),
+                "Army totals follow the current roster");
+        }
+        CheckArmyTotals();
+        expedition.Troops = [roster[0]];
+        CheckArmyTotals();
+        expedition.Troops = [];
+        CheckArmyTotals();
+
         var mixed = FormationPlanner.PlanFormation(village, new(510, 500), FormationPurpose.OasisCapture, 40, 10, 30, tactics: tactics)!;
         Check(mixed.Units["romans-heavycavalry"] == 20 && mixed.Units["romans-spearman"] == 8 &&
             mixed.Units["romans-swordsman"] == 12, "Learned cavalry share and infantry mix");

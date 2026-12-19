@@ -58,21 +58,45 @@ public sealed class Army : MapEntity
 {
     public Guid HomeVillageId { get; internal set; }
     public Guid SupplyVillageId { get; internal set; }
-    public IReadOnlyList<TroopStack> Troops { get; internal set; }
+    // Stacks are immutable. Recompute totals when combat, splitting or merging replaces the roster.
+    public IReadOnlyList<TroopStack> Troops
+    {
+        get;
+        internal set
+        {
+            field = value;
+            double capacity = 0, upkeep = 0;
+            int count = 0;
+            double speed = value.Count == 0 ? 0 : value[0].Unit.Speed;
+            for (int i = 0; i < value.Count; i++)
+            {
+                var stack = value[i];
+                count = checked(count + stack.Count);
+                capacity += (double)stack.Count * stack.Unit.CarryCapacity;
+                upkeep += stack.Count * stack.Unit.WheatUpkeep;
+                speed = Math.Min(speed, stack.Unit.Speed);
+            }
+            TroopCount = count;
+            Capacity = capacity;
+            Upkeep = upkeep / 60;
+            Speed = speed;
+        }
+    }
+    internal int TroopCount { get; private set; }
     public double StarvationTimer { get; internal set; }
     public bool StarvingNotified { get; internal set; }
     public bool AutoSupplyEnabled { get; private set; } = true;
     public Position Destination { get; internal set; }
     public double Wheat { get; internal set; }
-    public double Capacity => Troops.Sum(x => (double)x.Count * x.Unit.CarryCapacity);
-    public double Upkeep => Troops.Sum(x => x.Count * x.Unit.WheatUpkeep) / 60;
-    public double Speed => Troops.Count == 0 ? 0 : Troops.Min(x => x.Unit.Speed);
+    public double Capacity { get; private set; }
+    public double Upkeep { get; private set; }
+    public double Speed { get; private set; }
     public AfterAttack AfterAttack { get; internal set; }
     public OasisMode OasisMode { get; internal set; }
     public AttackObjective Objective { get; internal set; }
     public Resources Loot { get; internal set; }
     public double TotalWheat => Wheat + Loot.Wheat;
-    public double LootSpace => Math.Max(0, Troops.Sum(x => (double)x.Count * x.Unit.CarryCapacity) - Wheat - Loot.Total);
+    public double LootSpace => Math.Max(0, Capacity - Wheat - Loot.Total);
     public string Order { get; internal set; } = "Marching";
     public Guid? TargetId { get; internal set; }
     public Guid? MergeGroupId { get; internal set; }

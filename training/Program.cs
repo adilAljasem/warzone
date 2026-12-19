@@ -3,7 +3,7 @@ using Microsoft.Extensions.Logging;
 using Warzone;
 
 using var logs = LoggerFactory.Create(b => b.AddSimpleConsole(o => o.SingleLine = true));
-Console.WriteLine($"Warzone Trainer | {TrainingWorker.DesktopVersion} | Ctrl+C to quit");
+Console.WriteLine($"Warzone Trainer | {TrainingWorker.DesktopVersion} | GC: {(System.Runtime.GCSettings.IsServerGC ? "Server" : "Workstation")} | Ctrl+C to quit");
 if (args.Contains("--probe"))
 {
     using var devices = new WorkerDevices(logs.CreateLogger("OpenCL"));
