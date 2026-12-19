@@ -18,7 +18,7 @@ networks:
 
 services:
   training-worker:
-    image: ghcr.io/adilaljasem/warzone:latest
+    image: ${WARZONE_IMAGE:-ghcr.io/adilaljasem/warzone:latest}
     environment:
       TRAINING_URL: "http://warzone:8080"
       TRAINING_NAME: "{{.Node.Hostname}}"
@@ -28,6 +28,12 @@ services:
       - warzone_training_token
     networks:
       - training
+    healthcheck:
+      interval: 10s
+      timeout: 5s
+      start_period: 90s
+      retries: 6
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
     deploy:
       mode: global
       placement:
@@ -36,7 +42,8 @@ services:
           - node.labels.warzone_training != disabled
       update_config:
         order: stop-first
-        failure_action: rollback
+        parallelism: 0
+        failure_action: pause
       labels:
         - "traefik.enable=false"
 
@@ -44,7 +51,7 @@ services:
   # WARZONEE (UI + API + SignalR Real-Time Engine)
   # ==========================================
   warzone:
-    image: ghcr.io/adilaljasem/warzone:latest
+    image: ${WARZONE_IMAGE:-ghcr.io/adilaljasem/warzone:latest}
     environment:
       - ASPNETCORE_ENVIRONMENT=Production
       - ASPNETCORE_URLS=http://+:8080

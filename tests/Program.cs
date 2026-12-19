@@ -132,16 +132,16 @@ if (args.Length == 0 || args.Contains("--evolution"))
     clock.Advance(TimeSpan.FromSeconds(11));
     cluster.Configure([new("local", 100)]);
     var recovered = cluster.Poll(local, false);
-    Check(recovered.Games.Length == 99 && !recovered.Games.Intersect(peers).Any(), "Replace expired jobs");
+    Check(recovered.Games.Length == 100 && recovered.Games.Count(g => g.Trial == 1) == 99 && !recovered.Games.Intersect(peers).Any(), "Replace expired jobs");
     cluster.Configure([new("remote", 0)]);
     cluster.Poll(remote with { Results = [new(peers[0].Id, new(Wins: 1))] }, false);
     Check(cluster.Progress.Completed == 1, "Ignore late result after worker returns");
     var batch = local with { Results = recovered.Games.Select(job => new FinishedGame(job.Id, new(Wins: 1))).ToArray() };
     var validation = cluster.Poll(batch, false);
-    Check(validation.Progress!.Validating && validation.Games.Length == 100 && !validation.Games.Intersect(recovered.Games).Any(),
+    Check(validation.Games.All(g => g.Validation) && validation.Games.Length == 100 && !validation.Games.Intersect(recovered.Games).Any(),
         "Fresh jobs on stage transition");
     cluster.Poll(batch, false);
-    Check(cluster.Progress.Completed == 100, "A replay cannot score in a different stage");
+    Check(cluster.Progress.Completed == 101, "A replay cannot score in a different stage");
     cluster.Configure([new("local", 0)]);
     Check(cluster.Poll(local, false).Games.Length == 0, "Stop revokes all leases");
 
@@ -153,26 +153,33 @@ if (args.Length == 0 || args.Contains("--evolution"))
     pool.Poll(remote, false);
     pool.Configure([new("remote", 50)]);
     var second = pool.Poll(remote, false);
-    Check(first.Games.Length == 100 && second.Games.Length == 50 && second.Games.All(g => g.Trial == 1)
+    Check(first.Games.Length == 100 && second.Games.Length == 50 && second.Games.All(g => g.Trial == 2)
         && pool.Poll(local, false).Games.SequenceEqual(first.Games), "Adding 50 slots preserves 100 running games");
     var trials = pool.Progress.Trials;
     Check(trials.Length == 2 && trials[0].Weights != trials[1].Weights, "New capacity evaluates a distinct mutation");
     FinishedGame[] Scores(WorkPlan plan, int wins) => plan.Games.Select((job,i) =>
         new FinishedGame(job.Id, i < wins ? new(Wins: 1) : new(Losses: 1))).ToArray();
     var more = pool.Poll(local with { Results = Scores(first, 62) }, false);
-    Check(!pool.Progress.Validating && more.Games.Length == 50 && more.Games.All(g => g.Trial == 1),
-        "Wait for all challengers and fill unleased games");
-    pool.Poll(remote with { Results = Scores(second, 35) }, false);
-    var finals = pool.Poll(local with { Results = Scores(more, 36) }, false);
-    Check(pool.Progress.Finalist == 1 && pool.Progress.Baseline.Wins == 71
-        && finals.Games.All(g => g.Trial == 1) && pool.GetStatus().Nodes.Sum(n => n.Assigned) == 100,
-        "Only the best qualifier faces the incumbent in 100 fresh games");
-    var finalPeer = pool.Poll(remote, false);
-    pool.Poll(local with { Results = Scores(finals, 30) }, false);
-    pool.Poll(remote with { Results = Scores(finalPeer, 30) }, false);
-    Check(pool.Progress.Champion == trials[1].Weights && pool.Progress.Completed == 300
-        && pool.Progress.History.Single() is { Best: 2, Candidates: 2, Promoted: true },
-        "Promote the validated winner and count all games");
+    Check(more.Games.Length == 100 && more.Games.All(g => g.Trial == 1 && g.Validation),
+        "Validate immediately while another baseline is running");
+    var rest = pool.Poll(remote with { Results = Scores(second, 35) }, false);
+    var finals = pool.Poll(remote with { Results = Scores(rest, 36) }, false);
+    Check(finals.Games.Length == 50 && finals.Games.All(g => g.Validation && g.Trial == 2),
+        "Second qualifier validates concurrently");
+    var partial = pool.Poll(remote with { Results = Scores(finals, 30) }, false);
+    var fresh = pool.Poll(local with { Results = Scores(more, 60) }, false);
+    Check(pool.Progress.Champion == trials[0].Weights && pool.Progress.Completed == 350
+        && pool.Progress.History.Single().Promoted && fresh.Games.Count(g => g.Validation) == 50,
+        "Promote independently and refill all slots");
+    var replacement = pool.Poll(remote with { Results = Scores(partial, 50) }, false);
+    Check(pool.Progress.Completed == 350 && pool.Progress.Trials.Single(t => t.Id == 2) is
+        { Baseline.Wins: 71, Validation.Games: 0 } && !replacement.Games.Intersect(partial.Games).Any(),
+        "Revoke obsolete validation, keep baseline and restart against new champion");
+    Check(pool.GetStatus().Nodes.Sum(n => n.LastHour) == 350 && pool.GetStatus().PromotionsToday == 1,
+        "Count only accepted outcomes in rolling statistics");
+    clock.Advance(TimeSpan.FromDays(1));
+    Check(pool.GetStatus().Nodes.Sum(n => n.LastHour) == 0 && pool.GetStatus().PromotionsToday == 0,
+        "Expire old statistics");
     var four = new BotTraining(clock);
     var workers = Enumerable.Range(0,4).Select(i => local with { Name = $"node{i}", Instance = Guid.NewGuid() }).ToArray();
     foreach (var worker in workers) four.Poll(worker, false);
@@ -182,7 +189,7 @@ if (args.Length == 0 || args.Contains("--evolution"))
         "Four nodes can reserve 400 unique games");
     foreach (var worker in workers)
         four.Poll(worker with { Results = Scores(four.Poll(worker, false),0) }, false);
-    Check(four.Progress.Generation == 2 && four.Progress.Completed == 400 && four.Progress.Promotions == 0,
+    Check(four.Progress.History.Length == 4 && four.Progress.Trials.Length == 4 && four.Progress.Completed == 400 && four.Progress.Promotions == 0,
         "Reject entire population if nobody qualifies");
 
     var candidate = Guid.NewGuid();
@@ -190,44 +197,68 @@ if (args.Length == 0 || args.Contains("--evolution"))
     HashSet<Guid> group = [candidate];
     MatchResult Result(params Guid[] winners) => new("TimeLimit", winners, []);
     var progress = new TrainingProgress();
-    progress = progress.Record(Result(candidate, opponent), group);
-    Check(progress.Baseline.Draws == 1, "Shared win across versions is a draw");
-    for (int i = 0; i < 99; i++) progress = progress.Record(Result(i < 59 ? candidate : opponent), group);
+    void Play(MatchResult result)
+    {
+        progress = progress.Record(new TrainingScore().Add(result, group), progress.Generation, clock.GetUtcNow());
+        if (progress.Trials.Length == 0) progress = progress.AddCandidate();
+    }
+    Play(Result(candidate, opponent));
+    Check(progress.Trials.Single().Baseline.Draws == 1, "Shared win across versions is a draw");
+    for (int i = 0; i < 99; i++) Play(Result(i < 59 ? candidate : opponent));
     Check(progress.Generation == 2 && progress.Champion == default, "Reject below threshold");
-    for (int i = 0; i < 100; i++) progress = progress.Record(Result(candidate), group);
-    Check(progress.Validating && progress.Champion == default, "Baseline wins alone cannot promote");
-    for (int i = 0; i < 100; i++) progress = progress.Record(Result(opponent), group);
+    for (int i = 0; i < 100; i++) Play(Result(candidate));
+    Check(progress.Trials.Single().Validation != null && progress.Champion == default, "Baseline wins alone cannot promote");
+    for (int i = 0; i < 100; i++) Play(Result(opponent));
     Check(progress.Generation == 3 && progress.Champion == default, "Failed validation keeps incumbent");
-    var expected = progress.Candidate;
-    for (int i = 0; i < 200; i++) progress = progress.Record(Result(i % 100 < 60 ? candidate : opponent), group);
+    var expected = progress.Trials.Single().Weights;
+    for (int i = 0; i < 200; i++) Play(Result(i % 100 < 60 ? candidate : opponent));
     Check(progress.Champion == expected && progress.ChampionGeneration == 3 && progress.ChampionBaselineWins == 60 && progress.Completed == 500, "Promotion after independent validation");
     var file = Path.GetTempFileName();
     try
     {
         File.WriteAllText(file, """{"Generation":8,"Champion":{"Economy":0.13},"Candidate":{"Raid":0.08},"Baseline":{"Wins":4}}""");
         var legacy = TrainingProgress.Load(file);
-        Check(legacy.Generation == 8 && legacy.Baseline.Wins == 4 &&
+        Check(legacy.Generation == 8 && legacy.Trials.Single().Baseline.Wins == 4 &&
             Enum.GetValues<TribeType>().All(t => legacy.Champion.For(t).Economy == .13
-                && legacy.Candidate.For(t).Raid == .08 && legacy.Champion.For(t).Tactics == null),
+                && legacy.Trials.Single().Weights.For(t).Raid == .08 && legacy.Champion.For(t).Tactics == null),
             "Shared weights and unfinished evaluations survive migration");
         File.WriteAllText(file, """{"Generation":9,"Champion":{"Romans":{"Economy":0.14}},"Candidate":{"Germans":{"Raid":0.2}},"Baseline":{"Wins":62,"Losses":38},"Challenge":{"Wins":3}}""");
         var previous = TrainingProgress.Load(file);
-        Check(previous.Validating && previous.Challenge.Wins == 3 && previous.Candidate.Germans.Raid == .2
+        Check(previous.Trials.Single().Validation?.Wins == 3 && previous.Trials.Single().Weights.Germans.Raid == .2
             && previous.Champion.Romans.Economy == .14, "Single-candidate tribal validation survives upgrade");
-        finals.Progress!.Save(file);
+        File.WriteAllText(file, """{"Generation":20,"Completed":2590,"Trials":[{"Weights":{},"Baseline":{"Wins":65,"Losses":35}}],"Finalist":0,"Challenge":{"Wins":55,"Losses":35}}""");
+        var tail = new BotTraining(clock) { Progress = TrainingProgress.Load(file) };
+        foreach (var worker in workers) tail.Poll(worker, false);
+        int[] counts = [100,50,20,10];
+        tail.Configure(workers.Select((w,i) => new TrainingSettings(w.Name,counts[i])).ToArray());
+        var plans = workers.Select(w => tail.Poll(w,false)).ToArray();
+        var assigned = plans.SelectMany(w => w.Games).ToArray();
+        Check(plans.Select(w => w.Games.Length).SequenceEqual(counts) && assigned.Count(g => g.Validation) == 10
+            && assigned.Length == 180 && tail.Progress.Completed == 2590, "Fill 170 slots alongside final ten games");
+        File.WriteAllText(file, """{"Generation":7,"Trials":[{"Weights":{},"Baseline":{"Wins":60,"Losses":40}},{"Weights":{},"Baseline":{"Wins":70,"Losses":30}}],"Finalist":1,"Challenge":{"Wins":59,"Losses":40}}""");
+        var overlap = new BotTraining(clock) { Progress = TrainingProgress.Load(file) };
+        overlap.Poll(local, false);
+        overlap.Configure([new("local",100)]);
+        var oldPlan = overlap.Poll(local, false);
+        Check(oldPlan.Games.Count(g => g.Trial == 7) == 1 && oldPlan.Games.Count(g => g.Trial == 8) == 99,
+            "Preserve the unfinished finalist and other qualified baselines");
+        var retry = overlap.Poll(local with { Results = Scores(oldPlan,100) },false);
+        Check(overlap.Progress.Completed == 1 && overlap.Progress.ChampionBaselineWins == 70
+            && retry.Games.All(g => g.Validation && g.Trial == 8) && !retry.Games.Intersect(oldPlan.Games).Any(),
+            "Discard obsolete results later in the same report");
+        tail.Progress.Save(file);
         var resumed = TrainingProgress.Load(file);
-        Check(resumed.Finalist == 1 && resumed.Trials.SequenceEqual(trials.Select((t,i) =>
-            t with { Baseline = i == 0 ? new(62,38) : new(71,29) })), "Finalist and all trial scores survive restart");
+        Check(resumed.Trials.SequenceEqual(tail.Progress.Trials), "Concurrent samples survive restart");
         progress.Save(file);
         var restored = TrainingProgress.Load(file);
-        Check(restored.Champion == expected && restored.Candidate == progress.Candidate && restored.History.Last().Promoted, "Restore evolution state");
+        Check(restored.Champion == expected && restored.Trials.Single().Weights == progress.Trials.Single().Weights && restored.History.Last().Promoted, "Restore evolution state");
     }
     finally { File.Delete(file); }
     if (args.Contains("--evolution"))
     {
-        var profiles = Enum.GetValues<TribeType>().Select(t => progress.Candidate.For(t)).ToArray();
+        var profiles = Enum.GetValues<TribeType>().Select(t => progress.Trials.Single().Weights.For(t)).ToArray();
         Check(profiles.Distinct().Count() == 5 && profiles.All(p => p.Tactics != null), "Independent mutations for five tribes");
-        var tactics = progress.Candidate.Romans.Tactics! with
+        var tactics = progress.Trials.Single().Weights.Romans.Tactics! with
         {
             AttackDelay = 30, AttackInterval = 15, ReserveShare = .30,
             CavalryShare = .50, SpearShare = .40, Wall = .2, Stable = -.1
@@ -237,7 +268,7 @@ if (args.Length == 0 || args.Contains("--evolution"))
         Check(tactics.BuildingPriority(BuildingType.Wall) == .2 && tactics.BuildingPriority(BuildingType.Stable) == -.1,
             "Distinct building priorities");
         var personality = BotPersonalityProfile.Resolve(candidate, BotPersonality.Aggressive);
-        var trained = (progress.Candidate.Romans with { Tactics = tactics }).Apply(personality);
+        var trained = (progress.Trials.Single().Weights.Romans with { Tactics = tactics }).Apply(personality);
         Check(trained.HomeReserve(100, false) == 30 && trained.HomeReserve(100, true) == 0
             && trained.HomeReserve(10, false) == 4 && personality.HomeReserve(100, false) == 4, "Learned reserve, emergency, floor and baseline");
         var village = new VillageEconomy(candidate, TribeType.Romans, new(500, 500));
@@ -256,7 +287,7 @@ if (args.Length == 0 || args.Contains("--evolution"))
             tactics: tactics with { CavalryShare = 0 })!;
         Check(raid.Units["romans-heavycavalry"] == 15, "Fast raids stay mounted and count infantry left at home");
 
-        var match = TrainingMatch.Create(progress);
+        var match = TrainingMatch.Create(progress, progress.Generation);
         Check(match.Room.Players.Values.GroupBy(p => p.Tribe).All(pair => pair.Count() == 2
             && pair.Count(p => match.Challengers.Contains(p.Id)) == 1 && pair.Select(p => p.Personality).Distinct().Count() == 1),
             "Mirror tribes and personalities across competing versions");
@@ -268,8 +299,8 @@ if (args.Length == 0 || args.Contains("--evolution"))
         Console.WriteLine($"Training ticks: economy {profile.Economy}, world {profile.World}, bots {profile.Bots} (spatial {profile.Spatial})");
         var final = match.Room.Result!;
         var other = match.Room.Players.Keys.Except(match.Challengers).ToHashSet();
-        Check(progress.Record(final, match.Challengers).Baseline.AverageScoreGap ==
-            -progress.Record(final, other).Baseline.AverageScoreGap, "Score gap is relative to candidate group");
+        Check(new TrainingScore().Add(final, match.Challengers).AverageScoreGap ==
+            -new TrainingScore().Add(final, other).AverageScoreGap, "Score gap is relative to candidate group");
         Console.WriteLine($"Passed {checks} evolution checks.");
         return;
     }

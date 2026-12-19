@@ -34,7 +34,11 @@ if (!string.IsNullOrWhiteSpace(builder.Configuration["TRAINING_URL"]))
     builder.Services.AddHostedService(sp => sp.GetRequiredService<TrainingWorker>());
     var worker = builder.Build();
     GameCatalog.Validate();
-    worker.MapGet("/health", (TrainingWorker service) => Results.Ok(new { connected = service.Connected }));
+    worker.MapGet("/health", (TrainingWorker service) =>
+    {
+        bool connected = service.Connected;
+        return Results.Json(new { connected, version = TrainingWorker.Version }, statusCode: connected ? 200 : 503);
+    });
     worker.Run();
     return;
 }
@@ -95,7 +99,7 @@ if (trainingToken != null)
         var report = await ctx.Request.ReadFromJsonAsync<WorkerReport>();
         if (report == null) return Results.BadRequest();
         try { return Results.Ok(coordinator.Training.Poll(report, coordinator.HasOnlinePlayers())); }
-        catch (GameRuleException) { return Results.Conflict(); }
+        catch (GameRuleException error) { return Results.Text(error.Message, statusCode: 409); }
     });
 }
 

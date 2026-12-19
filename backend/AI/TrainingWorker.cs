@@ -33,6 +33,7 @@ internal sealed class TrainingWorker(ILogger<TrainingWorker> logger, IConfigurat
         using var process = Process.GetCurrentProcess();
         var lastCpu = process.TotalProcessorTime;
         var clock = Stopwatch.StartNew();
+        int failures = 0;
         bool simulationFailed = false;
         WorkerMetrics metrics = new(cores, devices.Devices, OpenClIssue: devices.Issue);
         while (!stop.IsCancellationRequested)
@@ -46,15 +47,20 @@ internal sealed class TrainingWorker(ILogger<TrainingWorker> logger, IConfigurat
                 else
                 {
                     using var response = await client.PostAsJsonAsync("/internal/training/poll", report, stop);
+                    if (response.StatusCode == System.Net.HttpStatusCode.Conflict)
+                        throw new HttpRequestException($"Worker conflict (409): {await response.Content.ReadAsStringAsync(stop)}");
                     response.EnsureSuccessStatusCode();
                     plan = (await response.Content.ReadFromJsonAsync<WorkPlan>(stop))!;
                 }
+                if (!connected) logger.LogInformation("Worker {Name} connected on {Version}", name, Version);
+                failures = 0;
                 connected = true;
                 results.Clear();
             }
             catch (Exception ex) when (!stop.IsCancellationRequested)
             {
-                if (connected || clock.Elapsed.TotalSeconds < 2) logger.LogWarning(ex, "Worker {Name} cannot reach coordinator", name);
+                if (failures++ % 10 == 0)
+                    logger.LogWarning("Worker {Name} ({Version}) failed to connect: {Reason}", name, Version, ex.Message);
                 connected = false;
                 await Task.Delay(3000, stop);
                 continue;

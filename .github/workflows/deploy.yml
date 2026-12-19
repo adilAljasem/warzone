@@ -37,6 +37,7 @@ jobs:
       - uses: docker/setup-buildx-action@v3
 
       - name: Build and Push Docker Image
+        id: build
         uses: docker/build-push-action@v5
         with:
           context: .
@@ -75,8 +76,9 @@ jobs:
       - name: Deploy to Docker Swarm
         uses: appleboy/ssh-action@v1.0.3
         env:
-          GHCR_USER: ${{ github.actor }}
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ secrets.GHCR_PULL_USER || github.actor }}
+          GHCR_TOKEN: ${{ secrets.GHCR_PULL_TOKEN || secrets.GITHUB_TOKEN }}
+          WARZONE_IMAGE: ghcr.io/adilaljasem/warzone@${{ steps.build.outputs.digest }}
           WARZONE_ADMIN_PASSWORD: ${{ secrets.WARZONE_ADMIN_PASSWORD }}
           TRAINING_TOKEN: ${{ secrets.WARZONE_TRAINING_TOKEN }}
         with:
@@ -84,7 +86,7 @@ jobs:
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SERVER_SSH_KEY }}
           port: 2222
-          envs: GHCR_USER,GHCR_TOKEN,WARZONE_ADMIN_PASSWORD,TRAINING_TOKEN
+          envs: GHCR_USER,GHCR_TOKEN,WARZONE_IMAGE,WARZONE_ADMIN_PASSWORD,TRAINING_TOKEN
           script: |
             set -e
             cd /home/adil/
@@ -107,17 +109,29 @@ jobs:
             trap 'rm -rf "$DOCKER_CFG"' EXIT
             echo "$GHCR_TOKEN" | DOCKER_CONFIG="$DOCKER_CFG" docker login ghcr.io -u "$GHCR_USER" --password-stdin
 
-            # Explicitly pull the latest image onto linux1 so Swarm has the newest digest
-            DOCKER_CONFIG="$DOCKER_CFG" docker pull ghcr.io/adilaljasem/warzone:latest
+            # Pin the same multi-platform manifest on all nodes, including ARM workers.
+            DOCKER_CONFIG="$DOCKER_CFG" docker pull "$WARZONE_IMAGE"
 
             # Deploy the stack with retry in case Swarm Raft state between managers is mid-sync ("update out of sequence")
             deployed=0
             for i in 1 2 3; do
-              if DOCKER_CONFIG="$DOCKER_CFG" docker stack deploy -c warzone-stack.yml warzone_stack --with-registry-auth; then
+              if DOCKER_CONFIG="$DOCKER_CFG" docker stack deploy --detach=false --with-registry-auth -c warzone-stack.yml warzone_stack; then
                 deployed=1
                 break
               fi
-              echo "Swarm update out of sequence, retrying in 5s (attempt $i/3)..."
+              echo "Swarm deploy failed (attempt $i/3). Checking services before retry."
+              docker stack ps --no-trunc warzone_stack | head -n 20 || true
               sleep 5
             done
             [ "$deployed" -eq 1 ]
+
+            # A rollback can converge on the previous image. Never report that as success.
+            for service in warzone_stack_warzone warzone_stack_training-worker; do
+              image=$(docker service inspect "$service" --format '{{.Spec.TaskTemplate.ContainerSpec.Image}}')
+              state=$(docker service inspect "$service" --format '{{if .UpdateStatus}}{{.UpdateStatus.State}}{{end}}')
+              if [ "${image##*@}" != "${WARZONE_IMAGE##*@}" ] || { [ -n "$state" ] && [ "$state" != completed ]; }; then
+                echo "Unexpected deployment state for $service ($image, $state)"
+                docker service ps --no-trunc "$service"
+                exit 1
+              fi
+            done

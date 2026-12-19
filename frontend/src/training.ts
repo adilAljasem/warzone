@@ -7,6 +7,7 @@ interface WorkerNode {
     settings: Settings;
     online: boolean;
     assigned: number;
+    lastHour: number;
     completed: number;
     metrics: {
         devices: { name: string; speedup: number }[];
@@ -19,9 +20,11 @@ interface Score { wins: number; games: number; draws: number; averageScoreGap: n
 interface Status {
     failed: boolean;
     nodes: WorkerNode[];
+    activeTrials: number[];
+    promotionsToday: number;
     progress: {
         generation: number; championGeneration: number; championBaselineWins: number | null;
-        completed: number; promotions: number; trials: { baseline: Score }[]; finalist: number | null; challenge: Score;
+        completed: number; promotions: number; trials: { id: number; baseline: Score; validation: Score | null }[];
         history: { candidates: number; best: number; generation: number; baselineWins: number; championWins: number | null; promoted: boolean }[];
     };
 }
@@ -46,11 +49,11 @@ main.innerHTML = `
 <button id="select">${l("تحديد المتصل","Select online")}</button>
 <button id="apply" class="primary">${l("تطبيق الاختيارات","Apply selection")}</button>
 <button id="stop" class="danger">${l("إيقاف الكل","Stop all")}</button></div>
-<p>${l("التطبيق يشغّل المحدد ويوقف غير المحدد. لكل مباراة ٨ بوتات. لكل مرشح ١٠٠ مباراة ضد الأصل، ثم يواجه الأفضل المؤهّل المعتمد في ١٠٠ مباراة جديدة. الإيقاف يلغي المباريات غير المكتملة.","Apply starts checked servers and stops unchecked ones. Each candidate plays 100 games of 8 bots. Only the best qualifier plays 100 more against the champion. Stopping drops unfinished games.")}</p>
+<p>${l("التطبيق يشغّل المحدد ويوقف غير المحدد. لكل مباراة ٨ بوتات. لكل مرشح ١٠٠ مباراة ضد الأصل، ويتأهل كل من يفوز بـ٦٠ منها لمواجهة المعتمد في ١٠٠ مباراة جديدة. تبدأ الخانات المتاحة مرشحين جدد أثناء التحقق. الإيقاف يلغي المباريات غير المكتملة.","Apply starts checked servers and stops unchecked ones. Each candidate plays 100 games of 8 bots. Every candidate with 60 wins plays 100 more against the champion. Spare slots test new candidates. Stopping drops unfinished games.")}</p>
 <section id="nodes"></section>
 <p>${l("تسريع OpenCL اختياري لحساب المسافات فقط. معامل أقل من ×1 يعني أن المعالج أسرع في الاختبار. النسب الزمنية تخص المحاكاة، وحساب المسافات جزء من قرارات البوتات.","OpenCL is optional for distance calculations only. Below ×1 the CPU was faster in the test. Simulation timings include distances within bot decisions.")}</p>
 <section id="evaluation"></section>
-<h2>${l("آخر الأجيال","Recent generations")}</h2>
+<h2>${l("آخر النتائج","Recent results")}</h2>
 <section id="history"></section>`;
 const element = (id: string) => document.getElementById(id)!;
 const button = (id: string) => element(id) as HTMLButtonElement;
@@ -119,7 +122,7 @@ function updateCard(node: WorkerNode) {
     card.querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLSelectElement>("input,select,button.primary")
         .forEach(control => control.disabled = !online || !!latest?.failed);
     card.querySelector<HTMLButtonElement>(".danger")!.disabled = s.count === 0;
-    card.querySelector(".live")!.textContent = `${l("نشط","Active")} ${online ? m.active : 0} · ${l("موزّع","Assigned")} ${node.assigned} / ${s.count} · ${l("مكتمل","Finished")} ${node.completed}`;
+    card.querySelector(".live")!.textContent = `${l("نشط","Active")} ${online ? m.active : 0} · ${l("موزّع","Assigned")} ${node.assigned} / ${s.count} · ${l("مكتمل","Finished")} ${node.completed} · ${l("آخر ساعة","Last hour")} ${node.lastHour}`;
     card.querySelector("progress")!.value = online ? m.minutes : 0;
     card.querySelector(".usage")!.textContent = online
         ? `×${m.speed.toFixed(1)} · ${m.minutes.toFixed(1)}/30 min · CPU ${m.cpu.toFixed(1)}% · ${m.memoryMb} MiB · ${m.cores} ${l("خيوط","threads")}` : "—";
@@ -135,24 +138,34 @@ function render(s: Status) {
     element("updated").textContent = l("آخر تحديث ","Updated ") + new Date().toLocaleTimeString();
     const p = s.progress;
     const stat = (title: string, value: string | number) => `<div>${title}<strong>${value}</strong></div>`;
-    element("summary").innerHTML = stat(l("السيرفرات المتصلة","Online servers"), `${s.nodes.filter(n=>n.online).length} / ${s.nodes.length}`)
-        + stat(l("مباريات نشطة","Active games"), s.nodes.reduce((sum,n)=>sum+(n.online?n.metrics.active:0),0))
-        + stat(l("إجمالي المكتمل","Total finished"), p.completed) + stat(l("الجيل الحالي","Generation"), p.generation)
-        + stat(l("الجيل المعتمد","Champion"), p.championGeneration) + stat(l("الترقيات","Promotions"), p.promotions);
+    const online = s.nodes.filter(n => n.online);
+    const capacity = online.reduce((sum,n) => sum + n.settings.count, 0);
+    const active = online.reduce((sum,n) => sum + Math.min(n.metrics.active, n.assigned), 0);
+    const validating = p.trials.filter(t => t.validation);
+    const waiting = validating.filter(t => !s.activeTrials.includes(t.id)).length;
+    element("summary").innerHTML = stat(l("السيرفرات المتصلة","Online servers"), `${online.length} / ${s.nodes.length}`)
+        + stat(l("مباريات نشطة","Active games"), `${active} / ${capacity}`)
+        + stat(l("إجمالي المكتمل","Total finished"), p.completed) + stat(l("أحدث مرشح","Latest candidate"), p.generation)
+        + stat(l("النسخة المعتمدة","Champion"), p.championGeneration) + stat(l("الترقيات","Promotions"), p.promotions)
+        + stat(l("إشغال الخانات","Slot usage"), capacity ? Math.round(active * 100 / capacity) + "%" : "—")
+        + stat(l("مكتمل آخر ساعة","Finished last hour"), s.nodes.reduce((sum,n) => sum + n.lastHour, 0))
+        + stat(l("مرشحون نشطون","Active candidates"), s.activeTrials.length)
+        + stat(l("قيد التحقق","Validating"), validating.length - waiting)
+        + stat(l("بانتظار التحقق","Queued for validation"), waiting)
+        + stat(l("ترقيات آخر ٢٤ ساعة","Promotions in 24h"), s.promotionsToday);
     for (const [name,card] of cards) if (!s.nodes.some(n=>n.settings.name===name)) { card.remove(); cards.delete(name); }
     s.nodes.forEach(updateCard);
     const score = (title: string, r: Score) => `<article><h2>${title}</h2>
         <strong>${r.games ? (100*r.wins/r.games).toFixed(1)+"%" : "—"}</strong>
         <progress value="${r.games}" max="100"></progress>
         ${r.games}/100 · ${l("فوز","Wins")} ${r.wins} · ${l("تعادل","Draws")} ${r.draws} · ${l("فرق النقاط لكل بوت","Score gap per bot")} ${r.averageScoreGap.toFixed(1)}</article>`;
-    element("evaluation").innerHTML = p.trials.map((trial, i) =>
-        score(l(`المرشح ${i+1} ضد الأصل`, `Candidate ${i+1} vs baseline`), trial.baseline)).join("");
-    if (p.finalist != null) {
-        const n = p.finalist + 1;
-        element("evaluation").innerHTML += score(l(`المتأهل ${n} ضد المعتمد`, `Finalist ${n} vs champion`), p.challenge);
-    }
+    element("evaluation").innerHTML = p.trials.map(t => {
+        if (!t.validation) return score(l(`المرشح ${t.id} ضد الأصل`, `Candidate ${t.id} vs baseline`), t.baseline);
+        const stage = s.activeTrials.includes(t.id) ? l("ضد المعتمد", "vs champion") : l("بانتظار التحقق", "queued");
+        return score(`#${t.id} · ${stage} · ${l("الأصل", "Baseline")} ${t.baseline.wins}%`, t.validation);
+    }).join("");
     element("history").innerHTML = `<p>${l("الترقية تتطلب ٦٠ فوزًا في كل مرحلة. فوز المعتمد ضد الأصل عند الترقية","Promotion requires 60 wins in each stage. Champion vs baseline at promotion")} ${p.championBaselineWins == null ? "—" : p.championBaselineWins+"%"}</p>`
-        + [...p.history].reverse().map(h=>`<div><b>#${h.generation} · ${l("الأفضل","Best")} ${h.best}/${h.candidates}</b><span>${l("الأصل","Baseline")} ${h.baselineWins}%</span><span>${l("المعتمد","Champion")} ${h.championWins == null ? "—" : h.championWins+"%"}</span><b>${h.promoted ? "✓" : "—"}</b></div>`).join("");
+        + [...p.history].reverse().map(h=>`<div><b>#${h.generation}${h.candidates > 1 ? ` · ${l("الأفضل","Best")} ${h.best}/${h.candidates}` : ""}</b><span>${l("الأصل","Baseline")} ${h.baselineWins}%</span><span>${l("المعتمد","Champion")} ${h.championWins == null ? "—" : h.championWins+"%"}</span><b>${h.promoted ? "✓" : "—"}</b></div>`).join("");
     button("apply").disabled = s.failed || !s.nodes.some(n=>n.online);
     if (s.failed) message.textContent = l("تعذر حفظ أو تحميل التدريب. راجع سجل السيرفر.","Training storage error. Check server logs.");
 }
