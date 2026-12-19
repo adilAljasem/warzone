@@ -33,7 +33,7 @@ internal sealed class DiplomacyBrain
         var memory = blackboard.Memory;
 
         // 1. Evaluate pending incoming alliance invitations (with realistic thinking pause)
-        HandleIncomingRequests(player, actorId, elapsed, world, blackboard, in personality, memory, dispatcher);
+        HandleIncomingRequests(player, actorId, elapsed, world, cache, blackboard, in personality, memory, dispatcher);
 
         // 2. Check calculated power-aware endgame betrayal (non-team alliances only, Hard + opportunistic archetypes)
         if (difficulty.EnableEndgameBetrayal && player.Team == 0 && personality.BetrayalWillingness >= 0.45)
@@ -46,7 +46,7 @@ internal sealed class DiplomacyBrain
         if (player.Team > 0) return;
         if (world.AllianceCount(actorId) >= personality.MaxAlliances) return;
 
-        TryProposeGeopoliticalAlliance(player, actorId, elapsed, world, blackboard, in personality, memory, dispatcher);
+        TryProposeGeopoliticalAlliance(player, actorId, elapsed, world, cache, blackboard, in personality, memory, dispatcher);
     }
 
     private void HandleIncomingRequests(
@@ -54,6 +54,7 @@ internal sealed class DiplomacyBrain
         Guid actorId,
         double elapsed,
         IWorldReadContext world,
+        WorldIntelCache cache,
         BotBlackboard blackboard,
         in BotPersonalityProfile personality,
         EnemyModelMemory memory,
@@ -73,7 +74,7 @@ internal sealed class DiplomacyBrain
 
         if (pending.Length == 0) return;
 
-        var rankings = world.GetRankings();
+        var rankings = cache.Rankings.Length > 0 ? cache.Rankings : world.GetRankings();
         FindLeaderStats(rankings, out var leaderId, out var leaderScore, out var avgScore);
         var hasRunawayLeader = elapsed >= 120.0 && leaderId != Guid.Empty && leaderScore > Math.Max(400, avgScore * 1.35);
         var ownPos = world.PrimaryVillage(actorId)?.Village.Position;
@@ -147,6 +148,7 @@ internal sealed class DiplomacyBrain
         Guid actorId,
         double elapsed,
         IWorldReadContext world,
+        WorldIntelCache cache,
         BotBlackboard blackboard,
         in BotPersonalityProfile personality,
         EnemyModelMemory memory,
@@ -155,7 +157,7 @@ internal sealed class DiplomacyBrain
         var ownPos = world.PrimaryVillage(actorId)?.Village.Position;
         if (ownPos is null) return;
 
-        var rankings = world.GetRankings();
+        var rankings = cache.Rankings.Length > 0 ? cache.Rankings : world.GetRankings();
         FindLeaderStats(rankings, out var leaderId, out var leaderScore, out var avgScore);
         var hasRunawayLeader = elapsed >= 120.0 && leaderId != Guid.Empty && leaderScore > Math.Max(400, avgScore * 1.35);
 
@@ -229,7 +231,7 @@ internal sealed class DiplomacyBrain
         var castleThreat = castle.Active && castle.Controller is { } holder && holder != actorId && castle.Progress >= 180.0;
         if (!castleThreat && !nearMatchEnd) return;
 
-        var rankings = world.GetRankings();
+        var rankings = cache.Rankings.Length > 0 ? cache.Rankings : world.GetRankings();
         var ownScore = 0L;
         for (var i = 0; i < rankings.Length; i++)
             if (rankings[i].PlayerId == actorId) { ownScore = rankings[i].Score; break; }

@@ -16,23 +16,52 @@ public sealed partial class GameRoom
     private static (Guid First, Guid Second) AlliancePair(Guid first, Guid second) =>
         first.CompareTo(second) < 0 ? (first, second) : (second, first);
 
-    internal AllianceRequest[] PendingRequestsFor(Guid recipientId) =>
-        allianceRequests.Where(r => r.RecipientId == recipientId).ToArray();
+    internal AllianceRequest[] PendingRequestsFor(Guid recipientId)
+    {
+        if (allianceRequests.Count == 0) return [];
+        var count = 0;
+        for (var i = 0; i < allianceRequests.Count; i++)
+            if (allianceRequests[i].RecipientId == recipientId) count++;
+        if (count == 0) return [];
+        var result = new AllianceRequest[count];
+        var idx = 0;
+        for (var i = 0; i < allianceRequests.Count; i++)
+            if (allianceRequests[i].RecipientId == recipientId) result[idx++] = allianceRequests[i];
+        return result;
+    }
 
-    internal int PendingIncomingCount(Guid recipientId) =>
-        allianceRequests.Count(r => r.RecipientId == recipientId);
+    internal int PendingIncomingCount(Guid recipientId)
+    {
+        var count = 0;
+        for (var i = 0; i < allianceRequests.Count; i++)
+            if (allianceRequests[i].RecipientId == recipientId) count++;
+        return count;
+    }
 
     internal bool RecentlyDeclinedAlliance(Guid first, Guid second) =>
         declinedAlliances.TryGetValue(AlliancePair(first, second), out var until) && ElapsedSeconds < until;
 
-    public int AllianceCount(Guid playerId) =>
-        alliances.Keys.Count(pair => pair.First == playerId || pair.Second == playerId);
+    public int AllianceCount(Guid playerId)
+    {
+        var count = 0;
+        foreach (var pair in alliances.Keys)
+            if (pair.First == playerId || pair.Second == playerId) count++;
+        return count;
+    }
 
     public bool IsAllied(Guid first, Guid second) =>
         first == second || alliances.ContainsKey(AlliancePair(first, second));
 
-    public bool HasPendingRequest(Guid first, Guid second) =>
-        allianceRequests.Any(r => (r.SenderId == first && r.RecipientId == second) || (r.SenderId == second && r.RecipientId == first));
+    public bool HasPendingRequest(Guid first, Guid second)
+    {
+        for (var i = 0; i < allianceRequests.Count; i++)
+        {
+            var r = allianceRequests[i];
+            if ((r.SenderId == first && r.RecipientId == second) || (r.SenderId == second && r.RecipientId == first))
+                return true;
+        }
+        return false;
+    }
 
     private void AddChat(Guid? sender, string text, string kind = "Player", string? senderName = null)
     {

@@ -8,7 +8,9 @@ namespace Warzone;
 public sealed record BotTactics(
     double AttackDelay, double AttackInterval, double ReserveShare, double CavalryShare, double SpearShare,
     double MainHall, double Warehouse, double Barracks, double Stable, double SiegeWorkshop,
-    double Smithy, double Hospital, double Wall, double Market)
+    double Smithy, double Hospital, double Wall, double Market,
+    double? SiegePowerMultiplier = null, double? BoomWindowMultiplier = null,
+    double? RetreatBias = null, double? DiplomacyBias = null)
 {
     internal bool CanAttack(double elapsed, double protectionUntil, double lastAttack) =>
         elapsed >= protectionUntil + AttackDelay && elapsed >= lastAttack + AttackInterval;
@@ -33,26 +35,57 @@ public readonly record struct BotWeights(double Economy, double Military, double
 {
     internal BotWeights MutateSkill(int skill, double scale)
     {
-        double Change(double value)
+        int index = ((skill % TrainingEvolution.ParamCount) + TrainingEvolution.ParamCount) % TrainingEvolution.ParamCount;
+        double Change(double value, double step = .08, double min = -.40, double max = .40)
         {
-            double step = Random.Shared.NextDouble() * .08 * scale;
+            double delta = Math.Max(1e-4, Random.Shared.NextDouble() * step * scale);
             int sign = Random.Shared.Next(2) == 0 ? -1 : 1;
-            return Math.Abs(value + sign * step) <= .25 ? value + sign * step : value - sign * step;
+            double candidate = value + sign * delta;
+            if (candidate < min || candidate > max) candidate = value - sign * delta;
+            return Math.Clamp(candidate, min, max);
         }
-        return skill switch
+
+        if (index < 6)
         {
-            0 => this with { Economy = Change(Economy) },
-            1 => this with { Military = Change(Military) },
-            2 => this with { Defense = Change(Defense) },
-            3 => this with { Oasis = Change(Oasis) },
-            4 => this with { Raid = Change(Raid) },
-            _ => this with { Siege = Change(Siege) }
+            return index switch
+            {
+                0 => this with { Economy = Change(Economy) },
+                1 => this with { Military = Change(Military) },
+                2 => this with { Defense = Change(Defense) },
+                3 => this with { Oasis = Change(Oasis) },
+                4 => this with { Raid = Change(Raid) },
+                _ => this with { Siege = Change(Siege) }
+            };
+        }
+
+        var t = Tactics ?? new BotTactics(30, 10, .20, .45, .40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1.0, 1.0, 0.0, 0.0);
+        var updated = index switch
+        {
+            6 => t with { AttackDelay = Change(t.AttackDelay, 30, 0, 180) },
+            7 => t with { AttackInterval = Change(t.AttackInterval, 10, 0, 60) },
+            8 => t with { ReserveShare = Change(t.ReserveShare, .10, 0, .50) },
+            9 => t with { CavalryShare = Change(t.CavalryShare, .15, 0, 1) },
+            10 => t with { SpearShare = Change(t.SpearShare, .15, 0, 1) },
+            11 => t with { MainHall = Change(t.MainHall) },
+            12 => t with { Warehouse = Change(t.Warehouse) },
+            13 => t with { Barracks = Change(t.Barracks) },
+            14 => t with { Stable = Change(t.Stable) },
+            15 => t with { SiegeWorkshop = Change(t.SiegeWorkshop) },
+            16 => t with { Smithy = Change(t.Smithy) },
+            17 => t with { Hospital = Change(t.Hospital) },
+            18 => t with { Wall = Change(t.Wall) },
+            19 => t with { Market = Change(t.Market) },
+            20 => t with { SiegePowerMultiplier = Change(t.SiegePowerMultiplier ?? 1.0, .18, .65, 1.50) },
+            21 => t with { BoomWindowMultiplier = Change(t.BoomWindowMultiplier ?? 1.0, .24, .40, 1.60) },
+            22 => t with { RetreatBias = Change(t.RetreatBias ?? 0.0, .08, -.20, .20) },
+            _ => t with { DiplomacyBias = Change(t.DiplomacyBias ?? 0.0, .10, -.25, .25) }
         };
+        return this with { Tactics = updated };
     }
 
     internal BotWeights Mutate(double scale)
     {
-        double Shift(double value, double step = .08, double min = -.25, double max = .25) =>
+        double Shift(double value, double step = .08, double min = -.40, double max = .40) =>
             Math.Clamp(value + (Random.Shared.NextDouble() * 2 - 1) * step * scale, min, max);
 
         var t = Tactics;
@@ -65,7 +98,11 @@ public readonly record struct BotWeights(double Economy, double Military, double
             MainHall: Shift(t?.MainHall ?? 0), Warehouse: Shift(t?.Warehouse ?? 0),
             Barracks: Shift(t?.Barracks ?? 0), Stable: Shift(t?.Stable ?? 0),
             SiegeWorkshop: Shift(t?.SiegeWorkshop ?? 0), Smithy: Shift(t?.Smithy ?? 0),
-            Hospital: Shift(t?.Hospital ?? 0), Wall: Shift(t?.Wall ?? 0), Market: Shift(t?.Market ?? 0));
+            Hospital: Shift(t?.Hospital ?? 0), Wall: Shift(t?.Wall ?? 0), Market: Shift(t?.Market ?? 0),
+            SiegePowerMultiplier: Shift(t?.SiegePowerMultiplier ?? 1.0, .18, .65, 1.50),
+            BoomWindowMultiplier: Shift(t?.BoomWindowMultiplier ?? 1.0, .24, .40, 1.60),
+            RetreatBias: Shift(t?.RetreatBias ?? 0.0, .08, -.20, .20),
+            DiplomacyBias: Shift(t?.DiplomacyBias ?? 0.0, .10, -.25, .25));
         return new(Shift(Economy), Shift(Military), Shift(Defense), Shift(Oasis), Shift(Raid), Shift(Siege), tactics);
     }
 
@@ -73,7 +110,9 @@ public readonly record struct BotWeights(double Economy, double Military, double
     {
         EconomyBias = p.EconomyBias + Economy, MilitaryBias = p.MilitaryBias + Military,
         DefenseBias = p.DefenseBias + Defense, OasisBias = p.OasisBias + Oasis,
-        RaidBias = p.RaidBias + Raid, SiegeBias = p.SiegeBias + Siege, Tactics = Tactics
+        RaidBias = p.RaidBias + Raid, SiegeBias = p.SiegeBias + Siege,
+        DiplomacyTrust = Math.Clamp(p.DiplomacyTrust + (Tactics?.DiplomacyBias ?? 0), 0.05, 0.95),
+        Tactics = Tactics
     };
 }
 
@@ -102,6 +141,10 @@ public sealed record TrainingScore(int Wins = 0, int Losses = 0, int Draws = 0, 
 {
     public int Games => Wins + Losses + Draws;
 
+    public double EffectiveWins => Wins + 0.5 * Draws;
+
+    public double WinRate => Games == 0 ? 0.5 : EffectiveWins / Games;
+
     public double AverageScoreGap => Games == 0 ? 0 : ScoreDifference / (4d * Games);
 
     internal TrainingScore Add(MatchResult result, HashSet<Guid> challengers)
@@ -115,28 +158,43 @@ public sealed record TrainingScore(int Wins = 0, int Losses = 0, int Draws = 0, 
     }
 }
 
+internal enum StageDecision { Continue, Pass, Reject }
+
 public sealed record TrainingTrial(TribalWeights Weights, TrainingScore Baseline, int Id, TrainingScore? Validation = null,
-    TrainingScore? Confirmation = null, string Method = "legacy", TribeScore[]? Tribes = null)
+    TrainingScore? Confirmation = null, string Method = "legacy", TribeScore[]? Tribes = null,
+    int? FocusTribe = null, int SeedBase = 0)
 {
     internal TrainingScore Current => Confirmation ?? Validation ?? Baseline;
-    internal int Target => Confirmation == null ? TrainingProgress.Sample : TrainingProgress.ConfirmationSample;
+    internal int Stage => Confirmation != null ? 2 : Validation != null ? 1 : 0;
+    internal int Target => Confirmation != null ? TrainingProgress.ConfirmationSample
+        : Validation != null ? TrainingProgress.ValidationSample
+        : TrainingProgress.BaselineSample;
 }
+
 public sealed record GenerationResult(int Generation, int BaselineWins, int? ChampionWins, bool Promoted,
-    int Candidates = 1, int Best = 1, int? ConfirmationWins = null, string Method = "legacy");
+    int Candidates = 1, int Best = 1, int? ConfirmationWins = null, string Method = "legacy",
+    int BaselineGames = 100, int? ValidationGames = null, int? ConfirmationGames = null, int? FocusTribe = null);
 
 public sealed record TrainingProgress
 {
-    public const int Sample = 100;
-    public const int RequiredWins = 60;
-    public const int ConfirmationSample = 300;
-    public const int ConfirmationWins = 180;
+    public const int BaselineSample = 60;
+    public const int BaselineRequiredWins = 33; // 55.0%
+    public const int ValidationSample = 80;
+    public const int ValidationRequiredWins = 43; // 53.75%
+    public const int ConfirmationSample = 200;
+    public const int ConfirmationWins = 112; // 56.0%
+
+    // Aliases retained for compatibility with external references.
+    public const int Sample = BaselineSample;
+    public const int RequiredWins = BaselineRequiredWins;
+
     public int Generation { get; init; } = 1;
     public int ChampionGeneration { get; init; }
     public int? ChampionBaselineWins { get; init; }
     public int Promotions { get; init; }
     public int Completed { get; init; }
     public TribalWeights Champion { get; init; }
-    public TrainingTrial[] Trials { get; init; } = [new(new TribalWeights().Mutate(.35), new(), 1, Method: "refine")];
+    public TrainingTrial[] Trials { get; init; } = [new(new TribalWeights().Mutate(.35), new(), 1, Method: "refine", SeedBase: 1)];
     public GenerationResult[] History { get; init; } = [];
     public DateTimeOffset[] PromotionTimes { get; init; } = [];
 
@@ -146,16 +204,58 @@ public sealed record TrainingProgress
     public TribeScore[]? ChampionTribes { get; init; }
     public TribeScore[]? TribeTotals { get; init; }
     public Dictionary<string, MethodStats> Methods { get; init; } = [];
+    public TribeEsState[]? Es { get; init; }
 
-    internal TrainingProgress AddCandidate() => this with
+    internal static StageDecision EvaluateStage(TrainingScore score, int stage)
     {
-        Generation = Generation + 1,
-        Trials = [.. Trials, TrainingEvolution.Create(this)]
-    };
+        return stage switch
+        {
+            0 => EvaluateSprt(score, BaselineSample, BaselineRequiredWins, 0.55, p0: 0.45, p1: 0.60, minReject: 20, minPass: 28, rejectBound: -2.20, passBound: 2.60),
+            1 => EvaluateSprt(score, ValidationSample, ValidationRequiredWins, 0.5375, p0: 0.46, p1: 0.58, minReject: 24, minPass: 36, rejectBound: -2.20, passBound: 2.60),
+            _ => EvaluateSprt(score, ConfirmationSample, ConfirmationWins, 0.56, p0: 0.49, p1: 0.58, minReject: 48, minPass: 80, rejectBound: -2.60, passBound: 3.40)
+        };
+    }
+
+    internal static StageDecision EvaluateSprt(TrainingScore score, int target, int requiredWins, double requiredRate,
+        double p0, double p1, int minReject, int minPass, double rejectBound, double passBound)
+    {
+        int games = score.Games;
+        double effective = score.EffectiveWins;
+        int horizon = Math.Max(target, games);
+        double needed = horizon == target ? requiredWins : Math.Ceiling(horizon * requiredRate - 1e-9);
+
+        if (games >= target)
+            return effective >= needed ? StageDecision.Pass : StageDecision.Reject;
+
+        // Exact mathematical impossibility or clinch.
+        if (effective + (target - games) < needed) return StageDecision.Reject;
+        if (effective >= needed && games >= minPass) return StageDecision.Pass;
+
+        // Check SPRT on even game counts so paired mirrored-seed matches stay balanced.
+        if (games < minReject || (games & 1) != 0) return StageDecision.Continue;
+
+        double losses = games - effective;
+        double llr = effective * Math.Log(p1 / p0) + losses * Math.Log((1.0 - p1) / (1.0 - p0));
+        if (llr <= rejectBound) return StageDecision.Reject;
+        if (games >= minPass && llr >= passBound) return StageDecision.Pass;
+        return StageDecision.Continue;
+    }
+
+    internal TrainingProgress AddCandidate()
+    {
+        var (trial, es) = TrainingEvolution.CreateWithEs(this);
+        return this with
+        {
+            Generation = Generation + 1,
+            Trials = [.. Trials, trial],
+            Es = es
+        };
+    }
 
     internal TrainingProgress Record(TrainingScore outcome, int id, DateTimeOffset now, long?[]? gaps = null)
     {
         int index = Array.FindIndex(Trials, t => t.Id == id);
+        if (index < 0) return this;
         var trial = Trials[index];
         var current = trial.Current;
         var score = new TrainingScore(current.Wins + outcome.Wins, current.Losses + outcome.Losses,
@@ -166,9 +266,12 @@ public sealed record TrainingProgress
             trial = trial with { Tribes = TribeScore.Add(trial.Tribes, gaps) };
             next = next with { TribeTotals = TribeScore.Add(TribeTotals, gaps) };
         }
-        trial = trial.Confirmation != null ? trial with { Confirmation = score }
-            : trial.Validation != null ? trial with { Validation = score } : trial with { Baseline = score };
-        if (score.Games < trial.Target)
+        int stage = trial.Stage;
+        trial = stage == 2 ? trial with { Confirmation = score }
+            : stage == 1 ? trial with { Validation = score } : trial with { Baseline = score };
+
+        var decision = EvaluateStage(score, stage);
+        if (decision == StageDecision.Continue)
         {
             var trials = (TrainingTrial[])Trials.Clone();
             trials[index] = trial;
@@ -176,29 +279,57 @@ public sealed record TrainingProgress
         }
 
         var others = Trials.Where(t => t.Id != id);
-        if (trial.Validation == null && score.Wins >= RequiredWins)
+        if (stage == 0 && decision == StageDecision.Pass)
             return next with { Trials = [.. others, trial with { Validation = new() }] };
-        if (trial.Validation != null && trial.Confirmation == null && score.Wins >= RequiredWins)
+        if (stage == 1 && decision == StageDecision.Pass)
             return next with { Trials = [.. others, trial with { Confirmation = new() }] };
 
-        bool promote = trial.Confirmation?.Wins >= ConfirmationWins;
-        var result = new GenerationResult(id, trial.Baseline.Wins, trial.Validation?.Wins, promote,
-            ConfirmationWins: trial.Confirmation?.Wins, Method: trial.Method);
+        bool promote = stage == 2 && decision == StageDecision.Pass;
+        int baselinePct = trial.Baseline.Games > 0
+            ? (int)Math.Round(100.0 * trial.Baseline.EffectiveWins / trial.Baseline.Games)
+            : 0;
+        var result = new GenerationResult(
+            id,
+            trial.Baseline.Wins,
+            trial.Validation?.Wins,
+            promote,
+            ConfirmationWins: trial.Confirmation?.Wins,
+            Method: trial.Method,
+            BaselineGames: Math.Max(1, trial.Baseline.Games),
+            ValidationGames: trial.Validation?.Games,
+            ConfirmationGames: trial.Confirmation?.Games,
+            FocusTribe: trial.FocusTribe);
+
         var stats = Methods.GetValueOrDefault(trial.Method) ?? new();
         var methods = new Dictionary<string, MethodStats>(Methods)
         {
             [trial.Method] = new(stats.Finished + 1, stats.Qualified + (trial.Validation == null ? 0 : 1),
                 stats.Promoted + (promote ? 1 : 0))
         };
+
+        // Feed every completed focused trial (even rejected ones) into the per-tribe sep-CMA-ES optimizer.
+        var updatedEs = TrainingEvolution.Observe(next.Es, Champion, trial);
+
+        // Keep top 10 distinct elites ranked by Champion performance first, then Baseline.
+        var elites = Elites
+            .Where(e => e.Weights != trial.Weights)
+            .Append(trial)
+            .OrderByDescending(TrainingEvolution.EliteScore)
+            .ThenByDescending(t => t.Baseline.ScoreDifference)
+            .Take(10)
+            .ToArray();
+
         next = next with
         {
             History = History.Append(result).TakeLast(100).ToArray(),
-            Elites = Elites.Append(trial).OrderByDescending(t => t.Baseline.Wins)
-                .ThenByDescending(t => t.Baseline.ScoreDifference).Take(10).ToArray(),
-            Methods = methods, SincePromotion = promote ? 0 : SincePromotion + 1, Trials = others.ToArray()
+            Elites = elites,
+            Methods = methods,
+            SincePromotion = promote ? 0 : SincePromotion + 1,
+            Trials = others.ToArray(),
+            Es = updatedEs
         };
         if (!promote) return next;
-        return next.ChangeChampion(new(id, trial.Weights, trial.Baseline.Wins, trial.Tribes)) with
+        return next.ChangeChampion(new(id, trial.Weights, baselinePct, trial.Tribes)) with
         {
             Promotions = Promotions + 1,
             PromotionTimes = [.. PromotionTimes.Where(t => t > now.AddDays(-1)), now]
@@ -211,6 +342,7 @@ public sealed record TrainingProgress
             .Append(new(ChampionGeneration, Champion, ChampionBaselineWins, ChampionTribes)).TakeLast(10).ToArray(),
         ChampionGeneration = version.Id, ChampionBaselineWins = version.BaselineWins,
         Champion = version.Weights, ChampionTribes = version.Tribes,
+        Es = TrainingEvolution.SyncEsToChampion(Es, version.Weights, Champion),
         Trials = Trials.Select(t => t.Validation == null ? t :
             t with { Validation = new(), Confirmation = null }).ToArray()
     };
@@ -245,10 +377,13 @@ public sealed record TrainingProgress
             {
                 if (i == finalist) continue;
                 var trial = progress.Trials[i];
-                if (trial.Baseline.Games < Sample) trials.Add(trial with { Id = id });
-                else if (trial.Baseline.Wins >= RequiredWins) trials.Add(trial with { Id = id, Validation = new() });
-                else progress = progress with { History = progress.History
-                    .Append(new GenerationResult(id, trial.Baseline.Wins, null, false)).TakeLast(10).ToArray() };
+                if (trial.Baseline.Games < 100) trials.Add(trial with { Id = id });
+                else if (trial.Baseline.Wins >= 55) trials.Add(trial with { Id = id, Validation = new() });
+                else progress = progress with
+                {
+                    History = progress.History
+                        .Append(new GenerationResult(id, trial.Baseline.Wins, null, false)).TakeLast(10).ToArray()
+                };
                 id++;
             }
             return progress with { Trials = trials.ToArray(), Generation = id - 1 };
@@ -268,7 +403,7 @@ public sealed record TrainingProgress
         return progress with
         {
             Champion = ReadWeights("Champion"), Trials = [new(ReadWeights("Candidate"), baseline,
-                progress.Generation, baseline.Games == Sample ? challenge : null)]
+                progress.Generation, baseline.Games >= 100 ? challenge : null)]
         };
     }
 }
@@ -310,11 +445,15 @@ internal sealed record TrainingMatch(GameRoom Room, HashSet<Guid> Challengers)
         return new(id, new TrainingScore().Add(result, Challengers), gaps);
     }
 
-    internal static TrainingMatch Create(TrainingProgress progress, int id)
+    internal static TrainingMatch Create(TrainingProgress progress, int id, int seed = 0, bool swap = false, int focusTribe = -1)
     {
         var trial = progress.Trials.Single(t => t.Id == id);
         HashSet<Guid> challengers = [];
-        var room = GameRoom.CreateTrainingMatch(challengers);
+        int resolvedFocus = focusTribe >= 0 ? focusTribe : (trial.FocusTribe ?? -1);
+        TribeType? focus = resolvedFocus >= 0 && resolvedFocus < TrainingEvolution.Tribes.Length
+            ? TrainingEvolution.Tribes[resolvedFocus]
+            : null;
+        var room = GameRoom.CreateTrainingMatch(challengers, seed, swap, focus);
         room.Timings = new();
         room.BotOrchestrator.IntelCache.ThreatMap.Timings = room.Timings;
         room.BotOrchestrator.RegisterAgent(new UtilityV2BotAgent(

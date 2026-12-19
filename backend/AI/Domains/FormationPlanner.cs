@@ -56,6 +56,9 @@ internal static class FormationPlanner
         UnitRole.LightCavalry
     ];
 
+    [ThreadStatic]
+    private static Dictionary<string, int>? candidateScratch;
+
     public static PlannedFormation? PlanFormation(
         VillageEconomy home,
         Position destination,
@@ -96,11 +99,13 @@ internal static class FormationPlanner
         if (needGovernor && GetRoleAvailable(home, UnitRole.Governor) <= 0) return null;
 
         var smithyLevel = home.BuildingLevel(BuildingType.Smithy);
+        var scratch = candidateScratch ??= new Dictionary<string, int>(8);
         var currentBudget = budget;
         while (currentBudget >= minFighters)
         {
-            var form = BuildCandidate(home, roleOrder, currentBudget, includeSiege, needGovernor, difficulty, tactics);
-            if (form is not null && FinalizeWithSupply(home, destination, form, purpose, smithyLevel) is { } finalized)
+            scratch.Clear();
+            var built = BuildCandidate(home, roleOrder, currentBudget, includeSiege, needGovernor, difficulty, tactics, scratch);
+            if (built && FinalizeWithSupply(home, destination, scratch, purpose, smithyLevel, copyOnSuccess: true) is { } finalized)
                 return finalized;
 
             if (currentBudget <= minFighters) break;
@@ -253,16 +258,16 @@ internal static class FormationPlanner
         return FinalizeWithSupply(home, destination, form, FormationPurpose.Scout, home.BuildingLevel(BuildingType.Smithy));
     }
 
-    private static Dictionary<string, int>? BuildCandidate(
+    private static bool BuildCandidate(
         VillageEconomy home,
         UnitRole[] roleOrder,
         int fighterBudget,
         bool includeSiege,
         bool includeGovernor,
         BotDifficulty difficulty,
-        BotTactics? tactics)
+        BotTactics? tactics,
+        Dictionary<string, int> form)
     {
-        var form = new Dictionary<string, int>();
         var remaining = fighterBudget;
 
         // Aim for the learned mix first, then fill shortages in the normal role order.
@@ -277,7 +282,9 @@ internal static class FormationPlanner
             int melee = infantry - spears;
             melee -= TakeRoleAcrossTribes(home, form, UnitRole.Swordsman, melee);
             TakeRoleAcrossTribes(home, form, UnitRole.Infantry, melee);
-            remaining -= form.Values.Sum();
+            var taken = 0;
+            foreach (var count in form.Values) taken += count;
+            remaining -= taken;
         }
 
         foreach (var role in roleOrder)
@@ -286,7 +293,7 @@ internal static class FormationPlanner
             remaining -= TakeRoleAcrossTribes(home, form, role, remaining);
         }
 
-        if (form.Count == 0) return null;
+        if (form.Count == 0) return false;
 
         if (includeSiege)
         {
@@ -302,7 +309,7 @@ internal static class FormationPlanner
             TakeRoleAcrossTribes(home, form, UnitRole.Governor, 3);
         }
 
-        return form;
+        return true;
     }
 
     private static int TakeRoleAcrossTribes(VillageEconomy home, Dictionary<string, int> form, UnitRole role, int maxCount)
@@ -328,7 +335,8 @@ internal static class FormationPlanner
         Position destination,
         Dictionary<string, int> formation,
         FormationPurpose purpose,
-        int smithyLevel)
+        int smithyLevel,
+        bool copyOnSuccess = false)
     {
         var availWagons = GetRoleAvailable(home, UnitRole.Wagon);
 
@@ -387,7 +395,8 @@ internal static class FormationPlanner
             return null;
 
         var profile = CombatEstimator.FromUnitCounts(formation, smithyLevel);
-        return new PlannedFormation(formation, profile, requiredWheat, tripSeconds);
+        var resultUnits = copyOnSuccess ? new Dictionary<string, int>(formation) : formation;
+        return new PlannedFormation(resultUnits, profile, requiredWheat, tripSeconds);
     }
 
     private static void ComputeLogistics(
@@ -420,8 +429,18 @@ internal static class FormationPlanner
     private static int CountAvailableForRoles(VillageEconomy home, UnitRole[] roles)
     {
         var sum = 0;
-        for (var i = 0; i < roles.Length; i++)
-            sum += GetRoleAvailable(home, roles[i]);
+        foreach (var kv in home.RawGarrison)
+        {
+            if (kv.Value <= 0 || !GameCatalog.Units.TryGetValue(kv.Key, out var def)) continue;
+            for (var i = 0; i < roles.Length; i++)
+            {
+                if (def.Role == roles[i])
+                {
+                    sum += kv.Value;
+                    break;
+                }
+            }
+        }
         return sum;
     }
 

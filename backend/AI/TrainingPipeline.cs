@@ -9,6 +9,9 @@ internal sealed class TrainingPipeline(ILogger logger) : IDisposable
     {
         internal readonly Guid Id = job.Id;
         internal readonly int Trial = job.Trial;
+        internal readonly int Seed = job.Seed;
+        internal readonly bool Swap = job.Swap;
+        internal readonly int FocusTribe = job.FocusTribe;
         internal TrainingProgress? Start = progress;
         internal TrainingMatch? Match;
         internal FinishedGame? Result;
@@ -143,7 +146,7 @@ internal sealed class TrainingPipeline(ILogger logger) : IDisposable
                     batch = gpu is { Failed: false };
                 }
 
-                var match = slot.Match ??= TrainingMatch.Create(slot.Start!, slot.Trial);
+                var match = slot.Match ??= TrainingMatch.Create(slot.Start!, slot.Trial, slot.Seed, slot.Swap, slot.FocusTribe);
                 slot.Start = null;
                 var room = match.Room;
                 double before = room.ElapsedSeconds;

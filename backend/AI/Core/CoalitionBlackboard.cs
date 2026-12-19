@@ -120,7 +120,7 @@ internal sealed class CoalitionBlackboard
         if (playerIdsBuffer.Count < 2) return;
 
         scoreByPlayer.Clear();
-        var rankings = world.GetRankings();
+        var rankings = cache.Rankings.Length > 0 ? cache.Rankings : world.GetRankings();
         for (var i = 0; i < rankings.Length; i++)
             scoreByPlayer[rankings[i].PlayerId] = rankings[i].Score;
 

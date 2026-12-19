@@ -223,6 +223,8 @@ internal sealed class StrategicDirector
             BotArchetype.Opportunist => 270.0,
             _ => 0.0 // Raider & Conqueror exit Boom as soon as protection shield drops
         };
+        if (persProfile.Tactics?.BoomWindowMultiplier is double boomMult)
+            boomWindow *= Math.Clamp(boomMult, 0.40, 1.60);
         if (shieldActive || (elapsed < boomWindow && mainHallLevel < 5))
         {
             var techGoal = mainHallLevel < 5 ? BuildingType.MainHall
@@ -269,7 +271,8 @@ internal sealed class StrategicDirector
             BotArchetype.Fortress => 1.32,
             _ => 1.05
         };
-        var siegeThreshold = baseForceThreshold * archetypeSiegeMult;
+        var siegeMult = persProfile.Tactics?.SiegePowerMultiplier is double sm ? Math.Clamp(sm, 0.65, 1.50) : 1.0;
+        var siegeThreshold = baseForceThreshold * archetypeSiegeMult * siegeMult;
         if ((hasSiegeReady && totalOwnPower >= siegeThreshold)
             || (archetype == BotArchetype.Conqueror && totalOwnPower >= baseForceThreshold * 1.10 && mainHallLevel >= 5)
             || (personality == BotPersonality.Aggressive && totalOwnPower >= baseForceThreshold * 1.25 && mainHallLevel >= 5))

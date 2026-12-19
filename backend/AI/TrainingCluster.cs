@@ -15,7 +15,7 @@ public sealed record TrainingNode(TrainingSettings Settings, WorkerMetrics Metri
 public sealed record TrainingStatus(TrainingProgress Progress, TrainingNode[] Nodes, bool Failed, int[] ActiveTrials, int PromotionsToday);
 internal sealed record FinishedGame(Guid Id, TrainingScore Score, long?[]? TribeGaps = null);
 internal sealed record WorkerReport(string Name, Guid Instance, string Version, WorkerMetrics Metrics, FinishedGame[] Results);
-internal readonly record struct TrainingJob(Guid Id, int Trial, bool Validation);
+internal readonly record struct TrainingJob(Guid Id, int Trial, bool Validation, int Seed = 0, bool Swap = false, int FocusTribe = -1);
 internal sealed record WorkPlan(TrainingSettings Settings, TrainingJob[] Games, TrainingProgress? Progress, bool Busy);
 
 internal sealed class BotTraining(TimeProvider time)
@@ -113,6 +113,7 @@ internal sealed class BotTraining(TimeProvider time)
     }
 
     private readonly Dictionary<string, Node> nodes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<(int Trial, int Stage), int> nextPair = [];
     private readonly object gate = new();
     private string? path;
     private bool failed;
@@ -199,20 +200,36 @@ internal sealed class BotTraining(TimeProvider time)
         int slots = workers.Sum(n => Math.Max(0, n.Target - n.Games.Count));
         if (slots == 0) return;
         var reserved = workers.SelectMany(n => n.Games).GroupBy(g => g.Trial).ToDictionary(g => g.Key, g => g.Count());
+        if (nextPair.Count > 128)
+        {
+            var activeIds = Progress.Trials.Select(t => t.Id).ToHashSet();
+            foreach (var key in nextPair.Keys.Where(k => !activeIds.Contains(k.Trial)).ToArray())
+                nextPair.Remove(key);
+        }
         int cursor = 0;
         void Assign(TrainingTrial trial)
         {
-            int available = trial.Target - trial.Current.Games
-                - reserved.GetValueOrDefault(trial.Id);
+            int available = Math.Max(0, trial.Target - trial.Current.Games - reserved.GetValueOrDefault(trial.Id));
+            int stage = trial.Stage;
+            int seedBase = trial.SeedBase != 0 ? trial.SeedBase : trial.Id;
+            int focus = trial.FocusTribe ?? -1;
+            var key = (trial.Id, stage);
+            int seq = nextPair.GetValueOrDefault(key);
             while (slots > 0 && available > 0)
             {
                 var node = workers[cursor];
                 cursor = (cursor + 1) % workers.Length;
                 if (node.Games.Count >= node.Target) continue;
-                node.Games.Add(new(Guid.NewGuid(), trial.Id, trial.Validation != null));
+                int pairIndex = seq / 2;
+                bool swap = (seq & 1) == 1;
+                int seed = HashCode.Combine(seedBase, stage, pairIndex);
+                if (seed == 0) seed = 1;
+                seq++;
+                node.Games.Add(new(Guid.NewGuid(), trial.Id, trial.Validation != null, seed, swap, focus));
                 slots--;
                 available--;
             }
+            nextPair[key] = seq;
         }
 
         // Fill validations in qualification order, then finish partial baselines before mutating again.
@@ -283,9 +300,22 @@ internal sealed class BotTraining(TimeProvider time)
                 int trial = node.Games[slot].Trial;
                 node.Games.RemoveAt(slot);
                 int champion = next.ChampionGeneration;
+                int beforeStage = next.Trials.FirstOrDefault(t => t.Id == trial)?.Stage ?? -1;
                 next = next.Record(score, trial, node.Seen, result.TribeGaps);
                 if (next.ChampionGeneration != champion)
+                {
                     foreach (var worker in nodes.Values) worker.Games.RemoveAll(g => g.Validation);
+                    foreach (var key in nextPair.Keys.Where(k => k.Stage > 0).ToArray()) nextPair.Remove(key);
+                }
+                else
+                {
+                    var afterTrial = next.Trials.FirstOrDefault(t => t.Id == trial);
+                    if (afterTrial == null || afterTrial.Stage != beforeStage)
+                    {
+                        foreach (var worker in nodes.Values) worker.Games.RemoveAll(g => g.Trial == trial);
+                        nextPair.Remove((trial, beforeStage));
+                    }
+                }
                 node.Completed++;
             }
             if (next != Progress)
@@ -312,7 +342,7 @@ internal sealed class BotTraining(TimeProvider time)
             var plan = Progress with
             {
                 Trials = Progress.Trials.Where(t => ids.Contains(t.Id)).ToArray(),
-                Previous = [], Elites = [], History = [], PromotionTimes = [], Methods = []
+                Previous = [], Elites = [], History = [], PromotionTimes = [], Methods = [], Es = null
             };
             return new(node.Settings, [.. node.Games], plan, busy);
         }

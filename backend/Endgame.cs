@@ -369,14 +369,37 @@ public sealed partial class LogisticsWorld
                 Note(player, now, player == owner ? "You held Crown Keep for 5 continuous minutes and won the match!" : "Crown Keep was held for 5 continuous minutes. The match is over!");
         }
     }
-    public RankSnapshot[] Rankings() => statistics.Select(entry =>
+    public RankSnapshot[] Rankings()
     {
-        var owned = villages.Values.Where(x => !x.Ruined && x.Village.OwnerId == entry.Key).ToArray();
-        var stats = entry.Value;
-        var score = (long)Math.Floor(stats.CastleSeconds * 10) + owned.Sum(x => x.Village.Level * 30L + x.Resources.Total / 200)
-            + stats.Kills * 5L + owned.Sum(x => x.Garrison().Sum(t => t.Count)) / 10;
-        return new RankSnapshot(entry.Key, score, Math.Floor(stats.CastleSeconds), owned.Length, stats.Kills, stats.Dead, stats.Wounded, stats.Fled, owned.Length == 0);
-    }).OrderBy(x => x.Eliminated).ThenByDescending(x => x.Score).ThenBy(x => x.PlayerId).ToArray();
+        var result = new RankSnapshot[statistics.Count];
+        var index = 0;
+        foreach (var entry in statistics)
+        {
+            var playerId = entry.Key;
+            var stats = entry.Value;
+            var ownedCount = 0;
+            var levelAndResScore = 0L;
+            var garrisonTotal = 0L;
+            foreach (var v in villages.Values)
+            {
+                if (v.Ruined || v.Village.OwnerId != playerId) continue;
+                ownedCount++;
+                levelAndResScore += v.Village.Level * 30L + v.Resources.Total / 200;
+                foreach (var count in v.RawGarrison.Values)
+                    if (count > 0) garrisonTotal += count;
+            }
+            var score = (long)Math.Floor(stats.CastleSeconds * 10) + levelAndResScore + stats.Kills * 5L + garrisonTotal / 10;
+            result[index++] = new RankSnapshot(playerId, score, Math.Floor(stats.CastleSeconds), ownedCount, stats.Kills, stats.Dead, stats.Wounded, stats.Fled, ownedCount == 0);
+        }
+        Array.Sort(result, static (a, b) =>
+        {
+            var elim = a.Eliminated.CompareTo(b.Eliminated);
+            if (elim != 0) return elim;
+            var sc = b.Score.CompareTo(a.Score);
+            return sc != 0 ? sc : a.PlayerId.CompareTo(b.PlayerId);
+        });
+        return result;
+    }
     public bool Dominated => statistics.Keys.Count(x => Primary(x) is not null) <= 1;
     public MatchResult Result(string reason)
     {

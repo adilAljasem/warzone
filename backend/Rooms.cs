@@ -35,7 +35,7 @@ public interface IGameCommands
     CommandResult Execute(Guid actorId, GameCommand command);
 }
 
-internal sealed class RoomPlayer(Guid id, string name, TribeType tribe, string flagColor, BotPersonality? personality = null, BotDifficulty? difficulty = null)
+internal sealed class RoomPlayer(Guid id, string name, TribeType tribe, string flagColor, BotPersonality? personality = null, BotDifficulty? difficulty = null, int? spawnTieBreaker = null)
 {
     public Guid Id { get; } = id;
     public string Name { get; } = name;
@@ -43,7 +43,7 @@ internal sealed class RoomPlayer(Guid id, string name, TribeType tribe, string f
     public bool RandomTribe { get; set; }
     public int Team { get; set; } = 0;
     public int? SpawnSlot { get; set; }
-    public int SpawnTieBreaker { get; } = Random.Shared.Next();
+    public int SpawnTieBreaker { get; } = spawnTieBreaker ?? Random.Shared.Next();
     public string FlagColor { get; set; } = flagColor;
     public BotPersonality? Personality { get; set; } = personality;
     public BotDifficulty? Difficulty { get; set; } = difficulty;
@@ -67,16 +67,17 @@ public sealed partial class GameRoom : IGameCommands
     private static readonly string[] FlagPalette = ["#e11d48", "#2563eb", "#facc15", "#9333ea", "#06b6d4", "#f97316", "#f8fafc", "#18181b", "#ec4899", "#10b981", "#78350f", "#84cc16", "#1e3a8a", "#0f766e", "#f43f5e", "#d97706"];
     private readonly Dictionary<Guid, RoomPlayer> players = [];
     private readonly Dictionary<Guid, string> spectators = [];
-    private readonly int slotRotation = Random.Shared.Next(1024);
+    private int slotRotation = Random.Shared.Next(1024);
     private readonly BotOrchestrator botOrchestrator = new();
     private LogisticsWorld? world;
     private IWorldReadContext? worldReadContext;
-    private string NextFlagColor()
+    private string NextFlagColor(Random? rng = null)
     {
+        var random = rng ?? Random.Shared;
         var unused = FlagPalette.Where(color => players.Values.All(player => player.FlagColor != color)).ToArray();
         return unused.Length > 0
-            ? unused[Random.Shared.Next(unused.Length)]
-            : FlagPalette[Random.Shared.Next(FlagPalette.Length)];
+            ? unused[random.Next(unused.Length)]
+            : FlagPalette[random.Next(FlagPalette.Length)];
     }
     public string Id { get; } = Guid.NewGuid().ToString("N")[..10].ToUpperInvariant();
     public string Name { get; }
@@ -131,7 +132,7 @@ public sealed partial class GameRoom : IGameCommands
         Start(hostId, _ => true);
     }
 
-    private GameRoom(string name, RoomSettings settings, DateTimeOffset now, double speedMultiplier, bool isAmbient = false, bool maskBots = false, HashSet<string>? reservedNames = null, HashSet<Guid>? challengers = null)
+    private GameRoom(string name, RoomSettings settings, DateTimeOffset now, double speedMultiplier, bool isAmbient = false, bool maskBots = false, HashSet<string>? reservedNames = null, HashSet<Guid>? challengers = null, int trainingSeed = 0, bool trainingSwap = false, TribeType? focusTribe = null)
     {
         settings.Validate(allowBotOnly: true);
         if (settings.BotCount < 2) throw new GameRuleException("settings", "Bot-only rooms require at least 2 bots.");
@@ -143,9 +144,11 @@ public sealed partial class GameRoom : IGameCommands
         IsAmbient = isAmbient;
         MaskBots = maskBots;
         SpeedMultiplier = ClampSpeed(speedMultiplier);
-        SyncBots(reservedNames);
-        if (challengers != null) AssignTrainingPairs(challengers);
-        StartInternal();
+        var rng = trainingSeed != 0 ? new Random(trainingSeed) : null;
+        if (rng != null) slotRotation = rng.Next(1024);
+        SyncBots(reservedNames, rng);
+        if (challengers != null) AssignTrainingPairs(challengers, rng, trainingSwap, focusTribe);
+        StartInternal(rng);
     }
 
     private GameRoom(string name, IReadOnlyList<(Guid Id, string Name, TribeType? Tribe)> humans, RoomSettings settings, DateTimeOffset now, HashSet<string>? reservedNames = null)
@@ -166,25 +169,39 @@ public sealed partial class GameRoom : IGameCommands
         StartInternal();
     }
 
-    internal static GameRoom CreateTrainingMatch(HashSet<Guid> challengers) =>
+    internal static GameRoom CreateTrainingMatch(HashSet<Guid> challengers, int seed = 0, bool swap = false, TribeType? focusTribe = null) =>
         new("Training", new RoomSettings(DurationMinutes: 30, BotCount: 8, ShieldMinutes: 0, CastleUnlockMinutes: 20),
-            DateTimeOffset.UtcNow, 1, challengers: challengers);
+            DateTimeOffset.UtcNow, 1, challengers: challengers, trainingSeed: seed, trainingSwap: swap, focusTribe: focusTribe);
 
-    private void AssignTrainingPairs(HashSet<Guid> challengers)
+    private void AssignTrainingPairs(HashSet<Guid> challengers, Random? rng = null, bool swap = false, TribeType? focusTribe = null)
     {
-        // Draw four tribes per match. Mirror tribe and personality, randomize sides and slots.
-        var tribes = Enum.GetValues<TribeType>();
+        // Draw four tribe pairs per match. When focusTribe is set, dedicate two mirrored pairs to that tribe
+        // alongside two random other tribes so single-tribe training gets 2x signal in a realistic multi-tribe game.
+        var random = rng ?? Random.Shared;
+        var allTribes = Enum.GetValues<TribeType>();
+        TribeType[] pairTribes;
+        if (focusTribe is { } focus)
+        {
+            var others = allTribes.Where(t => t != focus).ToArray();
+            random.Shuffle(others);
+            pairTribes = [focus, focus, others[0], others[1]];
+            random.Shuffle(pairTribes);
+        }
+        else
+        {
+            random.Shuffle(allTribes);
+            pairTribes = allTribes;
+        }
         var bots = players.Values.ToArray();
-        Random.Shared.Shuffle(tribes);
-        Random.Shared.Shuffle(bots);
+        random.Shuffle(bots);
         for (int i = 0; i < bots.Length; i += 2)
         {
             var a = bots[i];
             var b = bots[i + 1];
             a.RandomTribe = b.RandomTribe = false;
-            a.Tribe = b.Tribe = tribes[i / 2];
+            a.Tribe = b.Tribe = pairTribes[i / 2];
             b.Personality = a.Personality;
-            challengers.Add(a.Id);
+            challengers.Add(swap ? b.Id : a.Id);
         }
     }
 
@@ -214,7 +231,7 @@ public sealed partial class GameRoom : IGameCommands
             : allTribes[Random.Shared.Next(allTribes.Length)];
     }
 
-    private void SyncBots(HashSet<string>? reservedNames = null)
+    private void SyncBots(HashSet<string>? reservedNames = null, Random? rng = null)
     {
         var currentBots = players.Values.Where(x => x.IsBot).ToList();
         if (currentBots.Count < Settings.BotCount)
@@ -225,10 +242,17 @@ public sealed partial class GameRoom : IGameCommands
             foreach (var existing in players.Values) usedNames.Add(existing.Name);
 
             var toAdd = Settings.BotCount - currentBots.Count;
+            Span<byte> idBytes = stackalloc byte[16];
             for (var i = 0; i < toAdd; i++)
             {
                 var botIndex = currentBots.Count + i + 1;
-                var id = Guid.NewGuid();
+                Guid id;
+                if (rng != null)
+                {
+                    rng.NextBytes(idBytes);
+                    id = new Guid(idBytes);
+                }
+                else id = Guid.NewGuid();
                 string botName;
                 if (MaskBots)
                 {
@@ -243,7 +267,7 @@ public sealed partial class GameRoom : IGameCommands
                     botName = $"Bot {n}";
                 }
                 var personality = (BotPersonality)((botIndex - 1) % 3);
-                var bot = new RoomPlayer(id, botName, (TribeType)((botIndex - 1) % 5), NextFlagColor(), personality)
+                var bot = new RoomPlayer(id, botName, (TribeType)((botIndex - 1) % 5), NextFlagColor(rng), personality, spawnTieBreaker: rng?.Next())
                 {
                     Ready = true,
                     RandomTribe = true,
@@ -258,10 +282,10 @@ public sealed partial class GameRoom : IGameCommands
             foreach (var bot in currentBots.TakeLast(toRemove))
                 players.Remove(bot.Id);
         }
-        AssignBotDifficulties();
+        AssignBotDifficulties(rng);
     }
 
-    private void AssignBotDifficulties()
+    private void AssignBotDifficulties(Random? rng = null)
     {
         var bots = players.Values.Where(x => x.IsBot).ToList();
         if (bots.Count == 0) return;
@@ -278,7 +302,7 @@ public sealed partial class GameRoom : IGameCommands
         var pool = new BotDifficulty[bots.Count];
         for (var i = 0; i < bots.Count; i++)
             pool[i] = pattern[i % pattern.Length];
-        Random.Shared.Shuffle(pool);
+        (rng ?? Random.Shared).Shuffle(pool);
         for (var i = 0; i < bots.Count; i++)
             bots[i].Difficulty = pool[i];
     }
@@ -663,8 +687,9 @@ public sealed partial class GameRoom : IGameCommands
         
     }
 
-    private void StartInternal()
+    private void StartInternal(Random? rng = null)
     {
+        var random = rng ?? Random.Shared;
         foreach (var bot in players.Values.Where(x => x.IsBot && x.RandomTribe))
         {
             bot.Tribe = GetAvailableTribe();
@@ -680,11 +705,11 @@ public sealed partial class GameRoom : IGameCommands
         {
             player.Economy = new(player.Id, player.Tribe, SlotPosition(lobbySlots[player.Id], ringSize));
             if (IsQuickMatch) player.Economy.EnableQuickStart();
-            player.NextSocialAction = 20 + Random.Shared.NextDouble() * 90;
+            player.NextSocialAction = 20 + random.NextDouble() * 90;
         }
         botOrchestrator.InitializeSchedule(orderedPlayers, Settings.BotDifficulty);
 
-        world = new(orderedPlayers.Select(x => x.Economy!), Random.Shared.Next(), Settings.CastleUnlockMinutes * 60, IsQuickMatch);
+        world = new(orderedPlayers.Select(x => x.Economy!), random.Next(), Settings.CastleUnlockMinutes * 60, IsQuickMatch);
         worldReadContext = new RoomWorldReadContext(this, world);
         world.ConfigureWorldEvents(
             id => players.TryGetValue(id, out var p) ? p.Name : "Commander",

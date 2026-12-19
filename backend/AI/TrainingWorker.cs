@@ -8,7 +8,7 @@ internal sealed class TrainingWorker(ILogger<TrainingWorker> logger, IConfigurat
     : BackgroundService
 {
     // Bump when the simulation, balance data or worker protocol changes.
-    internal const string DesktopVersion = "desktop-4";
+    internal const string DesktopVersion = "desktop-5";
     internal static readonly string Version = Environment.GetEnvironmentVariable("APP_VERSION") ??
         typeof(TrainingWorker).Assembly.ManifestModule.ModuleVersionId.ToString();
     internal static string? Token(IConfiguration config) => config["TRAINING_TOKEN_FILE"] is { } file

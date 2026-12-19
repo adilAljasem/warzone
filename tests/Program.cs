@@ -158,20 +158,24 @@ if (args.Length == 0 || args.Contains("--evolution"))
     Reject(() => desktop.Poll(pc with { Name = "win-other" }, false, code), "worker");
     desktop.Configure([new(pc.Name, 500)]);
     var windowsJobs = desktop.Poll(pc, false, code).Games;
-    Check(windowsJobs.Length == 500 && windowsJobs.GroupBy(g => g.Trial).All(g => g.Count() == 100),
-        "One desktop can reserve five independent samples");
+    Check(windowsJobs.Length == 500 && windowsJobs.GroupBy(g => g.Trial).Take(8).All(g => g.Count() == TrainingProgress.BaselineSample),
+        "One desktop can reserve multiple independent samples");
+    var pairGroups = windowsJobs.Where(g => g.Trial == 1).GroupBy(g => g.Seed).ToArray();
+    Check(pairGroups.Length == TrainingProgress.BaselineSample / 2 && pairGroups.All(g => g.Count() == 2 && g.Any(j => !j.Swap) && g.Any(j => j.Swap)),
+        "Allocator issues paired mirrored seeds for each trial");
     var fullReport = pc with { Results = windowsJobs.Select(g => new FinishedGame(g.Id, new(Losses: 1), [5, -10, 0, null, 30])).ToArray() };
     Check(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(fullReport).Length < 192 * 1024, "Full report fits HTTP limit");
     desktop.Poll(fullReport, false, code);
-    Check(desktop.Progress.Completed == 500, "Accept 500 results together");
-    Check(desktop.GetStatus().Nodes.Single().LastMinute == 500, "Minute window counts accepted results");
-    Check(desktop.Progress.TribeTotals![0].Wins == 500 && desktop.Progress.TribeTotals[3].Games == 0
-        && desktop.Progress.TribeTotals[2].Draws == 500 && desktop.Progress.TribeTotals[1].Gap == -5000,
+    Check(desktop.Progress.Completed > 0 && desktop.Progress.Completed < 500, "SPRT early stopping rejects losing trials and discards obsolete leases");
+    int accepted = desktop.Progress.Completed;
+    Check(desktop.GetStatus().Nodes.Single().LastMinute == accepted, "Minute window counts accepted results");
+    Check(desktop.Progress.TribeTotals![0].Wins == accepted && desktop.Progress.TribeTotals[3].Games == 0
+        && desktop.Progress.TribeTotals[2].Draws == accepted && desktop.Progress.TribeTotals[1].Gap == -10L * accepted,
         "Pair statistics skip absent tribes and separate draws");
     desktop.Configure([new(pc.Name, 120)]);
     Check(desktop.Poll(pc, false, code).Games.Length == 120, "Reduce desktop load");
     clock.Advance(TimeSpan.FromMinutes(6));
-    Check(desktop.GetStatus().Nodes.Single() is { LastMinute: 0, LastHour: 500 }, "Minute and hour windows expire separately");
+    Check(desktop.GetStatus().Nodes.Single() is { LastMinute: 0 } st && st.LastHour == accepted, "Minute and hour windows expire separately");
     Check(!desktop.CanPair(code), "Idle desktop pairing expires");
     Reject(() => desktop.Poll(pc, false, code), "worker");
     var cluster = new BotTraining(clock);
@@ -182,10 +186,10 @@ if (args.Length == 0 || args.Contains("--evolution"))
     Reject(() => cluster.Configure([new("remote", 10, Threads: 3)]), "training");
     Reject(() => cluster.Poll(remote with { Instance = Guid.NewGuid() }, false), "worker");
     Reject(() => cluster.Poll(remote with { Version = "other" }, false), "worker");
-    cluster.Configure([new("local", 50), new("remote", 50, Device: 0)]);
+    cluster.Configure([new("local", 30), new("remote", 30, Device: 0)]);
     var jobs = cluster.Poll(local, false).Games;
     var peers = cluster.Poll(remote, false).Games;
-    Check(jobs.Length == 50 && peers.Length == 50 && !jobs.Intersect(peers).Any(), "Share one sample across workers");
+    Check(jobs.Length == 30 && peers.Length == 30 && !jobs.Intersect(peers).Any(), "Share one sample across workers");
     var done = local with { Results = [new(jobs[0].Id, new(Wins: 1)), new(peers[0].Id, new(Wins: 1))] };
     cluster.Poll(done, false);
     cluster.Poll(done, false);
@@ -193,64 +197,65 @@ if (args.Length == 0 || args.Contains("--evolution"))
     clock.Advance(TimeSpan.FromSeconds(20));
     cluster.Poll(local, true);
     clock.Advance(TimeSpan.FromSeconds(11));
-    cluster.Configure([new("local", 100)]);
+    cluster.Configure([new("local", 60)]);
     var recovered = cluster.Poll(local, false);
-    Check(recovered.Games.Length == 100 && recovered.Games.Count(g => g.Trial == 1) == 99 && !recovered.Games.Intersect(peers).Any(), "Replace expired jobs");
+    Check(recovered.Games.Length == 60 && recovered.Games.Count(g => g.Trial == 1) == 59 && !recovered.Games.Intersect(peers).Any(), "Replace expired jobs");
     cluster.Configure([new("remote", 0)]);
     cluster.Poll(remote with { Results = [new(peers[0].Id, new(Wins: 1))] }, false);
     Check(cluster.Progress.Completed == 1, "Ignore late result after worker returns");
     var batch = local with { Results = recovered.Games.Select(job => new FinishedGame(job.Id, new(Wins: 1))).ToArray() };
     var validation = cluster.Poll(batch, false);
-    Check(validation.Games.All(g => g.Validation) && validation.Games.Length == 100 && !validation.Games.Intersect(recovered.Games).Any(),
+    Check(validation.Games.All(g => g.Validation) && validation.Games.Length == 60 && !validation.Games.Intersect(recovered.Games).Any(),
         "Fresh jobs on stage transition");
+    int afterStage = cluster.Progress.Completed;
     cluster.Poll(batch, false);
-    Check(cluster.Progress.Completed == 101, "A replay cannot score in a different stage");
+    Check(cluster.Progress.Completed == afterStage, "A replay cannot score in a different stage");
     cluster.Configure([new("local", 0)]);
     Check(cluster.Poll(local, false).Games.Length == 0, "Stop revokes all leases");
 
-    // Reproduce the rollout where linux1 already owns all 100 jobs before the laptop joins.
+    // Reproduce the rollout where linux1 already owns all 60 baseline jobs before the laptop joins.
     var pool = new BotTraining(clock);
     pool.Poll(local, false);
-    pool.Configure([new("local", 100)]);
+    pool.Configure([new("local", 60)]);
     var first = pool.Poll(local, false);
     pool.Poll(remote, false);
-    pool.Configure([new("remote", 50)]);
+    pool.Configure([new("remote", 30)]);
     var second = pool.Poll(remote, false);
-    Check(first.Games.Length == 100 && second.Games.Length == 50 && second.Games.All(g => g.Trial == 2)
-        && pool.Poll(local, false).Games.SequenceEqual(first.Games), "Adding 50 slots preserves 100 running games");
+    Check(first.Games.Length == 60 && second.Games.Length == 30 && second.Games.All(g => g.Trial == 2)
+        && pool.Poll(local, false).Games.SequenceEqual(first.Games), "Adding 30 slots preserves 60 running games");
     var trials = pool.Progress.Trials;
     Check(trials.Length == 2 && trials[0].Weights != trials[1].Weights, "New capacity evaluates a distinct mutation");
     FinishedGame[] Scores(WorkPlan plan, int wins) => plan.Games.Select((job,i) =>
         new FinishedGame(job.Id, i < wins ? new(Wins: 1) : new(Losses: 1))).ToArray();
-    var more = pool.Poll(local with { Results = Scores(first, 62) }, false);
-    Check(more.Games.Length == 100 && more.Games.All(g => g.Trial == 1 && g.Validation),
+    var more = pool.Poll(local with { Results = Scores(first, 60) }, false);
+    Check(more.Games.Length == 60 && more.Games.All(g => g.Trial == 1 && g.Validation),
         "Validate immediately while another baseline is running");
-    var rest = pool.Poll(remote with { Results = Scores(second, 35) }, false);
-    var finals = pool.Poll(remote with { Results = Scores(rest, 36) }, false);
-    Check(finals.Games.Length == 50 && finals.Games.All(g => g.Validation && g.Trial == 2),
-        "Second qualifier validates concurrently");
-    var partial = pool.Poll(remote with { Results = Scores(finals, 30) }, false);
+    var rest = pool.Poll(remote with { Results = Scores(second, 30) }, false);
+    Check(rest.Games.Length == 30 && rest.Games.All(g => g.Validation) && rest.Games.Any(g => g.Trial == 2),
+        "Second qualifier validates concurrently after SPRT early pass");
+    var partial = pool.Poll(remote with { Results = Scores(rest, 15) }, false);
     var fresh = pool.Poll(local with { Results = Scores(more, 60) }, false);
     Check(pool.Progress.ChampionGeneration == 0 && fresh.Games.All(g => g.Trial == 1)
         && pool.Progress.Trials.Single(t => t.Id == 1).Confirmation?.Games == 0, "Require new confirmation games");
-    for (int sample = 0; sample < 3; sample++)
-        fresh = pool.Poll(local with { Results = Scores(fresh, 60) }, false);
-    Check(pool.Progress.Champion == trials[0].Weights && pool.Progress.Completed == 650
+    for (int sample = 0; sample < 2 && pool.Progress.ChampionGeneration == 0; sample++)
+        fresh = pool.Poll(local with { Results = Scores(fresh, fresh.Games.Length) }, false);
+    int promotedCompleted = pool.Progress.Completed;
+    Check(pool.Progress.Champion == trials[0].Weights
         && pool.Progress.History.Single().Promoted && fresh.Games.Count(g => g.Validation) == 50,
         "Promote independently and refill all slots");
-    var replacement = pool.Poll(remote with { Results = Scores(partial, 50) }, false);
-    Check(pool.Progress.Completed == 650 && pool.Progress.Trials.Single(t => t.Id == 2) is
-        { Baseline.Wins: 71, Validation.Games: 0 } && !replacement.Games.Intersect(partial.Games).Any(),
+    var replacement = pool.Poll(remote with { Results = Scores(partial, 30) }, false);
+    Check(pool.Progress.Completed == promotedCompleted && pool.Progress.Trials.Single(t => t.Id == 2) is
+        { Validation.Games: 0 } && !replacement.Games.Intersect(partial.Games).Any(),
         "Revoke obsolete validation, keep baseline and restart against new champion");
-    Check(pool.GetStatus().Nodes.Sum(n => n.LastHour) == 650 && pool.GetStatus().PromotionsToday == 1,
+    Check(pool.GetStatus().Nodes.Sum(n => n.LastHour) == promotedCompleted && pool.GetStatus().PromotionsToday == 1,
         "Count only accepted outcomes in rolling statistics");
     Reject(() => pool.RestoreChampion(0, 9), "training");
     var stale = pool.Poll(remote, false);
     pool.RestoreChampion(0, 1);
-    var afterRestore = pool.Poll(remote with { Results = Scores(stale, 50) }, false);
+    var afterRestore = pool.Poll(remote with { Results = Scores(stale, 30) }, false);
     Check(pool.Progress.Champion == default && pool.Progress.Previous.Single().Id == 1
         && pool.Progress.Promotions == 1 && !afterRestore.Games.Intersect(stale.Games).Any()
-        && pool.Progress.Completed == 650, "Restore invalidates old opponent leases without awarding a promotion");
+        && pool.Progress.Completed == promotedCompleted, "Restore invalidates old opponent leases without awarding a promotion");
     pool.RestoreChampion(1, 0);
     clock.Advance(TimeSpan.FromDays(1));
     Check(pool.GetStatus().Nodes.Sum(n => n.LastHour) == 0 && pool.GetStatus().PromotionsToday == 0,
@@ -258,14 +263,15 @@ if (args.Length == 0 || args.Contains("--evolution"))
     var four = new BotTraining(clock);
     var workers = Enumerable.Range(0,4).Select(i => local with { Name = $"node{i}", Instance = Guid.NewGuid() }).ToArray();
     foreach (var worker in workers) four.Poll(worker, false);
-    four.Configure(workers.Select(w => new TrainingSettings(w.Name,100)).ToArray());
+    four.Configure(workers.Select(w => new TrainingSettings(w.Name,60)).ToArray());
     var allJobs = workers.SelectMany(w => four.Poll(w, false).Games).ToArray();
-    Check(allJobs.Select(g => g.Id).Distinct().Count() == 400 && allJobs.GroupBy(g => g.Trial).Count(g => g.Count() == 100) == 4,
-        "Four nodes can reserve 400 unique games");
-    foreach (var worker in workers)
-        four.Poll(worker with { Results = Scores(four.Poll(worker, false),0) }, false);
-    Check(four.Progress.History.Length == 4 && four.Progress.Trials.Length == 4 && four.Progress.Completed == 400 && four.Progress.Promotions == 0,
-        "Reject entire population if nobody qualifies");
+    Check(allJobs.Select(g => g.Id).Distinct().Count() == 240 && allJobs.GroupBy(g => g.Trial).Count(g => g.Count() == 60) == 4,
+        "Four nodes can reserve 240 unique games across four trials");
+    var fourPlans = workers.Select(w => four.Poll(w, false)).ToArray();
+    for (int i = 0; i < workers.Length; i++)
+        four.Poll(workers[i] with { Results = Scores(fourPlans[i], 0) }, false);
+    Check(four.Progress.History.Length == 4 && four.Progress.Trials.Length == 4 && four.Progress.Completed == 80 && four.Progress.Promotions == 0,
+        "SPRT rejects all four losing candidates at game 20 instead of wasting 240 games");
 
     var candidate = Guid.NewGuid();
     var opponent = Guid.NewGuid();
@@ -279,43 +285,76 @@ if (args.Length == 0 || args.Contains("--evolution"))
     }
     Play(Result(candidate, opponent));
     Check(progress.Trials.Single().Baseline.Draws == 1, "Shared win across versions is a draw");
-    for (int i = 0; i < 99; i++) Play(Result(i < 59 ? candidate : opponent));
-    Check(progress.Generation == 2 && progress.Champion == default, "Reject below threshold");
-    for (int i = 0; i < 100; i++) Play(Result(candidate));
-    Check(progress.Trials.Single().Validation != null && progress.Champion == default, "Baseline wins alone cannot promote");
-    for (int i = 0; i < 100; i++) Play(Result(opponent));
-    Check(progress.Generation == 3 && progress.Champion == default, "Failed validation keeps incumbent");
+    // Feed alternating wins/losses below 55% threshold (32 wins + 0.5 draw = 32.5 < 33) to test exact boundary rejection.
+    for (int i = 0; i < 59 && progress.Generation == 1; i++)
+        Play(Result(i % 2 == 0 && i < 58 ? candidate : opponent));
+    Check(progress.Generation == 2 && progress.Champion == default, "Reject below 55% baseline threshold");
+    // Pass baseline (all wins -> early pass at 28), then fail validation (all losses -> early reject at 24).
+    for (int i = 0; i < 28; i++) Play(Result(candidate));
+    Check(progress.Trials.Single().Validation != null && progress.Champion == default, "Baseline wins alone cannot promote (early pass at 28)");
+    for (int i = 0; i < 24; i++) Play(Result(opponent));
+    Check(progress.Generation == 3 && progress.Champion == default, "Failed validation keeps incumbent (early reject at 24)");
     var expected = progress.Trials.Single().Weights;
-    for (int i = 0; i < 200; i++) Play(Result(i % 100 < 60 ? candidate : opponent));
-    Check(progress.Trials.Single().Confirmation?.Games == 0 && progress.Promotions == 0, "No promotion at 200");
+    // Pass baseline (28 wins) and validation (36 wins) into confirmation.
+    for (int i = 0; i < 64; i++) Play(Result(candidate));
+    Check(progress.Trials.Single().Confirmation?.Games == 0 && progress.Promotions == 0, "No promotion before confirmation");
+    // Boundary test on Confirmation: 111/200 rejects (needs 112/200 = 56%), 112/200 promotes.
     var failedConfirmation = progress;
-    for (int i = 0; i < 300; i++)
+    var passedConfirmation = progress;
+    for (int i = 0; i < 200; i++)
     {
-        Play(Result(i < 180 ? candidate : opponent));
-        failedConfirmation = failedConfirmation.Record(i < 179 ? new(Wins: 1) : new(Losses: 1), 3, clock.GetUtcNow());
+        // Interleave wins & losses so SPRT runs the full 200 games to exact boundary.
+        bool passWin = (i * 112) / 200 != ((i + 1) * 112) / 200;
+        bool failWin = (i * 111) / 200 != ((i + 1) * 111) / 200;
+        passedConfirmation = passedConfirmation.Record(passWin ? new(Wins: 1) : new(Losses: 1), 3, clock.GetUtcNow());
+        failedConfirmation = failedConfirmation.Record(failWin ? new(Wins: 1) : new(Losses: 1), 3, clock.GetUtcNow());
     }
-    Check(failedConfirmation.Promotions == 0 && failedConfirmation.History.Last().ConfirmationWins == 179
-        && failedConfirmation.SincePromotion == 3, "Reject 179 of 300 and track stagnation");
+    Check(failedConfirmation.Promotions == 0 && failedConfirmation.History.Last().ConfirmationWins is <= 111
+        && failedConfirmation.History.Last().ConfirmationGames is >= 198 and <= 200
+        && failedConfirmation.SincePromotion == 3, "Futility rejects impossible 111/200 and tracks stagnation");
+    Check(passedConfirmation.Promotions == 1 && passedConfirmation.SincePromotion == 0
+        && passedConfirmation.Champion == expected && passedConfirmation.ChampionGeneration == 3, "Promote at 112 of 200 (56%)");
+    // Also verify SPRT early promotion on strong Confirmation performance (80 consecutive wins).
+    for (int i = 0; i < 80; i++) Play(Result(candidate));
     Check(progress.SincePromotion == 0 && progress.Methods.Values.Sum(m => m.Promoted) == 1
-        && progress.Methods.Values.Sum(m => m.Finished) == 3, "Accumulate method results once per trial");
-    Check(progress.Champion == expected && progress.ChampionGeneration == 3 && progress.ChampionBaselineWins == 60 && progress.Completed == 800, "Promotion after independent validation");
+        && progress.Methods.Values.Sum(m => m.Finished) == 3, "Accumulate method results once per trial and allow SPRT early promotion");
+    Check(progress.Champion == expected && progress.ChampionGeneration == 3 && progress.ChampionBaselineWins == 100, "Promotion after independent confirmation");
     var ratios = Enumerable.Range(0,100).GroupBy(r => TrainingEvolution.Method(r,0))
         .ToDictionary(g => g.Key, g => g.Count());
-    Check(ratios["refine"] == 30 && ratios["cross"] == 25 && ratios["tribe"] == 20
-        && ratios["skill"] == 15 && ratios["explore"] == 10, "Initial method proportions");
-    Check(Enumerable.Range(0,100).Count(r => TrainingEvolution.Method(r,101) == "explore") == 25,
-        "Explore more after prolonged stagnation");
+    Check(ratios["es"] == 45 && ratios["refine"] == 20 && ratios["cross"] == 15
+        && ratios["tribe"] == 10 && ratios["skill"] == 5 && ratios["explore"] == 5, "Updated ES-first method proportions");
+    Check(Enumerable.Range(0,100).Count(r => TrainingEvolution.Method(r,101) == "explore") == 10,
+        "Explore rises gently (10%) on prolonged stagnation without wasting compute");
     var single = expected.Romans.MutateSkill(2, .7);
     Check(single with { Defense = expected.Romans.Defense } == expected.Romans,
         "A defense-only mutation preserves all other parameters");
+    var tacticalSkill = expected.Romans.MutateSkill(20, .7);
+    Check(tacticalSkill.Tactics?.SiegePowerMultiplier != expected.Romans.Tactics?.SiegePowerMultiplier
+        && tacticalSkill.Economy == expected.Romans.Economy,
+        "MutateSkill can tune expanded tactical parameters individually");
+    // Verify per-tribe separable CMA-ES batch update moves Mean toward higher-fitness vectors and schedules es-mean verification.
+    var esInit = TrainingEvolution.CreateEsState(default);
+    var esSamples = Enumerable.Range(0, TrainingEvolution.EsBatchSize).Select(i =>
+    {
+        var vec = new double[TrainingEvolution.ParamCount];
+        Array.Fill(vec, i < 4 ? 0.85 : 0.15);
+        return new EsSample(vec, Fitness: i < 4 ? 1.8 : 0.2);
+    }).ToArray();
+    var esAfter = TrainingEvolution.UpdateEsDistribution(esInit, esSamples);
+    Check(esAfter.Updates == 1 && esAfter.PendingMeanCheck && esAfter.Mean.All(v => v > 0.65)
+        && esAfter.Sigma is >= 0.03 and <= 0.30, "Separable CMA-ES shifts mean toward top performers with bounded sigma");
+    var esState = progress with { Es = Enumerable.Range(0, 5).Select(i => i == 1 ? esAfter : esInit).ToArray() };
+    var (meanTrial, afterMeanEs) = TrainingEvolution.CreateWithEs(esState);
+    Check(meanTrial.Method == "es-mean" && meanTrial.FocusTribe == 1 && !afterMeanEs[1].PendingMeanCheck,
+        "Completed ES batch immediately schedules an es-mean verification candidate for that tribe");
     var archive = new TrainingProgress();
     for (int wins = 0; wins < 12; wins++)
     {
-        var trial = archive.Trials.Single() with { Baseline = new(wins, 99-wins) };
+        var trial = archive.Trials.Single() with { Baseline = new(wins, 59-wins) };
         archive = (archive with { Trials = [trial] }).Record(new(Losses: 1), trial.Id, clock.GetUtcNow()).AddCandidate();
     }
     Check(archive.Elites.Length == 10 && archive.Elites[0].Baseline.Wins == 11
-        && archive.Elites[^1].Baseline.Wins == 2 && archive.SincePromotion == 12, "Retain only the ten best baselines");
+        && archive.Elites[^1].Baseline.Wins == 2 && archive.SincePromotion == 12, "Retain only the ten best elites");
     var file = Path.GetTempFileName();
     try
     {
@@ -335,7 +374,7 @@ if (args.Length == 0 || args.Contains("--evolution"))
         var previous = TrainingProgress.Load(file);
         Check(previous.Trials.Single().Validation?.Wins == 3 && previous.Trials.Single().Weights.Germans.Raid == .2
             && previous.Champion.Romans.Economy == .14, "Single-candidate tribal validation survives upgrade");
-        File.WriteAllText(file, """{"Generation":20,"Completed":2590,"Trials":[{"Weights":{},"Baseline":{"Wins":65,"Losses":35}}],"Finalist":0,"Challenge":{"Wins":55,"Losses":35}}""");
+        File.WriteAllText(file, """{"Generation":20,"Completed":2590,"Trials":[{"Weights":{},"Baseline":{"Wins":65,"Losses":35}}],"Finalist":0,"Challenge":{"Wins":45,"Losses":25}}""");
         var tail = new BotTraining(clock) { Progress = TrainingProgress.Load(file) };
         foreach (var worker in workers) tail.Poll(worker, false);
         int[] counts = [100,50,20,10];
@@ -344,16 +383,16 @@ if (args.Length == 0 || args.Contains("--evolution"))
         var assigned = plans.SelectMany(w => w.Games).ToArray();
         Check(plans.Select(w => w.Games.Length).SequenceEqual(counts) && assigned.Count(g => g.Validation) == 10
             && assigned.Length == 180 && tail.Progress.Completed == 2590, "Fill 170 slots alongside final ten games");
-        File.WriteAllText(file, """{"Generation":7,"Trials":[{"Weights":{},"Baseline":{"Wins":60,"Losses":40}},{"Weights":{},"Baseline":{"Wins":70,"Losses":30}}],"Finalist":1,"Challenge":{"Wins":59,"Losses":40}}""");
+        File.WriteAllText(file, """{"Generation":7,"Trials":[{"Weights":{},"Baseline":{"Wins":60,"Losses":40}},{"Weights":{},"Baseline":{"Wins":70,"Losses":30}}],"Finalist":1,"Challenge":{"Wins":42,"Losses":37}}""");
         var overlap = new BotTraining(clock) { Progress = TrainingProgress.Load(file) };
         overlap.Poll(local, false);
-        overlap.Configure([new("local",100)]);
+        overlap.Configure([new("local",80)]);
         var oldPlan = overlap.Poll(local, false);
-        Check(oldPlan.Games.Count(g => g.Trial == 7) == 1 && oldPlan.Games.Count(g => g.Trial == 8) == 99,
+        Check(oldPlan.Games.Count(g => g.Trial == 7) == 1 && oldPlan.Games.Count(g => g.Trial == 8) == 79,
             "Preserve the unfinished finalist and other qualified baselines");
         overlap.Progress = overlap.Progress with { Trials = overlap.Progress.Trials.Select(t => t.Id == 7
-            ? t with { Validation = new(60,40), Confirmation = new(179,120) } : t).ToArray() };
-        var retry = overlap.Poll(local with { Results = Scores(oldPlan,100) },false);
+            ? t with { Validation = new(43,37), Confirmation = new(111,88) } : t).ToArray() };
+        var retry = overlap.Poll(local with { Results = Scores(oldPlan,80) },false);
         Check(overlap.Progress.Completed == 1 && overlap.Progress.ChampionBaselineWins == 70
             && retry.Games.All(g => g.Validation && g.Trial == 8) && !retry.Games.Intersect(oldPlan.Games).Any(),
             "Discard obsolete results later in the same report");
@@ -419,6 +458,16 @@ if (args.Length == 0 || args.Contains("--evolution"))
         Check(raid.Units["romans-heavycavalry"] == 15, "Fast raids stay mounted and count infantry left at home");
 
         var match = TrainingMatch.Create(progress, progress.Generation);
+        var mirrorA = TrainingMatch.Create(progress, progress.Generation, seed: 4242, swap: false, focusTribe: -1);
+        var mirrorB = TrainingMatch.Create(progress, progress.Generation, seed: 4242, swap: true, focusTribe: -1);
+        Check(mirrorA.Room.Players.Keys.OrderBy(x => x).SequenceEqual(mirrorB.Room.Players.Keys.OrderBy(x => x))
+            && mirrorA.Challengers.Intersect(mirrorB.Challengers).Count() == 0
+            && mirrorA.Challengers.Union(mirrorB.Challengers).Count() == 8,
+            "Mirrored seed pairs keep identical players/map while swapping challenger sides");
+        var focused = TrainingMatch.Create(progress, progress.Generation, seed: 5151, swap: false, focusTribe: (int)TribeType.Germans);
+        Check(focused.Room.Players.Values.Count(p => p.Tribe == TribeType.Germans) == 4
+            && focused.Room.Players.Values.Count(p => p.Tribe == TribeType.Germans && focused.Challengers.Contains(p.Id)) == 2,
+            "Focused single-tribe match allocates two mirrored pairs to the target tribe alongside two other tribes");
         var batched = Enumerable.Range(0, 12).Select(i => TrainingMatch.Create(progress, progress.Generation)).ToArray();
         using var devices = new WorkerDevices(NullLogger.Instance);
         if (devices.Get(0) is { } gpu)

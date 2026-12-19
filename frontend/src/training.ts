@@ -25,7 +25,7 @@ interface WorkerNode {
 }
 interface Score { wins: number; games: number; draws: number; averageScoreGap: number }
 interface TribeScore { games: number; wins: number; draws: number; gap: number }
-interface Trial { id: number; baseline: Score; validation: Score | null; confirmation: Score | null; method: string }
+interface Trial { id: number; baseline: Score; validation: Score | null; confirmation: Score | null; method: string; focusTribe?: number | null }
 interface Status {
     failed: boolean;
     nodes: WorkerNode[];
@@ -37,8 +37,8 @@ interface Status {
         elites: Trial[]; previous: { id: number; baselineWins: number|null }[];
         sincePromotion: number; tribeTotals: TribeScore[]|null; championTribes: TribeScore[]|null;
         methods: Record<string,{finished:number;qualified:number;promoted:number}>;
-        champion: Record<string,Record<string,number> & {tactics: Record<string,number>|null}>;
-        history: { candidates: number; best: number; generation: number; baselineWins: number; championWins: number | null; confirmationWins: number|null; promoted: boolean }[];
+        champion: Record<string,Record<string,number> & {tactics: Record<string,number|null>|null}>;
+        history: { candidates: number; best: number; generation: number; baselineWins: number; baselineGames?: number; championWins: number | null; validationGames?: number | null; confirmationWins: number|null; confirmationGames?: number | null; promoted: boolean; focusTribe?: number | null }[];
     };
 }
 
@@ -68,7 +68,7 @@ main.innerHTML = `
 <input id="code" readonly dir="ltr" size="34" autocomplete="off">
 <button id="hide-code">${l("إخفاء","Hide")}</button>
 </div>
-<p>${l("التطبيق يشغّل المحدد ويوقف غير المحدد. حتى ٥٠٠ مباراة لكل جهاز، و٨ بوتات لكل مباراة. لكل مرشح ١٠٠ مباراة ضد الأصل، ويتأهل كل من يفوز بـ٦٠ منها لمواجهة المعتمد في ١٠٠ مباراة جديدة. بعد ٦٠ فوزًا على المعتمد يحتاج المرشح ١٨٠ فوزًا في ٣٠٠ مباراة تأكيد جديدة. تبدأ الخانات المتاحة مرشحين جدد أثناء التحقق. الإيقاف يلغي المباريات غير المكتملة.","Apply starts checked servers and stops unchecked ones. Up to 500 games per machine. Each candidate plays 100 games of 8 bots. Every candidate with 60 wins plays 100 more against the champion. After 60 wins there, promotion requires 180 wins in 300 fresh games. Spare slots test new candidates. Stopping drops unfinished games.")}</p>
+<p>${l("التطبيق يشغّل المحدد ويوقف غير المحدد. حتى ٥٠٠ مباراة لكل جهاز، و٨ بوتات لكل مباراة ببذور مقترنة متبادلة. لكل مرشح حتى ٦٠ مباراة ضد الأصل (عتبة ٥٥٪)، ثم حتى ٨٠ مباراة ضد المعتمد (٥٣٫٧٥٪)، ثم حتى ٢٠٠ مباراة تأكيد (٥٦٪) مع إيقاف مبكر إحصائي SPRT. تبدأ الخانات المتاحة مرشحين جدد أثناء التحقق. الإيقاف يلغي المباريات غير المكتملة.","Apply starts checked servers and stops unchecked ones. Up to 500 games per machine, 8 bots per match using mirrored seed pairs. Each candidate plays up to 60 games vs baseline (55%), up to 80 vs champion (53.75%), and up to 200 confirmation games (56%) with SPRT early stopping. Spare slots test new candidates. Stopping drops unfinished games.")}</p>
 <p>${l("الجهاز المخصص يتجاوز تخفيض الحمل عند اتصال اللاعبين. الضبط التلقائي يجرّب أعدادًا مختلفة حتى السقف المحدد ويقارن عدد خطوات المحاكاة بالثانية.","Dedicated mode bypasses player load protection. Auto-tune compares simulation steps per second up to the configured game limit.")}</p>
 <section id="nodes"></section>
 <p>${l("السرعة المفتوحة تزيل انتظار المحاكاة وقد ترفع الحمل. يحسب الكرت المسافات وأوزان التهديد ودرجات القرب للأهداف. الاستهلاك والذاكرة للكرت كاملًا عند توفر قراءات NVIDIA. المعامل بجوار الكرت يخص اختبار الدفعة فقط.","Unlimited removes pacing and can increase load. GPU batches compute distances, threat weights and target proximity scores. NVIDIA load and VRAM cover the whole card when available. The multiplier benchmarks a batch only.")}</p>
@@ -221,11 +221,13 @@ function updateCard(node: WorkerNode) {
 const tribeKeys = ["romans","germans","greeks","mongols","persians"];
 const tribeNames = ar ? ["الرومان","الجرمان","الإغريق","المغول","الفرس"] : ["Romans","Germans","Greeks","Mongols","Persians"];
 const methods = new Map([
+    ["es",l("التطور الاستراتيجي (ES)","ES (CMA)")],["es-mean",l("متوسط التطور (ES)","ES Mean")],
     ["refine",l("تحسين المعتمد","Refine")],["cross",l("دمج النخبة","Crossover")],
     ["tribe",l("قبيلة واحدة","One tribe")],["skill",l("مهارة واحدة","One skill")],
     ["explore",l("استكشاف","Explore")],["legacy",l("النظام السابق","Legacy")]
 ]);
 const pct = (wins: number, games: number) => games ? (100*wins/games).toFixed(1)+"%" : "—";
+const rate = (wins: number, games: number) => games ? 100 * wins / games : 0;
 const table = (titles: string[], rows: (string|number)[][]) =>
     '<table><thead><tr>'+titles.map(t=>`<th>${t}</th>`).join("")+'</tr></thead><tbody>'+
     rows.map(row=>"<tr>"+row.map(v=>`<td>${v}</td>`).join("")+"</tr>").join("")+"</tbody></table>";
@@ -233,14 +235,15 @@ const table = (titles: string[], rows: (string|number)[][]) =>
 function analysis(p: Status["progress"]) {
     const x = (i: number) => 45 + 720*i/Math.max(1,p.history.length-1);
     const y = (value: number) => 170-1.5*value;
-    const points = p.history.map((h,i)=>[x(i),y(h.baselineWins)].join(",")).join(" ");
+    const histRate = (h: Status["progress"]["history"][number]) => rate(h.baselineWins, h.baselineGames ?? 100);
+    const points = p.history.map((h,i)=>[x(i),y(histRate(h))].join(",")).join(" ");
     element("curve").innerHTML = `<h2>${l("الفوز ضد الأصل بترتيب اكتمال التقييم","Baseline win rate in completion order")}</h2>
         <p>${l("آخر","Last")} ${p.history.length} · ${l("الذهبي للترقيات","Gold marks promotions")} ·
         ${l("مرشحون مكتملون منذ آخر ترقية أو بدء القياس","Finished since promotion or tracking start")} <b>${p.sincePromotion}</b></p>
         <svg viewBox="-8 0 816 200" role="img" aria-label="${l("نسب الفوز","Win rates")}" dir="ltr">
-        ${[0,60,100].map(v=>`<text x="0" y="${y(v)+5}">${v}%</text><path d="M45 ${y(v)}h720" stroke="${v===60?"#bf9650":"#395263"}" stroke-dasharray="5 4"/>`).join("")}
+        ${[0,55,100].map(v=>`<text x="0" y="${y(v)+5}">${v}%</text><path d="M45 ${y(v)}h720" stroke="${v===55?"#bf9650":"#395263"}" stroke-dasharray="5 4"/>`).join("")}
         <polyline fill="none" stroke="#67dbc2" stroke-width="2" points="${points}"/>
-        ${p.history.map((h,i)=>`<circle cx="${x(i)}" cy="${y(h.baselineWins)}" r="${h.promoted?5:3}" fill="${h.promoted?"#f0cb86":"#67dbc2"}"><title>#${h.generation} · ${h.baselineWins}%</title></circle>`).join("")}
+        ${p.history.map((h,i)=>`<circle cx="${x(i)}" cy="${y(histRate(h))}" r="${h.promoted?5:3}" fill="${h.promoted?"#f0cb86":"#67dbc2"}"><title>#${h.generation} · ${histRate(h).toFixed(1)}%</title></circle>`).join("")}
         ${p.history.length ? `<text x="45" y="195">#${p.history[0]!.generation}</text><text x="765" y="195" text-anchor="end">#${p.history.at(-1)!.generation}</text>` : ""}
         </svg>`;
     element("methods").innerHTML = table([l("الطريقة","Method"),l("مكتمل","Finished"),l("تأهل","Qualified"),l("ترقيات","Promotions"),l("نسبة الترقية","Rate")],
@@ -254,7 +257,7 @@ function analysis(p: Status["progress"]) {
             return [name,t?.games??0,t?pct(t.wins,t.games):"—",t?.draws??0,t?.games?(t.gap/t.games).toFixed(1):"—",c?pct(c.wins,c.games):"—"];
         }));
     element("elites").innerHTML = table([l("المرشح","Candidate"),l("الطريقة","Method"),l("الأصل","Baseline"),l("المعتمد حينها","Then champion"),l("التأكيد","Confirmation")],
-        p.elites.map(t=>["#"+t.id,methods.get(t.method)??"—",t.baseline.wins+"%",t.validation?t.validation.wins+"%":"—",t.confirmation?pct(t.confirmation.wins,300):"—"]));
+        p.elites.map(t=>["#"+t.id,methods.get(t.method)??"—",pct(t.baseline.wins,t.baseline.games),t.validation?pct(t.validation.wins,t.validation.games):"—",t.confirmation?pct(t.confirmation.wins,t.confirmation.games):"—"]));
     const versions = element("versions") as HTMLSelectElement;
     const items = [...p.previous].reverse();
     const ids = items.map(v=>v.id).join(",");
@@ -273,8 +276,8 @@ tribe.onchange = showWeights;
 function showWeights() {
     if (!latest) return;
     const bot = latest.progress.champion[tribe.value];
-    const keys = ["economy","military","defense","oasis","raid","siege","attackDelay","attackInterval","reserveShare","cavalryShare","spearShare","mainHall","warehouse","barracks","stable","siegeWorkshop","smithy","hospital","wall","market"];
-    const labels = ["الاقتصاد","الجيش","الدفاع","الواحات","الغارات","الحصار","تأخير الهجوم (ث)","فاصل الهجوم (ث)","احتياطي الدفاع","حصة الفرسان","حصة الرماح","المبنى الرئيسي","المخزن","الثكنة","الإسطبل","ورشة الحصار","الحداد","المستشفى","السور","السوق"];
+    const keys = ["economy","military","defense","oasis","raid","siege","attackDelay","attackInterval","reserveShare","cavalryShare","spearShare","mainHall","warehouse","barracks","stable","siegeWorkshop","smithy","hospital","wall","market","siegePowerMultiplier","boomWindowMultiplier","retreatBias","diplomacyBias"];
+    const labels = ["الاقتصاد","الجيش","الدفاع","الواحات","الغارات","الحصار","تأخير الهجوم (ث)","فاصل الهجوم (ث)","احتياطي الدفاع","حصة الفرسان","حصة الرماح","المبنى الرئيسي","المخزن","الثكنة","الإسطبل","ورشة الحصار","الحداد","المستشفى","السور","السوق","معامل قوة الحصار","معامل نافذة النمو","ميل الانسحاب","ميل الدبلوماسية"];
     const values = {...bot, ...bot?.tactics};
     const base = l("افتراضي","Default");
     element("weights").innerHTML = table([l("المتغير","Parameter"),l("الأصل","Baseline"),l("المعتمد","Champion")],
@@ -322,15 +325,16 @@ function render(s: Status) {
         <progress value="${r.games}" max="${target}"></progress>
         ${r.games}/${target} · ${l("فوز","Wins")} ${r.wins} · ${l("تعادل","Draws")} ${r.draws} · ${l("فرق النقاط لكل بوت","Score gap per bot")} ${r.averageScoreGap.toFixed(1)}</article>`;
     element("evaluation").innerHTML = p.trials.map(t => {
-        const label = `#${t.id} · ${methods.get(t.method)??"—"}`;
-        if (!t.validation) return score(label+" · "+l("ضد الأصل","vs baseline"), t.baseline);
-        if (t.confirmation) return score(label+" · "+l("تأكيد","Confirmation")+" · "+l("الأصل","Baseline")+" "+t.baseline.wins+"% · "+l("المعتمد","Champion")+" "+t.validation.wins+"%", t.confirmation,300);
+        const focus = t.focusTribe != null && tribeNames[t.focusTribe] ? ` · ${tribeNames[t.focusTribe]}` : "";
+        const label = `#${t.id} · ${methods.get(t.method)??"—"}${focus}`;
+        if (!t.validation) return score(label+" · "+l("ضد الأصل","vs baseline"), t.baseline, 60);
+        if (t.confirmation) return score(label+" · "+l("تأكيد","Confirmation")+" · "+l("الأصل","Baseline")+" "+pct(t.baseline.wins,t.baseline.games)+" · "+l("المعتمد","Champion")+" "+pct(t.validation.wins,t.validation.games), t.confirmation, 200);
         const stage = s.activeTrials.includes(t.id) ? l("ضد المعتمد", "vs champion") : l("بانتظار التحقق", "queued");
-        return score(`${label} · ${stage} · ${l("الأصل", "Baseline")} ${t.baseline.wins}%`, t.validation);
+        return score(`${label} · ${stage} · ${l("الأصل", "Baseline")} ${pct(t.baseline.wins,t.baseline.games)}`, t.validation, 80);
     }).join("");
     analysis(p);
     element("history").innerHTML = `<p>${l("فوز المعتمد ضد الأصل عند الترقية","Champion vs baseline at promotion")} ${p.championBaselineWins == null ? "—" : p.championBaselineWins+"%"}</p>`
-        + p.history.slice(-10).reverse().map(h=>`<div><b>#${h.generation}${h.candidates > 1 ? ` · ${l("الأفضل","Best")} ${h.best}/${h.candidates}` : ""}</b><span>${l("الأصل","Baseline")} ${h.baselineWins}%</span><span>${l("المعتمد","Champion")} ${h.championWins == null ? "—" : h.championWins+"%"}</span><span>${l("التأكيد","Confirmation")} ${h.confirmationWins==null?"—":h.confirmationWins+"/300"}</span><b>${h.promoted ? "✓" : "—"}</b></div>`).join("");
+        + p.history.slice(-10).reverse().map(h=>`<div><b>#${h.generation}${h.candidates > 1 ? ` · ${l("الأفضل","Best")} ${h.best}/${h.candidates}` : ""}</b><span>${l("الأصل","Baseline")} ${pct(h.baselineWins, h.baselineGames ?? 100)}</span><span>${l("المعتمد","Champion")} ${h.championWins == null ? "—" : pct(h.championWins, h.validationGames ?? 100)}</span><span>${l("التأكيد","Confirmation")} ${h.confirmationWins==null?"—":`${h.confirmationWins}/${h.confirmationGames ?? 300}`}</span><b>${h.promoted ? "✓" : "—"}</b></div>`).join("");
     button("apply").disabled = s.failed || !s.nodes.some(n=>n.online);
     if (s.failed) message.textContent = l("تعذر حفظ أو تحميل التدريب. راجع سجل السيرفر.","Training storage error. Check server logs.");
 }

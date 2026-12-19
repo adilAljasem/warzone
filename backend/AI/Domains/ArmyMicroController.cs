@@ -21,7 +21,8 @@ internal sealed class ArmyMicroController
         in StrategicPlan plan,
         in DifficultyProfile diffProfile,
         in TribeStrategyProfile tribeProfile,
-        ArmyCommandGate gate)
+        ArmyCommandGate gate,
+        double retreatBias = 0.0)
     {
         ownArmiesBuffer.Clear();
 
@@ -49,7 +50,7 @@ internal sealed class ArmyMicroController
         }
 
         // 1. Mid-battle tactical retreat is ALWAYS evaluated immediately on every turn
-        HandleMidBattleRetreats(actorId, in diffProfile, elapsed, world, gate);
+        HandleMidBattleRetreats(actorId, in diffProfile, retreatBias, elapsed, world, gate);
 
         // 1.2 Unblock armies stuck Returning/Merging outside a besieged, ruined, or lost village so they never freeze!
         HandleUnblockStuckReturners(actorId, world, gate);
@@ -89,6 +90,7 @@ internal sealed class ArmyMicroController
     private void HandleMidBattleRetreats(
         Guid actorId,
         in DifficultyProfile diffProfile,
+        double retreatBias,
         double elapsed,
         IWorldReadContext world,
         ArmyCommandGate gate)
@@ -100,7 +102,7 @@ internal sealed class ArmyMicroController
         foreach (var v in world.Villages.Values)
             if (!v.Ruined && v.Village.OwnerId == actorId) ownedVillagesCount++;
 
-        var retreatThreshold = diffProfile.RetreatWinConfidenceThreshold;
+        var retreatThreshold = Math.Clamp(diffProfile.RetreatWinConfidenceThreshold + retreatBias, 0.12, 0.65);
 
         for (var b = 0; b < battles.Count; b++)
         {

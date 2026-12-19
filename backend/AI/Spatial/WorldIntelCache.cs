@@ -24,6 +24,7 @@ internal sealed class WorldIntelCache
 
     public NodeThreatMap ThreatMap { get; } = new();
     public CoalitionBlackboard Coalition { get; } = new();
+    public RankSnapshot[] Rankings { get; private set; } = [];
     public double LastUpdatedAt => lastUpdatedAt;
     public int RefreshCount { get; private set; }
 
@@ -139,6 +140,9 @@ internal sealed class WorldIntelCache
 
         // 5. Spatial nodes and active corridors
         ThreatMap.Rebuild(world, this);
+
+        // 5.5 Cache match rankings once per refresh for DiplomacyBrain and CoalitionBlackboard
+        Rankings = world.GetRankings();
 
         // 6. Coalition blackboard (allied battle support, shared focus target, Crown Keep roles)
         Coalition.Rebuild(world, this);

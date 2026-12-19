@@ -53,7 +53,7 @@ internal sealed class UtilityV2BotAgent(TribalWeights weights = default, HashSet
         armyGate.BeginTurn(player.Id, context.ReadContext, blackboard, context.Commands);
 
         // 6. Fast per-army tactical micro (retreat to save wounded, unblock stuck returners, kiting, detach, merge, Mongol relocation)
-        microController.Act(in context, cache, blackboard, in plan, in diffProfile, in tribeProfile, armyGate);
+        microController.Act(in context, cache, blackboard, in plan, in diffProfile, in tribeProfile, armyGate, persProfile.Tactics?.RetreatBias ?? 0.0);
 
         // 7. Modular Multi-front Fair Fog-of-War Utility MilitaryBrain
         if (diff == BotDifficulty.Hard || context.ElapsedSeconds > 8 || plan.Stance == StrategicStance.Defend || context.ReadContext.Battles.Count > 0)
