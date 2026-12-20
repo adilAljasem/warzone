@@ -36,7 +36,7 @@ public readonly record struct BotWeights(double Economy, double Military, double
     internal BotWeights MutateSkill(int skill, double scale)
     {
         int index = ((skill % TrainingEvolution.ParamCount) + TrainingEvolution.ParamCount) % TrainingEvolution.ParamCount;
-        double Change(double value, double step = .08, double min = -.40, double max = .40)
+        double Change(double value, double step = .08, double min = -.55, double max = .55)
         {
             double delta = Math.Max(1e-4, Random.Shared.NextDouble() * step * scale);
             int sign = Random.Shared.Next(2) == 0 ? -1 : 1;
@@ -85,7 +85,7 @@ public readonly record struct BotWeights(double Economy, double Military, double
 
     internal BotWeights Mutate(double scale)
     {
-        double Shift(double value, double step = .08, double min = -.40, double max = .40) =>
+        double Shift(double value, double step = .08, double min = -.55, double max = .55) =>
             Math.Clamp(value + (Random.Shared.NextDouble() * 2 - 1) * step * scale, min, max);
 
         var t = Tactics;
@@ -156,13 +156,43 @@ public sealed record TrainingScore(int Wins = 0, int Losses = 0, int Draws = 0, 
         if (winners.Length == 0 || (wins > 0 && wins < winners.Length)) return score with { Draws = Draws + 1 };
         return wins > 0 ? score with { Wins = Wins + 1 } : score with { Losses = Losses + 1 };
     }
+
+    // Pure signal for single-tribe focused training: removes coin-flip noise when a symmetric non-focus tribe wins the FFA.
+    internal TrainingScore AddFocused(MatchResult result, HashSet<Guid> challengers,
+        IReadOnlyDictionary<Guid, RoomPlayer> players, TribeType focus)
+    {
+        long focusDiff = 0;
+        foreach (var rank in result.Rankings)
+        {
+            if (players.TryGetValue(rank.PlayerId, out var p) && p.Tribe == focus)
+                focusDiff += challengers.Contains(rank.PlayerId) ? rank.Score : -rank.Score;
+        }
+        // Scale 2-vs-2 focusDiff by 2 so AverageScoreGap = ScoreDifference / (4 * Games) equals per-bot score gap of the focused tribe.
+        var score = this with { ScoreDifference = ScoreDifference + focusDiff * 2 };
+
+        bool challengerWon = false, opponentWon = false;
+        foreach (var winnerId in result.WinnerIds)
+        {
+            if (!players.TryGetValue(winnerId, out var p) || p.Tribe != focus) continue;
+            if (challengers.Contains(winnerId)) challengerWon = true;
+            else opponentWon = true;
+        }
+        if (challengerWon || opponentWon)
+        {
+            if (challengerWon && opponentWon) return score with { Draws = Draws + 1 };
+            return challengerWon ? score with { Wins = Wins + 1 } : score with { Losses = Losses + 1 };
+        }
+        if (focusDiff > 0) return score with { Wins = Wins + 1 };
+        if (focusDiff < 0) return score with { Losses = Losses + 1 };
+        return score with { Draws = Draws + 1 };
+    }
 }
 
 internal enum StageDecision { Continue, Pass, Reject }
 
 public sealed record TrainingTrial(TribalWeights Weights, TrainingScore Baseline, int Id, TrainingScore? Validation = null,
     TrainingScore? Confirmation = null, string Method = "legacy", TribeScore[]? Tribes = null,
-    int? FocusTribe = null, int SeedBase = 0)
+    int? FocusTribe = null, int SeedBase = 0, TribeScore[]? VsChampionTribes = null)
 {
     internal TrainingScore Current => Confirmation ?? Validation ?? Baseline;
     internal int Stage => Confirmation != null ? 2 : Validation != null ? 1 : 0;
@@ -205,6 +235,7 @@ public sealed record TrainingProgress
     public TribeScore[]? TribeTotals { get; init; }
     public Dictionary<string, MethodStats> Methods { get; init; } = [];
     public TribeEsState[]? Es { get; init; }
+    public bool PendingBenchmark { get; init; }
 
     internal static StageDecision EvaluateStage(TrainingScore score, int stage)
     {
@@ -243,12 +274,13 @@ public sealed record TrainingProgress
 
     internal TrainingProgress AddCandidate()
     {
-        var (trial, es) = TrainingEvolution.CreateWithEs(this);
+        var (trial, es, startedBenchmark) = TrainingEvolution.CreateWithEs(this);
         return this with
         {
             Generation = Generation + 1,
             Trials = [.. Trials, trial],
-            Es = es
+            Es = es,
+            PendingBenchmark = startedBenchmark ? false : PendingBenchmark
         };
     }
 
@@ -266,9 +298,40 @@ public sealed record TrainingProgress
             trial = trial with { Tribes = TribeScore.Add(trial.Tribes, gaps) };
             next = next with { TribeTotals = TribeScore.Add(TribeTotals, gaps) };
         }
+        else if (trial.Validation != null && gaps != null)
+        {
+            trial = trial with { VsChampionTribes = TribeScore.Add(trial.VsChampionTribes, gaps) };
+        }
+
         int stage = trial.Stage;
         trial = stage == 2 ? trial with { Confirmation = score }
             : stage == 1 ? trial with { Validation = score } : trial with { Baseline = score };
+
+        // Full-roster Champion benchmark vs Baseline: run all BaselineSample paired games without early stopping.
+        if (trial.Method == "benchmark")
+        {
+            if (score.Games < BaselineSample)
+            {
+                var running = (TrainingTrial[])Trials.Clone();
+                running[index] = trial;
+                return next with { Trials = running };
+            }
+            int pct = score.Games > 0 ? (int)Math.Round(100.0 * score.EffectiveWins / score.Games) : 0;
+            var benchResult = new GenerationResult(
+                ChampionGeneration,
+                score.Wins,
+                null,
+                false,
+                Method: "benchmark",
+                BaselineGames: Math.Max(1, score.Games));
+            return next with
+            {
+                ChampionBaselineWins = pct,
+                ChampionTribes = trial.Tribes,
+                History = History.Append(benchResult).TakeLast(100).ToArray(),
+                Trials = Trials.Where(t => t.Id != id).ToArray()
+            };
+        }
 
         var decision = EvaluateStage(score, stage);
         if (decision == StageDecision.Continue)
@@ -285,9 +348,9 @@ public sealed record TrainingProgress
             return next with { Trials = [.. others, trial with { Confirmation = new() }] };
 
         bool promote = stage == 2 && decision == StageDecision.Pass;
-        int baselinePct = trial.Baseline.Games > 0
+        int? baselinePct = trial.Baseline.Games > 0
             ? (int)Math.Round(100.0 * trial.Baseline.EffectiveWins / trial.Baseline.Games)
-            : 0;
+            : ChampionBaselineWins;
         var result = new GenerationResult(
             id,
             trial.Baseline.Wins,
@@ -295,15 +358,16 @@ public sealed record TrainingProgress
             promote,
             ConfirmationWins: trial.Confirmation?.Wins,
             Method: trial.Method,
-            BaselineGames: Math.Max(1, trial.Baseline.Games),
+            BaselineGames: trial.Baseline.Games,
             ValidationGames: trial.Validation?.Games,
             ConfirmationGames: trial.Confirmation?.Games,
             FocusTribe: trial.FocusTribe);
 
         var stats = Methods.GetValueOrDefault(trial.Method) ?? new();
+        bool qualified = trial.Baseline.Games > 0 ? trial.Validation != null : trial.Confirmation != null;
         var methods = new Dictionary<string, MethodStats>(Methods)
         {
-            [trial.Method] = new(stats.Finished + 1, stats.Qualified + (trial.Validation == null ? 0 : 1),
+            [trial.Method] = new(stats.Finished + 1, stats.Qualified + (qualified ? 1 : 0),
                 stats.Promoted + (promote ? 1 : 0))
         };
 
@@ -315,7 +379,7 @@ public sealed record TrainingProgress
             .Where(e => e.Weights != trial.Weights)
             .Append(trial)
             .OrderByDescending(TrainingEvolution.EliteScore)
-            .ThenByDescending(t => t.Baseline.ScoreDifference)
+            .ThenByDescending(t => t.Confirmation?.ScoreDifference ?? t.Validation?.ScoreDifference ?? t.Baseline.ScoreDifference)
             .Take(10)
             .ToArray();
 
@@ -329,10 +393,29 @@ public sealed record TrainingProgress
             Es = updatedEs
         };
         if (!promote) return next;
-        return next.ChangeChampion(new(id, trial.Weights, baselinePct, trial.Tribes)) with
+
+        // Per-tribe no-regression guard for all-tribe promotions: keep the incumbent Champion's weights
+        // for any individual tribe that clearly regressed against the Champion during evaluation.
+        var promotedWeights = trial.Weights;
+        if (trial.FocusTribe == null && trial.VsChampionTribes is { Length: > 0 } vsTribes)
+        {
+            var guarded = TribalWeights.Build(tribe =>
+            {
+                int i = (int)tribe;
+                return i < vsTribes.Length && vsTribes[i] is { Games: >= 20 } ts && ts.WinRate < 0.47
+                    ? Champion.For(tribe)
+                    : trial.Weights.For(tribe);
+            });
+            if (guarded != Champion) promotedWeights = guarded;
+        }
+
+        // Preserve known ChampionTribes when promoting a direct-to-validation candidate until benchmark refreshes them.
+        var nextTribes = trial.Baseline.Games > 0 ? trial.Tribes : ChampionTribes;
+        return next.ChangeChampion(new(id, promotedWeights, baselinePct, nextTribes)) with
         {
             Promotions = Promotions + 1,
-            PromotionTimes = [.. PromotionTimes.Where(t => t > now.AddDays(-1)), now]
+            PromotionTimes = [.. PromotionTimes.Where(t => t > now.AddDays(-1)), now],
+            PendingBenchmark = true
         };
     }
 
@@ -343,8 +426,19 @@ public sealed record TrainingProgress
         ChampionGeneration = version.Id, ChampionBaselineWins = version.BaselineWins,
         Champion = version.Weights, ChampionTribes = version.Tribes,
         Es = TrainingEvolution.SyncEsToChampion(Es, version.Weights, Champion),
-        Trials = Trials.Select(t => t.Validation == null ? t :
-            t with { Validation = new(), Confirmation = null }).ToArray()
+        // Drop obsolete benchmark runs and rebase in-flight single-tribe trials onto the new Champion so
+        // concurrent promotions for different tribes never clobber each other.
+        Trials = Trials
+            .Where(t => t.Method != "benchmark")
+            .Select(t =>
+            {
+                var rebased = t.FocusTribe is int ft
+                    ? TribalWeights.Build(tribe => (int)tribe == ft ? t.Weights.For(tribe) : version.Weights.For(tribe))
+                    : t.Weights;
+                return t.Validation == null
+                    ? t with { Weights = rebased }
+                    : t with { Weights = rebased, Validation = new(), Confirmation = null, VsChampionTribes = null };
+            }).ToArray()
     };
 
     internal void Save(string path)
@@ -419,7 +513,7 @@ internal sealed class TrainingTimings
     }
 }
 
-internal sealed record TrainingMatch(GameRoom Room, HashSet<Guid> Challengers)
+internal sealed record TrainingMatch(GameRoom Room, HashSet<Guid> Challengers, TribeType? FocusTribe = null)
 {
     internal int StepsLeft;
     internal AI.Spatial.NodeThreatMap Map => Room.BotOrchestrator.IntelCache.ThreatMap;
@@ -442,7 +536,10 @@ internal sealed record TrainingMatch(GameRoom Room, HashSet<Guid> Challengers)
             int tribe = (int)Room.Players[rank.PlayerId].Tribe;
             gaps[tribe] = (gaps[tribe] ?? 0) + (Challengers.Contains(rank.PlayerId) ? rank.Score : -rank.Score);
         }
-        return new(id, new TrainingScore().Add(result, Challengers), gaps);
+        var score = FocusTribe is { } focus
+            ? new TrainingScore().AddFocused(result, Challengers, Room.Players, focus)
+            : new TrainingScore().Add(result, Challengers);
+        return new(id, score, gaps);
     }
 
     internal static TrainingMatch Create(TrainingProgress progress, int id, int seed = 0, bool swap = false, int focusTribe = -1)
@@ -458,6 +555,6 @@ internal sealed record TrainingMatch(GameRoom Room, HashSet<Guid> Challengers)
         room.BotOrchestrator.IntelCache.ThreatMap.Timings = room.Timings;
         room.BotOrchestrator.RegisterAgent(new UtilityV2BotAgent(
             trial.Validation != null ? progress.Champion : default, challengers, trial.Weights));
-        return new(room, challengers);
+        return new(room, challengers, focus);
     }
 }

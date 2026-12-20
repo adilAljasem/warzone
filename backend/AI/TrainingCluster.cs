@@ -156,7 +156,8 @@ internal sealed class BotTraining(TimeProvider time)
             var next = Progress.ChangeChampion(version);
             if (path != null) next.Save(path);
             Progress = next;
-            foreach (var node in nodes.Values) node.Games.RemoveAll(g => g.Validation);
+            var activeIds = next.Trials.Select(t => t.Id).ToHashSet();
+            foreach (var node in nodes.Values) node.Games.RemoveAll(g => g.Validation || !activeIds.Contains(g.Trial));
             Allocate();
         }
     }
@@ -232,8 +233,11 @@ internal sealed class BotTraining(TimeProvider time)
             nextPair[key] = seq;
         }
 
-        // Fill validations in qualification order, then finish partial baselines before mutating again.
-        foreach (var trial in Progress.Trials.OrderByDescending(t => t.Confirmation != null).ThenByDescending(t => t.Validation != null))
+        // Fill confirmations, champion benchmarks, then validations, then baseline screenings before creating new candidates.
+        foreach (var trial in Progress.Trials
+            .OrderByDescending(t => t.Confirmation != null)
+            .ThenByDescending(t => t.Method == "benchmark")
+            .ThenByDescending(t => t.Validation != null))
         {
             Assign(trial);
             if (slots == 0) return;
@@ -304,8 +308,9 @@ internal sealed class BotTraining(TimeProvider time)
                 next = next.Record(score, trial, node.Seen, result.TribeGaps);
                 if (next.ChampionGeneration != champion)
                 {
-                    foreach (var worker in nodes.Values) worker.Games.RemoveAll(g => g.Validation);
-                    foreach (var key in nextPair.Keys.Where(k => k.Stage > 0).ToArray()) nextPair.Remove(key);
+                    var activeIds = next.Trials.Select(t => t.Id).ToHashSet();
+                    foreach (var worker in nodes.Values) worker.Games.RemoveAll(g => g.Validation || !activeIds.Contains(g.Trial));
+                    foreach (var key in nextPair.Keys.Where(k => k.Stage > 0 || !activeIds.Contains(k.Trial)).ToArray()) nextPair.Remove(key);
                 }
                 else
                 {

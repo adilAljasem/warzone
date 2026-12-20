@@ -30,39 +30,43 @@ public sealed record TribeEsState(
     double Sigma = 0.14,
     int Updates = 0,
     EsSample[]? Samples = null,
-    bool PendingMeanCheck = false);
+    bool PendingMeanCheck = false,
+    int BoundsVersion = 0);
 
 internal static class TrainingEvolution
 {
     internal const int ParamCount = 24;
     internal const int EsBatchSize = 8;
     internal const int EsParents = 4;
+    internal const int CurrentBoundsVersion = 2;
+    internal const double ChampionAnchorFitness = 1.50;
+    private const double MeanLearningRate = 0.65;
 
     internal static readonly TribeType[] Tribes = Enum.GetValues<TribeType>();
 
     // (Min, Max, Default) for each of the 24 per-tribe trainable parameters.
     internal static readonly (double Min, double Max, double Default)[] Bounds =
     [
-        (-0.40, 0.40, 0.0),   // 0: Economy
-        (-0.40, 0.40, 0.0),   // 1: Military
-        (-0.40, 0.40, 0.0),   // 2: Defense
-        (-0.40, 0.40, 0.0),   // 3: Oasis
-        (-0.40, 0.40, 0.0),   // 4: Raid
-        (-0.40, 0.40, 0.0),   // 5: Siege
+        (-0.55, 0.55, 0.0),   // 0: Economy
+        (-0.55, 0.55, 0.0),   // 1: Military
+        (-0.55, 0.55, 0.0),   // 2: Defense
+        (-0.55, 0.55, 0.0),   // 3: Oasis
+        (-0.55, 0.55, 0.0),   // 4: Raid
+        (-0.55, 0.55, 0.0),   // 5: Siege
         (0.0, 180.0, 30.0),   // 6: AttackDelay
         (0.0, 60.0, 10.0),    // 7: AttackInterval
         (0.0, 0.50, 0.20),    // 8: ReserveShare
         (0.0, 1.0, 0.45),     // 9: CavalryShare
         (0.0, 1.0, 0.40),     // 10: SpearShare
-        (-0.40, 0.40, 0.0),   // 11: MainHall
-        (-0.40, 0.40, 0.0),   // 12: Warehouse
-        (-0.40, 0.40, 0.0),   // 13: Barracks
-        (-0.40, 0.40, 0.0),   // 14: Stable
-        (-0.40, 0.40, 0.0),   // 15: SiegeWorkshop
-        (-0.40, 0.40, 0.0),   // 16: Smithy
-        (-0.40, 0.40, 0.0),   // 17: Hospital
-        (-0.40, 0.40, 0.0),   // 18: Wall
-        (-0.40, 0.40, 0.0),   // 19: Market
+        (-0.55, 0.55, 0.0),   // 11: MainHall
+        (-0.55, 0.55, 0.0),   // 12: Warehouse
+        (-0.55, 0.55, 0.0),   // 13: Barracks
+        (-0.55, 0.55, 0.0),   // 14: Stable
+        (-0.55, 0.55, 0.0),   // 15: SiegeWorkshop
+        (-0.55, 0.55, 0.0),   // 16: Smithy
+        (-0.55, 0.55, 0.0),   // 17: Hospital
+        (-0.55, 0.55, 0.0),   // 18: Wall
+        (-0.55, 0.55, 0.0),   // 19: Market
         (0.65, 1.50, 1.0),    // 20: SiegePowerMultiplier
         (0.40, 1.60, 1.0),    // 21: BoomWindowMultiplier
         (-0.20, 0.20, 0.0),   // 22: RetreatBias
@@ -152,11 +156,11 @@ internal static class TrainingEvolution
         return new BotWeights(Val(0), Val(1), Val(2), Val(3), Val(4), Val(5), tactics);
     }
 
-    internal static TribeEsState CreateEsState(BotWeights weights, double sigma = 0.14)
+    internal static TribeEsState CreateEsState(BotWeights weights, double sigma = 0.14, int updates = 0)
     {
         var diag = new double[ParamCount];
         Array.Fill(diag, 1.0);
-        return new TribeEsState(Encode(weights), diag, new double[ParamCount], sigma, 0, [], false);
+        return new TribeEsState(Encode(weights), diag, new double[ParamCount], sigma, updates, [], false, CurrentBoundsVersion);
     }
 
     internal static TribeEsState[] EnsureEs(TribeEsState[]? existing, TribalWeights champion)
@@ -165,10 +169,11 @@ internal static class TrainingEvolution
         for (int i = 0; i < Tribes.Length; i++)
         {
             var current = existing != null && i < existing.Length ? existing[i] : null;
-            if (current != null && current.Mean.Length == ParamCount && current.Diag.Length == ParamCount && current.Path.Length == ParamCount)
+            if (current != null && current.BoundsVersion == CurrentBoundsVersion
+                && current.Mean.Length == ParamCount && current.Diag.Length == ParamCount && current.Path.Length == ParamCount)
                 result[i] = current;
             else
-                result[i] = CreateEsState(champion.For(Tribes[i]));
+                result[i] = CreateEsState(champion.For(Tribes[i]), updates: current?.Updates ?? 0);
         }
         return result;
     }
@@ -187,7 +192,8 @@ internal static class TrainingEvolution
                 Path = new double[ParamCount],
                 Sigma = Math.Clamp(Math.Max(s.Sigma, 0.10), 0.04, 0.25),
                 Samples = [],
-                PendingMeanCheck = false
+                PendingMeanCheck = false,
+                BoundsVersion = CurrentBoundsVersion
             };
         }
         return es;
@@ -224,7 +230,7 @@ internal static class TrainingEvolution
                     ? tt[i]
                     : null;
             double winRate = score?.WinRate ?? 0.50;
-            double deficit = Math.Clamp(0.75 - winRate, 0.10, 0.55);
+            double deficit = Math.Clamp(0.80 - winRate, 0.10, 0.60);
             double freshness = 1.0 + 0.45 / (1.0 + es[i].Updates);
             weights[i] = deficit * freshness;
             total += weights[i];
@@ -239,14 +245,25 @@ internal static class TrainingEvolution
         return Tribes.Length - 1;
     }
 
-    internal static (TrainingTrial Trial, TribeEsState[] Es) CreateWithEs(TrainingProgress state)
+    internal static (TrainingTrial Trial, TribeEsState[] Es, bool StartedBenchmark) CreateWithEs(TrainingProgress state)
     {
         var random = Random.Shared;
         var champion = state.Champion;
         var es = EnsureEs(state.Es, champion);
         int seedBase = random.Next(1, int.MaxValue);
 
-        // If any tribe just completed an ES batch update, evaluate its new mean directly.
+        // After a promotion, run a single 60-game full-roster benchmark vs baseline to measure true Champion progress.
+        if (state.PendingBenchmark && !state.Trials.Any(t => t.Method == "benchmark"))
+        {
+            return (new TrainingTrial(champion, new(), state.Generation + 1, Validation: null,
+                Method: "benchmark", FocusTribe: null, SeedBase: seedBase), es, true);
+        }
+
+        // Once a Champion is established, champion perturbations go straight to Validation vs Champion,
+        // avoiding redundant baseline passes (94% pass rate).
+        bool directValidation = state.Promotions > 0;
+
+        // If any tribe just completed a promising ES batch update, evaluate its new mean directly against Champion.
         for (int i = 0; i < Tribes.Length; i++)
         {
             if (!es[i].PendingMeanCheck) continue;
@@ -254,7 +271,9 @@ internal static class TrainingEvolution
             updatedEs[i] = es[i] with { PendingMeanCheck = false };
             var meanWeights = Decode(es[i].Mean);
             var full = TribalWeights.Build(t => (int)t == i ? meanWeights : champion.For(t));
-            return (new TrainingTrial(full, new(), state.Generation + 1, Method: "es-mean", FocusTribe: i, SeedBase: seedBase), updatedEs);
+            return (new TrainingTrial(full, new(), state.Generation + 1,
+                Validation: directValidation ? new() : null,
+                Method: "es-mean", FocusTribe: i, SeedBase: seedBase), updatedEs, false);
         }
 
         var method = Method(random.Next(100), state.SincePromotion);
@@ -299,7 +318,10 @@ internal static class TrainingEvolution
                 break;
         }
 
-        return (new TrainingTrial(weights, new(), state.Generation + 1, Method: method, FocusTribe: focusTribe, SeedBase: seedBase), es);
+        // Only fresh random exploration (and initial pre-promotion trials) screen against Baseline first.
+        var initialValidation = directValidation && method != "explore" ? new TrainingScore() : null;
+        return (new TrainingTrial(weights, new(), state.Generation + 1,
+            Validation: initialValidation, Method: method, FocusTribe: focusTribe, SeedBase: seedBase), es, false);
     }
 
     internal static TrainingTrial Create(TrainingProgress state) => CreateWithEs(state).Trial;
@@ -325,7 +347,9 @@ internal static class TrainingEvolution
 
     internal static double EliteScore(TrainingTrial trial)
     {
-        double baseMetric = trial.Baseline.WinRate + 0.08 * Math.Tanh(trial.Baseline.AverageScoreGap / 1500.0);
+        double baseMetric = trial.Baseline.Games > 0
+            ? trial.Baseline.WinRate + 0.08 * Math.Tanh(trial.Baseline.AverageScoreGap / 1500.0)
+            : 0.50;
         if (trial.Confirmation is { Games: >= 16 } c)
             return 2.0 + c.WinRate + 0.08 * Math.Tanh(c.AverageScoreGap / 1500.0) + 0.10 * baseMetric;
         if (trial.Validation is { Games: >= 16 } v)
@@ -338,8 +362,8 @@ internal static class TrainingEvolution
         var es = EnsureEs(existing, champion);
         if (finished.FocusTribe is not int tribe || tribe < 0 || tribe >= Tribes.Length)
             return es;
-        // Do not feed es-mean verification runs back into the sample pool as perturbation draws.
-        if (finished.Method == "es-mean") return es;
+        // Do not feed es-mean verification or benchmark runs back into the perturbation pool.
+        if (finished.Method is "es-mean" or "benchmark") return es;
 
         var current = es[tribe];
         var sample = new EsSample(Encode(finished.Weights.For(Tribes[tribe])), TrialFitness(finished, tribe));
@@ -352,14 +376,17 @@ internal static class TrainingEvolution
             return next;
         }
 
-        next[tribe] = UpdateEsDistribution(current, samples);
+        next[tribe] = UpdateEsDistribution(current, samples, Encode(champion.For(Tribes[tribe])));
         return next;
     }
 
-    // Separable CMA-ES update (mean + cumulative step-size adaptation + diagonal covariance scaling).
-    internal static TribeEsState UpdateEsDistribution(TribeEsState state, EsSample[] samples)
+    // Champion-anchored damped separable CMA-ES update (prevents drifting toward losing batches).
+    internal static TribeEsState UpdateEsDistribution(TribeEsState state, EsSample[] samples, double[]? championAnchor = null)
     {
-        var ranked = samples.OrderByDescending(s => s.Fitness).Take(EsParents).ToArray();
+        IEnumerable<EsSample> pool = championAnchor != null
+            ? samples.Append(new EsSample(championAnchor, ChampionAnchorFitness))
+            : samples;
+        var ranked = pool.OrderByDescending(s => s.Fitness).Take(EsParents).ToArray();
         int n = ParamCount;
         double cSigma = (MuEff + 2.0) / (n + MuEff + 5.0);
         double dSigma = 1.0 + cSigma + 2.0 * Math.Max(0.0, Math.Sqrt((MuEff - 1.0) / (n + 1.0)) - 1.0);
@@ -385,8 +412,9 @@ internal static class TrainingEvolution
                 weightedVar += RecombinationWeights[k] * norm * norm;
             }
 
-            newMean[i] = Math.Clamp(state.Mean[i] + step, 0.0, 1.0);
-            double z = step / (sigma * diag);
+            double dampedStep = MeanLearningRate * step;
+            newMean[i] = Math.Clamp(state.Mean[i] + dampedStep, 0.0, 1.0);
+            double z = dampedStep / (sigma * diag);
             double p = (1.0 - cSigma) * state.Path[i] + Math.Sqrt(cSigma * (2.0 - cSigma) * MuEff) * z;
             newPath[i] = p;
             pathSq += p * p;
@@ -396,9 +424,15 @@ internal static class TrainingEvolution
         }
 
         double pathNorm = Math.Sqrt(pathSq);
-        double newSigma = Math.Clamp(state.Sigma * Math.Exp((cSigma / dSigma) * (pathNorm / ChiN - 1.0)), 0.03, 0.30);
+        double newSigma = Math.Clamp(state.Sigma * Math.Exp((cSigma / dSigma) * (pathNorm / ChiN - 1.0)), 0.03, 0.28);
 
-        return new TribeEsState(newMean, newDiag, newPath, newSigma, state.Updates + 1, [], PendingMeanCheck: true);
+        // Only spend a verification trial on es-mean when at least one sample outperformed the Champion anchor
+        // (or outperformed 0.55 on baseline if pre-champion).
+        double bestSample = samples.Max(s => s.Fitness);
+        bool worthChecking = championAnchor != null ? bestSample > ChampionAnchorFitness : bestSample > 0.55;
+
+        return new TribeEsState(newMean, newDiag, newPath, newSigma, state.Updates + 1, [],
+            PendingMeanCheck: worthChecking, BoundsVersion: CurrentBoundsVersion);
     }
 
     private static TribalWeights Cross(TrainingTrial[] elites, TribalWeights champion)
@@ -411,8 +445,8 @@ internal static class TrainingEvolution
         var picks = new bool[Tribes.Length];
         for (int i = 0; i < picks.Length; i++)
         {
-            var left = a.Tribes?[i];
-            var right = b.Tribes?[i];
+            var left = a.VsChampionTribes?[i] is { Games: >= 15 } lv ? lv : a.Tribes?[i];
+            var right = b.VsChampionTribes?[i] is { Games: >= 15 } rv ? rv : b.Tribes?[i];
             picks[i] = left is { Games: >= 15 } && right is { Games: >= 15 }
                 ? left.WinRate >= right.WinRate
                 : EliteScore(a) >= EliteScore(b) ? Random.Shared.Next(4) != 0 : Random.Shared.Next(4) == 0;

@@ -332,21 +332,89 @@ if (args.Length == 0 || args.Contains("--evolution"))
     Check(tacticalSkill.Tactics?.SiegePowerMultiplier != expected.Romans.Tactics?.SiegePowerMultiplier
         && tacticalSkill.Economy == expected.Romans.Economy,
         "MutateSkill can tune expanded tactical parameters individually");
-    // Verify per-tribe separable CMA-ES batch update moves Mean toward higher-fitness vectors and schedules es-mean verification.
+    // Verify per-tribe separable CMA-ES batch update (champion-anchored + damped) and BoundsVersion migration.
     var esInit = TrainingEvolution.CreateEsState(default);
+    var anchorVec = TrainingEvolution.Encode(default);
     var esSamples = Enumerable.Range(0, TrainingEvolution.EsBatchSize).Select(i =>
     {
         var vec = new double[TrainingEvolution.ParamCount];
         Array.Fill(vec, i < 4 ? 0.85 : 0.15);
         return new EsSample(vec, Fitness: i < 4 ? 1.8 : 0.2);
     }).ToArray();
-    var esAfter = TrainingEvolution.UpdateEsDistribution(esInit, esSamples);
-    Check(esAfter.Updates == 1 && esAfter.PendingMeanCheck && esAfter.Mean.All(v => v > 0.65)
-        && esAfter.Sigma is >= 0.03 and <= 0.30, "Separable CMA-ES shifts mean toward top performers with bounded sigma");
-    var esState = progress with { Es = Enumerable.Range(0, 5).Select(i => i == 1 ? esAfter : esInit).ToArray() };
-    var (meanTrial, afterMeanEs) = TrainingEvolution.CreateWithEs(esState);
-    Check(meanTrial.Method == "es-mean" && meanTrial.FocusTribe == 1 && !afterMeanEs[1].PendingMeanCheck,
-        "Completed ES batch immediately schedules an es-mean verification candidate for that tribe");
+    var esAfter = TrainingEvolution.UpdateEsDistribution(esInit, esSamples, anchorVec);
+    Check(esAfter.Updates == 1 && esAfter.PendingMeanCheck && esAfter.Mean.All(v => v > 0.58)
+        && esAfter.Sigma is >= 0.03 and <= 0.28, "Champion-anchored damped CMA-ES shifts mean toward winners with bounded sigma");
+    var weakSamples = Enumerable.Range(0, TrainingEvolution.EsBatchSize).Select(_ =>
+    {
+        var vec = new double[TrainingEvolution.ParamCount];
+        Array.Fill(vec, 0.90);
+        return new EsSample(vec, Fitness: 1.35); // all worse than Champion anchor (1.50)
+    }).ToArray();
+    var esWeak = TrainingEvolution.UpdateEsDistribution(esInit, weakSamples, anchorVec);
+    Check(!esWeak.PendingMeanCheck, "Losing ES batch skips wasted es-mean verification and anchors toward Champion");
+    var staleEs = esInit with { BoundsVersion = 0, Updates = 5, Mean = new double[TrainingEvolution.ParamCount] };
+    var migratedEs = TrainingEvolution.EnsureEs([staleEs], expected);
+    Check(migratedEs[0].BoundsVersion == TrainingEvolution.CurrentBoundsVersion && migratedEs[0].Updates == 5
+        && migratedEs[0].Mean.SequenceEqual(TrainingEvolution.Encode(expected.Romans)),
+        "BoundsVersion migration re-encodes ES mean from Champion while preserving update count");
+    // Verify automatic Champion benchmark right after promotion and direct-to-Validation for subsequent perturbations.
+    Check(passedConfirmation.PendingBenchmark, "Promotion sets PendingBenchmark for an automatic Champion benchmark vs baseline");
+    var benchState = progress;
+    var benchTrial = benchState.Trials.Single(t => t.Method == "benchmark");
+    Check(!benchState.PendingBenchmark && benchTrial.Validation == null && benchTrial.Weights == progress.Champion,
+        "First post-promotion trial benchmarks the new Champion directly against baseline");
+    for (int i = 0; i < TrainingProgress.BaselineSample; i++)
+        benchState = benchState.Record(new(Wins: i < 48 ? 1 : 0, Losses: i < 48 ? 0 : 1), benchTrial.Id, clock.GetUtcNow(), [100, 50, -20, 80, 120]);
+    Check(benchState.ChampionBaselineWins == 80 && benchState.ChampionTribes![0].Wins == 60
+        && benchState.Trials.All(t => t.Id != benchTrial.Id) && benchState.SincePromotion == 0,
+        "Completed benchmark updates ChampionBaselineWins and ChampionTribes without counting as stagnation");
+    var esState = benchState with { Es = Enumerable.Range(0, 5).Select(i => i == 1 ? esAfter : esInit).ToArray() };
+    var (meanTrial, afterMeanEs, startedBench) = TrainingEvolution.CreateWithEs(esState);
+    Check(!startedBench && meanTrial.Method == "es-mean" && meanTrial.FocusTribe == 1 && meanTrial.Validation != null && !afterMeanEs[1].PendingMeanCheck,
+        "Completed ES batch schedules an es-mean verification directly in Validation against the Champion");
+    // Verify pure focused-tribe scoring (AddFocused) ignores coin-flip wins by symmetric non-focus tribes.
+    var pGermCh = Guid.NewGuid(); var pGermOp = Guid.NewGuid(); var pMongOp = Guid.NewGuid();
+    var focusPlayers = new Dictionary<Guid, RoomPlayer>
+    {
+        [pGermCh] = new(pGermCh, "G1", TribeType.Germans, "#fff", BotPersonality.Aggressive),
+        [pGermOp] = new(pGermOp, "G2", TribeType.Germans, "#000", BotPersonality.Aggressive),
+        [pMongOp] = new(pMongOp, "M1", TribeType.Mongols, "#f00", BotPersonality.Aggressive)
+    };
+    var focusResult = new MatchResult("CrownKeep", [pMongOp], [
+        new RankSnapshot(pMongOp, 5000, 300, 2, 10, 0, 0, 0, false),
+        new RankSnapshot(pGermCh, 2400, 0, 1, 5, 0, 0, 0, false),
+        new RankSnapshot(pGermOp, 1800, 0, 1, 2, 0, 0, 0, false)
+    ]);
+    var focusedScore = new TrainingScore().AddFocused(focusResult, [pGermCh], focusPlayers, TribeType.Germans);
+    Check(focusedScore.Wins == 1 && focusedScore.ScoreDifference == 1200,
+        "Focused-tribe scoring awards a win when Challenger focused tribe outscores Opponent despite a symmetric other tribe winning FFA");
+    // Verify per-tribe no-regression guard on all-tribe promotions AND rebasing concurrent single-tribe trials.
+    var prevChamp = new TribalWeights().Mutate(0.2);
+    var candAll = prevChamp.Mutate(0.5);
+    var germOnly = TribalWeights.Build(t => t == TribeType.Germans ? prevChamp.Germans.Mutate(0.4) : prevChamp.For(t));
+    var regGaps = new TribeScore[]
+    {
+        new(30, 22, 0, 3000), // Romans strong
+        new(30, 10, 0, -2000), // Germans regressed (33.3% < 47%)
+        new(30, 20, 0, 2000), // Greeks strong
+        new(30, 21, 0, 2500), // Mongols strong
+        new(30, 22, 0, 3000)  // Persians strong
+    };
+    var guardState = new TrainingProgress
+    {
+        Generation = 10, Promotions = 1, Champion = prevChamp,
+        Trials =
+        [
+            new TrainingTrial(candAll, new(), 10, Validation: new(45, 35), Confirmation: new(111, 88), Method: "refine", VsChampionTribes: regGaps),
+            new TrainingTrial(germOnly, new(), 11, Validation: new(10, 5), Method: "es", FocusTribe: (int)TribeType.Germans)
+        ]
+    };
+    guardState = guardState.Record(new(Wins: 1), 10, clock.GetUtcNow(), [100, -100, 100, 100, 100]);
+    Check(guardState.Champion.Romans == candAll.Romans && guardState.Champion.Germans == prevChamp.Germans,
+        "No-regression guard promotes improved tribes while keeping Champion weights for any regressed tribe");
+    var rebasedGermTrial = guardState.Trials.Single(t => t.Id == 11);
+    Check(rebasedGermTrial.Weights.Germans == germOnly.Germans && rebasedGermTrial.Weights.Romans == candAll.Romans,
+        "Promotion rebases in-flight single-tribe trials so concurrent tribe updates never clobber each other");
     var archive = new TrainingProgress();
     for (int wins = 0; wins < 12; wins++)
     {
