@@ -7,6 +7,7 @@ internal enum FormationPurpose
 {
     FastRaid,
     Intercept,
+    FieldAssault,
     Siege,
     Conquest,
     Raze,
@@ -39,11 +40,11 @@ internal static class FormationPlanner
     private static readonly UnitRole[] AssaultCombatOrder =
     [
         UnitRole.HeavyCavalry,
-        UnitRole.Swordsman,
         UnitRole.Cavalry,
-        UnitRole.Spearman,
+        UnitRole.Swordsman,
         UnitRole.LightCavalry,
-        UnitRole.Infantry
+        UnitRole.Infantry,
+        UnitRole.Spearman
     ];
 
     private static readonly UnitRole[] DefenseCombatOrder =
@@ -67,7 +68,8 @@ internal static class FormationPlanner
         int minFighters,
         int reserveAtHome,
         BotDifficulty difficulty = BotDifficulty.Normal,
-        BotTactics? tactics = null)
+        BotTactics? tactics = null,
+        bool allowDefensiveFallback = false)
     {
         if (home.Ruined) return null;
 
@@ -81,14 +83,31 @@ internal static class FormationPlanner
             _ => AssaultCombatOrder
         };
 
-        var available = CountAvailableForRoles(home, roleOrder);
-        // Infantry left behind already counts toward the village reserve on mounted raids.
-        if (tactics != null && roleOrder == FastCavalryOrder && reserveAtHome > 0)
+        var isOffensiveAssault = purpose is FormationPurpose.FieldAssault or FormationPurpose.Siege
+            or FormationPurpose.Conquest or FormationPurpose.Raze or FormationPurpose.CastleAssault;
+        var excludeDefensive = isOffensiveAssault;
+        var effectiveReserve = reserveAtHome;
+
+        var available = CountAvailableForRoles(home, roleOrder, excludeDefensive);
+        if (excludeDefensive)
         {
-            int infantry = CountAvailableForRoles(home, AssaultCombatOrder) - available;
-            reserveAtHome = Math.Max(0, reserveAtHome - infantry);
+            // Defensive specialists left behind at home already fulfill village defense reserve.
+            var defensiveAtHome = CountAvailableForRoles(home, AssaultCombatOrder, excludeDefensive: false) - available;
+            effectiveReserve = Math.Max(0, reserveAtHome - defensiveAtHome);
+            if (available - effectiveReserve < minFighters && allowDefensiveFallback)
+            {
+                excludeDefensive = false;
+                available = CountAvailableForRoles(home, roleOrder, excludeDefensive: false);
+                effectiveReserve = reserveAtHome;
+            }
         }
-        var budget = Math.Min(Math.Min(desiredMaxFighters, 9500), Math.Max(0, available - reserveAtHome));
+        else if (tactics != null && roleOrder == FastCavalryOrder && effectiveReserve > 0)
+        {
+            // Infantry left behind already counts toward the village reserve on mounted raids.
+            int infantry = CountAvailableForRoles(home, AssaultCombatOrder, excludeDefensive: false) - available;
+            effectiveReserve = Math.Max(0, effectiveReserve - infantry);
+        }
+        var budget = Math.Min(Math.Min(desiredMaxFighters, 9500), Math.Max(0, available - effectiveReserve));
         if (budget < minFighters) return null;
 
         var needCatapult = purpose == FormationPurpose.Raze;
@@ -104,7 +123,7 @@ internal static class FormationPlanner
         while (currentBudget >= minFighters)
         {
             scratch.Clear();
-            var built = BuildCandidate(home, roleOrder, currentBudget, includeSiege, needGovernor, difficulty, tactics, scratch);
+            var built = BuildCandidate(home, roleOrder, currentBudget, includeSiege, needGovernor, difficulty, tactics, excludeDefensive, scratch);
             if (built && FinalizeWithSupply(home, destination, scratch, purpose, smithyLevel, copyOnSuccess: true) is { } finalized)
                 return finalized;
 
@@ -143,7 +162,8 @@ internal static class FormationPlanner
                 var role = stack.Unit.Definition.Role;
                 if (role is UnitRole.Wagon or UnitRole.Governor) continue;
 
-                var isDefensiveRole = role is UnitRole.Spearman or UnitRole.Infantry;
+                var isDefensiveRole = CombatEstimator.IsDefensiveSpecialist(stack.Unit.Definition)
+                    || role is UnitRole.Spearman or UnitRole.Infantry;
                 if ((pass == 0 && !isDefensiveRole) || (pass == 1 && isDefensiveRole)) continue;
 
                 var alreadyKept = leaveMap.GetValueOrDefault(stack.Unit.UnitId);
@@ -211,7 +231,8 @@ internal static class FormationPlanner
                 var role = stack.Unit.Definition.Role;
                 if (role is UnitRole.Wagon or UnitRole.Governor or UnitRole.Catapult or UnitRole.Ram or UnitRole.Scout) continue;
 
-                var isDefensiveRole = role is UnitRole.Spearman or UnitRole.Infantry;
+                var isDefensiveRole = CombatEstimator.IsDefensiveSpecialist(stack.Unit.Definition)
+                    || role is UnitRole.Spearman or UnitRole.Infantry;
                 if ((pass == 0 && !isDefensiveRole) || (pass == 1 && isDefensiveRole)) continue;
 
                 var already = guardMap.GetValueOrDefault(stack.Unit.UnitId);
@@ -266,6 +287,7 @@ internal static class FormationPlanner
         bool includeGovernor,
         BotDifficulty difficulty,
         BotTactics? tactics,
+        bool excludeDefensive,
         Dictionary<string, int> form)
     {
         var remaining = fighterBudget;
@@ -275,13 +297,22 @@ internal static class FormationPlanner
         {
             int cavalry = (int)Math.Round(fighterBudget * tactics.CavalryShare);
             int infantry = fighterBudget - cavalry;
-            int spears = (int)Math.Round(infantry * tactics.SpearShare);
             foreach (var role in FastCavalryOrder)
-                cavalry -= TakeRoleAcrossTribes(home, form, role, cavalry);
-            TakeRoleAcrossTribes(home, form, UnitRole.Spearman, spears);
-            int melee = infantry - spears;
-            melee -= TakeRoleAcrossTribes(home, form, UnitRole.Swordsman, melee);
-            TakeRoleAcrossTribes(home, form, UnitRole.Infantry, melee);
+                cavalry -= TakeRoleAcrossTribes(home, form, role, cavalry, excludeDefensive);
+            if (!excludeDefensive)
+            {
+                int spears = (int)Math.Round(infantry * tactics.SpearShare);
+                TakeRoleAcrossTribes(home, form, UnitRole.Spearman, spears, excludeDefensive: false);
+                int melee = infantry - spears;
+                melee -= TakeRoleAcrossTribes(home, form, UnitRole.Swordsman, melee, excludeDefensive: false);
+                TakeRoleAcrossTribes(home, form, UnitRole.Infantry, melee, excludeDefensive: false);
+            }
+            else
+            {
+                int melee = infantry;
+                melee -= TakeRoleAcrossTribes(home, form, UnitRole.Swordsman, melee, excludeDefensive: true);
+                TakeRoleAcrossTribes(home, form, UnitRole.Infantry, melee, excludeDefensive: true);
+            }
             var taken = 0;
             foreach (var count in form.Values) taken += count;
             remaining -= taken;
@@ -290,7 +321,7 @@ internal static class FormationPlanner
         foreach (var role in roleOrder)
         {
             if (remaining == 0) break;
-            remaining -= TakeRoleAcrossTribes(home, form, role, remaining);
+            remaining -= TakeRoleAcrossTribes(home, form, role, remaining, excludeDefensive);
         }
 
         if (form.Count == 0) return false;
@@ -298,27 +329,28 @@ internal static class FormationPlanner
         if (includeSiege)
         {
             var maxEngines = difficulty == BotDifficulty.Hard ? 8 : 3;
-            TakeRoleAcrossTribes(home, form, UnitRole.Ram, maxEngines);
-            TakeRoleAcrossTribes(home, form, UnitRole.Catapult, maxEngines);
+            TakeRoleAcrossTribes(home, form, UnitRole.Ram, maxEngines, excludeDefensive: false);
+            TakeRoleAcrossTribes(home, form, UnitRole.Catapult, maxEngines, excludeDefensive: false);
         }
 
         if (includeGovernor)
         {
             // Bring up to 3 Governors (max persuasion cap in CityObjectives.cs: 5 * Math.Min(3, govs) = -15 loyalty/round = 35s conquest!)
             // and never drag slow 6.75-speed Catapults into a Conquest army that wants to capture the village intact.
-            TakeRoleAcrossTribes(home, form, UnitRole.Governor, 3);
+            TakeRoleAcrossTribes(home, form, UnitRole.Governor, 3, excludeDefensive: false);
         }
 
         return true;
     }
 
-    private static int TakeRoleAcrossTribes(VillageEconomy home, Dictionary<string, int> form, UnitRole role, int maxCount)
+    private static int TakeRoleAcrossTribes(VillageEconomy home, Dictionary<string, int> form, UnitRole role, int maxCount, bool excludeDefensive = false)
     {
         var remaining = maxCount;
         foreach (var kv in home.RawGarrison)
         {
             if (remaining <= 0) break;
             if (kv.Value <= 0 || !GameCatalog.Units.TryGetValue(kv.Key, out var def) || def.Role != role) continue;
+            if (excludeDefensive && CombatEstimator.IsDefensiveSpecialist(def)) continue;
             var already = form.GetValueOrDefault(kv.Key);
             var take = Math.Min(remaining, kv.Value - already);
             if (take > 0)
@@ -426,12 +458,13 @@ internal static class FormationPlanner
         requiredWheat = (long)Math.Ceiling(upkeepPerSec * (tripSeconds * 2.0 + 180.0));
     }
 
-    private static int CountAvailableForRoles(VillageEconomy home, UnitRole[] roles)
+    private static int CountAvailableForRoles(VillageEconomy home, UnitRole[] roles, bool excludeDefensive = false)
     {
         var sum = 0;
         foreach (var kv in home.RawGarrison)
         {
             if (kv.Value <= 0 || !GameCatalog.Units.TryGetValue(kv.Key, out var def)) continue;
+            if (excludeDefensive && CombatEstimator.IsDefensiveSpecialist(def)) continue;
             for (var i = 0; i < roles.Length; i++)
             {
                 if (def.Role == roles[i])

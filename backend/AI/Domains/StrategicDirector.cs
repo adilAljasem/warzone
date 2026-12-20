@@ -130,6 +130,7 @@ internal sealed class StrategicDirector
         var wallLvl = 1;
         var ownedOases = cache.GetOwnerOwnedOasisCount(actorId);
         var totalOwnPower = 0.0;
+        var totalOffensivePower = 0.0;
         var hasSiegeReady = false;
         foreach (var v in world.Villages.Values)
         {
@@ -144,6 +145,7 @@ internal sealed class StrategicDirector
             if (wl > wallLvl) wallLvl = wl;
             var gar = cache.GetVillageGarrisonProfile(v.Village.Id);
             totalOwnPower += gar.EffectiveCombatPower;
+            totalOffensivePower += gar.OffensiveCombatPower;
             if (gar.CatapultCount > 0 || gar.GovernorCount > 0) hasSiegeReady = true;
         }
         var armies = world.Armies;
@@ -152,6 +154,7 @@ internal sealed class StrategicDirector
             if (armies[i].OwnerId != actorId) continue;
             var p = cache.GetArmyProfile(armies[i].Id);
             totalOwnPower += p.EffectiveCombatPower;
+            totalOffensivePower += p.OffensiveCombatPower;
             if (p.CatapultCount > 0 || p.GovernorCount > 0) hasSiegeReady = true;
         }
 
@@ -273,9 +276,9 @@ internal sealed class StrategicDirector
         };
         var siegeMult = persProfile.Tactics?.SiegePowerMultiplier is double sm ? Math.Clamp(sm, 0.65, 1.50) : 1.0;
         var siegeThreshold = baseForceThreshold * archetypeSiegeMult * siegeMult;
-        if ((hasSiegeReady && totalOwnPower >= siegeThreshold)
-            || (archetype == BotArchetype.Conqueror && totalOwnPower >= baseForceThreshold * 1.10 && mainHallLevel >= 5)
-            || (personality == BotPersonality.Aggressive && totalOwnPower >= baseForceThreshold * 1.25 && mainHallLevel >= 5))
+        if ((hasSiegeReady && totalOffensivePower >= siegeThreshold)
+            || (archetype == BotArchetype.Conqueror && totalOffensivePower >= baseForceThreshold * 1.10 && mainHallLevel >= 5)
+            || (personality == BotPersonality.Aggressive && totalOffensivePower >= baseForceThreshold * 1.25 && mainHallLevel >= 5))
         {
             return new StrategicPlan(
                 StrategicStance.AllInSiege,

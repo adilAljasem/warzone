@@ -416,6 +416,7 @@ internal sealed class EconomyBrain
                 score = UtilityCurves.InverseLinear(level, 1, 15) * 0.52 + barracksUnlockBoost
                     + tribeProfile.BarracksBonus + persProfile.MilitaryBias * 0.6;
                 if (diffProfile.EnableCounterComposition && counterHint.NeedAntiCavalry && level < 8) score += 0.12;
+                if (!HasUnlockedOffensiveUnit(village) && level < 9) score += 0.08;
                 if (stage is MatchStage.CastlePrep or MatchStage.Expansion) score += 0.06;
                 if (isHard && level < 10) score += 0.06;
                 break;
@@ -424,6 +425,7 @@ internal sealed class EconomyBrain
                 var stableUnlockBoost = level < 6 ? 0.22 : level < 10 ? 0.16 : 0.03;
                 score = UtilityCurves.InverseLinear(level, 1, 15) * 0.50 + stableUnlockBoost
                     + tribeProfile.StableBonus + persProfile.RaidBias * 0.5;
+                if (!HasUnlockedOffensiveUnit(village) && level < 6) score += 0.14;
                 if (stage is MatchStage.CastlePrep or MatchStage.Expansion) score += 0.06;
                 if (isHard && level < 10) score += 0.06;
                 break;
@@ -709,6 +711,20 @@ internal sealed class EconomyBrain
                 else break;
             }
         }
+    }
+
+    private static bool HasUnlockedOffensiveUnit(VillageEconomy village)
+    {
+        var trainings = village.Training;
+        for (var i = 0; i < trainings.Count; i++)
+        {
+            var t = trainings[i];
+            if (!village.IsUnlocked(t)) continue;
+            var def = t.Unit;
+            if (def.Role is UnitRole.Wagon or UnitRole.Governor or UnitRole.Scout or UnitRole.Ram or UnitRole.Catapult) continue;
+            if (!CombatEstimator.IsDefensiveSpecialist(def)) return true;
+        }
+        return false;
     }
 
     private static bool ContainsIndex(ReadOnlySpan<int> span, int count, int value)

@@ -25,9 +25,10 @@ internal readonly record struct ForceProfile(
     int CatapultCount,
     int GovernorCount,
     int ScoutCount,
-    int WagonCount)
+    int WagonCount,
+    double OffensiveCombatPower = 0.0)
 {
-    public static ForceProfile Empty => new(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 0);
+    public static ForceProfile Empty => new(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 0, 0.0);
 
     /// <summary>
     /// Scalar summary of general combat strength for spatial threat maps.
@@ -61,7 +62,8 @@ internal readonly record struct ForceProfile(
             a.CatapultCount + b.CatapultCount,
             a.GovernorCount + b.GovernorCount,
             a.ScoutCount + b.ScoutCount,
-            a.WagonCount + b.WagonCount);
+            a.WagonCount + b.WagonCount,
+            a.OffensiveCombatPower + b.OffensiveCombatPower);
     }
 
     public static ForceProfile Scale(in ForceProfile p, double ratio)
@@ -86,7 +88,8 @@ internal readonly record struct ForceProfile(
             (int)Math.Round(p.CatapultCount * r),
             (int)Math.Round(p.GovernorCount * r),
             (int)Math.Round(p.ScoutCount * r),
-            (int)Math.Round(p.WagonCount * r));
+            (int)Math.Round(p.WagonCount * r),
+            p.OffensiveCombatPower * r);
     }
 }
 
@@ -110,6 +113,18 @@ internal readonly record struct BattleDurationEstimate(
 /// </summary>
 internal static class CombatEstimator
 {
+    /// <summary>
+    /// Returns true for units whose Attack is less than half of their peak defense (e.g., Phalanx, Spearmen, Greek Infantry).
+    /// Because combat caps an attacker's effective defense at Attack, sending defensive specialists on offense wastes their defense.
+    /// </summary>
+    internal static bool IsDefensiveSpecialist(UnitDefinition def)
+    {
+        if (def.Role is UnitRole.Wagon or UnitRole.Governor or UnitRole.Scout or UnitRole.Ram or UnitRole.Catapult)
+            return false;
+        var maxDef = Math.Max(def.Stats.DefenseInfantry, def.Stats.DefenseCavalry);
+        return maxDef > 0 && def.Stats.Attack < maxDef * 0.50;
+    }
+
     private readonly record struct TribeSyntheticUnits(UnitDefinition? Infantry, UnitDefinition? Spearman, UnitDefinition? Cavalry);
 
     private static readonly TribeSyntheticUnits[] TribeSynthLookup = BuildTribeSynthLookup();
@@ -167,30 +182,31 @@ internal static class CombatEstimator
         var governors = 0;
         var scouts = 0;
         var wagons = 0;
+        var offensivePower = 0.0;
 
         if (infCount > 0 && units.Infantry is not null)
             AccumulateUnit(units.Infantry, infCount, smithy,
                 ref totalAttack, ref antiInfDef, ref antiCavDef,
                 ref attEffDefInf, ref attEffDefCav, ref totalHp,
                 ref mountedFighters, ref fighters, ref totalUpkeep,
-                ref minSpeed, ref rams, ref catapults, ref governors, ref scouts, ref wagons);
+                ref minSpeed, ref rams, ref catapults, ref governors, ref scouts, ref wagons, ref offensivePower);
         if (spearCount > 0 && units.Spearman is not null)
             AccumulateUnit(units.Spearman, spearCount, smithy,
                 ref totalAttack, ref antiInfDef, ref antiCavDef,
                 ref attEffDefInf, ref attEffDefCav, ref totalHp,
                 ref mountedFighters, ref fighters, ref totalUpkeep,
-                ref minSpeed, ref rams, ref catapults, ref governors, ref scouts, ref wagons);
+                ref minSpeed, ref rams, ref catapults, ref governors, ref scouts, ref wagons, ref offensivePower);
         if (mountedCount > 0 && units.Cavalry is not null)
             AccumulateUnit(units.Cavalry, mountedCount, smithy,
                 ref totalAttack, ref antiInfDef, ref antiCavDef,
                 ref attEffDefInf, ref attEffDefCav, ref totalHp,
                 ref mountedFighters, ref fighters, ref totalUpkeep,
-                ref minSpeed, ref rams, ref catapults, ref governors, ref scouts, ref wagons);
+                ref minSpeed, ref rams, ref catapults, ref governors, ref scouts, ref wagons, ref offensivePower);
 
         return FinalizeProfile(
             totalAttack, antiInfDef, antiCavDef, attEffDefInf, attEffDefCav, totalHp,
             mountedFighters, fighters, totalUpkeep, minSpeed, smithy,
-            rams, catapults, governors, scouts, wagons);
+            rams, catapults, governors, scouts, wagons, offensivePower);
     }
 
     public static double SmithyModifier(int smithyLevel) =>
@@ -229,6 +245,7 @@ internal static class CombatEstimator
         var governors = 0;
         var scouts = 0;
         var wagons = 0;
+        var offensivePower = 0.0;
 
         for (var i = 0; i < stacks.Count; i++)
         {
@@ -239,13 +256,13 @@ internal static class CombatEstimator
                 ref totalAttack, ref antiInfDef, ref antiCavDef,
                 ref attEffDefInf, ref attEffDefCav, ref totalHp,
                 ref mountedFighters, ref totalFighters, ref totalUpkeep,
-                ref minSpeed, ref rams, ref catapults, ref governors, ref scouts, ref wagons);
+                ref minSpeed, ref rams, ref catapults, ref governors, ref scouts, ref wagons, ref offensivePower);
         }
 
         return FinalizeProfile(
             totalAttack, antiInfDef, antiCavDef, attEffDefInf, attEffDefCav, totalHp,
             mountedFighters, totalFighters, totalUpkeep, minSpeed, smithy,
-            rams, catapults, governors, scouts, wagons);
+            rams, catapults, governors, scouts, wagons, offensivePower);
     }
 
     public static ForceProfile FromUnitCounts(IReadOnlyDictionary<string, int> counts, int smithyLevel = 1)
@@ -268,6 +285,7 @@ internal static class CombatEstimator
         var governors = 0;
         var scouts = 0;
         var wagons = 0;
+        var offensivePower = 0.0;
 
         foreach (var kv in counts)
         {
@@ -276,13 +294,13 @@ internal static class CombatEstimator
                 ref totalAttack, ref antiInfDef, ref antiCavDef,
                 ref attEffDefInf, ref attEffDefCav, ref totalHp,
                 ref mountedFighters, ref totalFighters, ref totalUpkeep,
-                ref minSpeed, ref rams, ref catapults, ref governors, ref scouts, ref wagons);
+                ref minSpeed, ref rams, ref catapults, ref governors, ref scouts, ref wagons, ref offensivePower);
         }
 
         return FinalizeProfile(
             totalAttack, antiInfDef, antiCavDef, attEffDefInf, attEffDefCav, totalHp,
             mountedFighters, totalFighters, totalUpkeep, minSpeed, smithy,
-            rams, catapults, governors, scouts, wagons);
+            rams, catapults, governors, scouts, wagons, offensivePower);
     }
 
     public static ForceProfile Combine(in ForceProfile a, in ForceProfile b)
@@ -318,7 +336,8 @@ internal static class CombatEstimator
             a.CatapultCount + b.CatapultCount,
             a.GovernorCount + b.GovernorCount,
             a.ScoutCount + b.ScoutCount,
-            a.WagonCount + b.WagonCount);
+            a.WagonCount + b.WagonCount,
+            a.OffensiveCombatPower + b.OffensiveCombatPower);
     }
 
     /// <summary>
@@ -534,7 +553,8 @@ internal static class CombatEstimator
         ref int catapults,
         ref int governors,
         ref int scouts,
-        ref int wagons)
+        ref int wagons,
+        ref double offensivePower)
     {
         var stats = def.Stats;
         totalUpkeep += count * stats.WheatUpkeep;
@@ -567,12 +587,17 @@ internal static class CombatEstimator
         if (UnitBalance.Mounted(def.Role) || (def.Role == UnitRole.Scout && def.TrainingBuilding == BuildingType.Stable))
             mountedFighters += count;
 
-        totalAttack += count * stats.Attack * smithy * combatWeight;
-        antiInfDef += count * stats.DefenseInfantry * smithy * combatWeight;
-        antiCavDef += count * stats.DefenseCavalry * smithy * combatWeight;
+        var unitAtk = count * stats.Attack * smithy * combatWeight;
+        var unitDefInf = count * stats.DefenseInfantry * smithy * combatWeight;
+        var unitDefCav = count * stats.DefenseCavalry * smithy * combatWeight;
+        totalAttack += unitAtk;
+        antiInfDef += unitDefInf;
+        antiCavDef += unitDefCav;
         attEffDefInf += count * Math.Min(stats.Attack, stats.DefenseInfantry);
         attEffDefCav += count * Math.Min(stats.Attack, stats.DefenseCavalry);
         totalHp += count * stats.HitPoints;
+        if (!isSiegeEngine && def.Role != UnitRole.Scout && !IsDefensiveSpecialist(def))
+            offensivePower += unitAtk * 0.55 + (unitDefInf + unitDefCav) * 0.225;
     }
 
     private static ForceProfile FinalizeProfile(
@@ -591,7 +616,8 @@ internal static class CombatEstimator
         int catapults,
         int governors,
         int scouts,
-        int wagons)
+        int wagons,
+        double offensivePower)
     {
         var mountedRatio = totalFighters > 0 ? mountedFighters / (double)totalFighters : 0.0;
         var siegePower = rams * 12.0 + catapults * 15.0;
@@ -614,6 +640,7 @@ internal static class CombatEstimator
             catapults,
             governors,
             scouts,
-            wagons);
+            wagons,
+            offensivePower);
     }
 }

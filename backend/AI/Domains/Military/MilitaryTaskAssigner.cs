@@ -292,24 +292,29 @@ internal sealed class MilitaryTaskAssigner
                             : Math.Max(minFighters, (int)(garrisonFighters * 0.78));
             }
 
+            var desperateCastleDispatch = task.Kind == MilitaryTaskKind.CastleContest && task.IsEmergency && task.BasePriority >= 1.45;
+            var effectivePurpose = task.Kind is MilitaryTaskKind.CaptureOasis or MilitaryTaskKind.BurnOasis && task.ExpectedDefense.TotalFighters > 0
+                ? FormationPurpose.FieldAssault
+                : purpose;
             PlannedFormation? planned = null;
             if (task.Kind == MilitaryTaskKind.CaptureOasis && task.ExpectedDefense.TotalFighters == 0)
                 planned = FormationPlanner.PlanFormation(village, task.Position, FormationPurpose.FastRaid, maxFighters, minFighters, reserve, difficulty, persProfile.Tactics);
-            planned ??= FormationPlanner.PlanFormation(village, task.Position, purpose, maxFighters, minFighters, reserve, difficulty, persProfile.Tactics);
+            planned ??= FormationPlanner.PlanFormation(village, task.Position, effectivePurpose, maxFighters, minFighters, reserve, difficulty, persProfile.Tactics, allowDefensiveFallback: desperateCastleDispatch);
             if (planned is null && task.Kind == MilitaryTaskKind.CastleContest)
                 planned = FormationPlanner.PlanFormation(village, task.Position, FormationPurpose.FastRaid, maxFighters, minFighters, reserve, difficulty, persProfile.Tactics);
             if (planned is null && purpose == FormationPurpose.FastRaid
                 && task.Kind is MilitaryTaskKind.RaidVillage or MilitaryTaskKind.DefendOasis or MilitaryTaskKind.AttackArmy)
             {
-                planned = FormationPlanner.PlanFormation(village, task.Position, FormationPurpose.OasisCapture, maxFighters, minFighters, reserve, difficulty, persProfile.Tactics);
+                var fallbackPurpose = task.Kind == MilitaryTaskKind.DefendOasis
+                    ? FormationPurpose.Defense
+                    : FormationPurpose.FieldAssault;
+                planned = FormationPlanner.PlanFormation(village, task.Position, fallbackPurpose, maxFighters, minFighters, reserve, difficulty, persProfile.Tactics);
             }
             if (planned is null) continue;
 
             if (task.Kind == MilitaryTaskKind.InterceptConvoy && task.TargetSpeed > 0.0 && task.TargetDestination is { } convoyDest
                 && !MilitaryHelpers.CanCatchMovingTarget(village.Village.Position, planned.Profile.MinSpeed, task.Position, convoyDest, task.TargetSpeed))
                 continue;
-
-            var desperateCastleDispatch = task.Kind == MilitaryTaskKind.CastleContest && task.IsEmergency && task.BasePriority >= 1.45;
             if (!desperateCastleDispatch && task.Kind is not (MilitaryTaskKind.ScoutSite or MilitaryTaskKind.DefendHome))
             {
                 var patrolThreat = MilitaryHelpers.EstimateVisibleCorridorInterceptor(actorId, village.Village.Position, task.Position, task.TargetId, world, cache);

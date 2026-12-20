@@ -525,6 +525,36 @@ if (args.Length == 0 || args.Contains("--evolution"))
             tactics: tactics with { CavalryShare = 0 })!;
         Check(raid.Units["romans-heavycavalry"] == 15, "Fast raids stay mounted and count infantry left at home");
 
+        // Stat-aware defensive specialist exclusion across all tribes (e.g. Greek Infantry/Phalanx and all Spearmen).
+        Check(Warzone.AI.Spatial.CombatEstimator.IsDefensiveSpecialist(GameCatalog.Units["greeks-infantry"])
+            && Warzone.AI.Spatial.CombatEstimator.IsDefensiveSpecialist(GameCatalog.Units["greeks-spearman"])
+            && Warzone.AI.Spatial.CombatEstimator.IsDefensiveSpecialist(GameCatalog.Units["romans-spearman"])
+            && Warzone.AI.Spatial.CombatEstimator.IsDefensiveSpecialist(GameCatalog.Units["persians-spearman"])
+            && !Warzone.AI.Spatial.CombatEstimator.IsDefensiveSpecialist(GameCatalog.Units["greeks-swordsman"])
+            && !Warzone.AI.Spatial.CombatEstimator.IsDefensiveSpecialist(GameCatalog.Units["greeks-lightcavalry"])
+            && !Warzone.AI.Spatial.CombatEstimator.IsDefensiveSpecialist(GameCatalog.Units["romans-infantry"]),
+            "Unit stat classifier identifies defensive specialists vs real attackers across all tribes");
+        var greekCity = new VillageEconomy(candidate, TribeType.Greeks, new(500, 500));
+        greekCity.ReplaceGarrison([
+            new(BaseUnit.Create(GameCatalog.Units["greeks-infantry"]), 40),
+            new(BaseUnit.Create(GameCatalog.Units["greeks-spearman"]), 30),
+            new(BaseUnit.Create(GameCatalog.Units["greeks-swordsman"]), 15),
+            new(BaseUnit.Create(GameCatalog.Units["greeks-lightcavalry"]), 10)
+        ]);
+        var greekAttack = FormationPlanner.PlanFormation(greekCity, new(510, 500), FormationPurpose.FieldAssault, 50, 10, 30, tactics: tactics)!;
+        Check(!greekAttack.Units.ContainsKey("greeks-infantry") && !greekAttack.Units.ContainsKey("greeks-spearman")
+            && greekAttack.Units["greeks-swordsman"] == 15 && greekAttack.Units["greeks-lightcavalry"] == 10,
+            "Offensive assaults exclude defensive specialists and count them toward home reserve");
+        var greekDefense = FormationPlanner.PlanFormation(greekCity, new(510, 500), FormationPurpose.Defense, 40, 10, 10)!;
+        Check(greekDefense.Units.ContainsKey("greeks-spearman"),
+            "Defense formations still prioritize defensive specialists");
+        var pureDefGarrison = Warzone.AI.Spatial.CombatEstimator.FromUnitCounts(new Dictionary<string, int>
+        {
+            ["greeks-infantry"] = 50, ["greeks-spearman"] = 50
+        });
+        Check(pureDefGarrison.EffectiveCombatPower > 0 && pureDefGarrison.OffensiveCombatPower == 0,
+            "Pure defensive garrison reports zero OffensiveCombatPower so it does not trigger premature AllInSiege");
+
         var match = TrainingMatch.Create(progress, progress.Generation);
         var mirrorA = TrainingMatch.Create(progress, progress.Generation, seed: 4242, swap: false, focusTribe: -1);
         var mirrorB = TrainingMatch.Create(progress, progress.Generation, seed: 4242, swap: true, focusTribe: -1);
