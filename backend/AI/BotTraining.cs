@@ -236,6 +236,8 @@ public sealed record TrainingProgress
     public Dictionary<string, MethodStats> Methods { get; init; } = [];
     public TribeEsState[]? Es { get; init; }
     public bool PendingBenchmark { get; init; }
+    public GenerationResult[] Benchmarks { get; init; } = [];
+    public BotDifficulty ConfirmationDifficulty => BotDifficulty.Hard;
 
     internal static StageDecision EvaluateStage(TrainingScore score, int stage)
     {
@@ -328,7 +330,7 @@ public sealed record TrainingProgress
             {
                 ChampionBaselineWins = pct,
                 ChampionTribes = trial.Tribes,
-                History = History.Append(benchResult).TakeLast(100).ToArray(),
+                Benchmarks = Benchmarks.Append(benchResult).TakeLast(100).ToArray(),
                 Trials = Trials.Where(t => t.Id != id).ToArray()
             };
         }
@@ -374,9 +376,10 @@ public sealed record TrainingProgress
         // Feed every completed focused trial (even rejected ones) into the per-tribe sep-CMA-ES optimizer.
         var updatedEs = TrainingEvolution.Observe(next.Es, Champion, trial);
 
-        // Keep top 10 distinct elites ranked by Champion performance first, then Baseline.
+        // Keep top 10 distinct recent elites (evicting stale candidates > 400 generations old so Elites & Cross stay modern).
+        int minEliteId = Math.Max(0, Generation - 400);
         var elites = Elites
-            .Where(e => e.Weights != trial.Weights)
+            .Where(e => e.Id >= minEliteId && e.Weights != trial.Weights)
             .Append(trial)
             .OrderByDescending(TrainingEvolution.EliteScore)
             .ThenByDescending(t => t.Confirmation?.ScoreDifference ?? t.Validation?.ScoreDifference ?? t.Baseline.ScoreDifference)
@@ -458,7 +461,21 @@ public sealed record TrainingProgress
             ? oldScore.Deserialize<TrainingScore>()! : new TrainingScore();
         if (root.TryGetProperty("Trials", out var saved))
         {
-            if (saved.GetArrayLength() == 0 || saved[0].TryGetProperty("Id", out _)) return progress;
+            if (saved.GetArrayLength() == 0 || saved[0].TryGetProperty("Id", out _))
+            {
+                // Do not count old Normal games toward a Hard confirmation after upgrading.
+                if (!root.TryGetProperty(nameof(ConfirmationDifficulty), out var mode)
+                    || mode.Deserialize<BotDifficulty>() != progress.ConfirmationDifficulty)
+                {
+                    for (var i = 0; i < progress.Trials.Length; i++)
+                    {
+                        var trial = progress.Trials[i];
+                        if (trial.Confirmation is { Games: > 0 })
+                            progress.Trials[i] = trial with { Confirmation = new(), VsChampionTribes = null };
+                    }
+                }
+                return progress;
+            }
 
             // Older batches shared a generation number and a single finalist.
             int finalist = root.TryGetProperty("Finalist", out var best) && best.ValueKind == JsonValueKind.Number
@@ -550,7 +567,8 @@ internal sealed record TrainingMatch(GameRoom Room, HashSet<Guid> Challengers, T
         TribeType? focus = resolvedFocus >= 0 && resolvedFocus < TrainingEvolution.Tribes.Length
             ? TrainingEvolution.Tribes[resolvedFocus]
             : null;
-        var room = GameRoom.CreateTrainingMatch(challengers, seed, swap, focus);
+        var difficulty = trial.Confirmation is null ? BotDifficulty.Normal : progress.ConfirmationDifficulty;
+        var room = GameRoom.CreateTrainingMatch(challengers, seed, swap, focus, difficulty);
         room.Timings = new();
         room.BotOrchestrator.IntelCache.ThreatMap.Timings = room.Timings;
         room.BotOrchestrator.RegisterAgent(new UtilityV2BotAgent(

@@ -34,8 +34,9 @@ internal static class UtilityCurves
         return Clamp01(x / (x + halfPoint));
     }
 
+    // Mission priorities can exceed one. Clamping erases both emergency priority and the incumbent's bonus.
     public static double ApplyHysteresis(double score, bool isCurrentChoice, double bonus = 0.12) =>
-        isCurrentChoice ? Clamp01(score + bonus) : Clamp01(score);
+        score + (isCurrentChoice ? bonus : 0.0);
 
     /// <summary>
     /// Selects one candidate from up to the top K close-scoring options with probability

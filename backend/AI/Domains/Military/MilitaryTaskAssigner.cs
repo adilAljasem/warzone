@@ -40,6 +40,7 @@ internal sealed class MilitaryTaskAssigner
         for (var i = 0; i < tasks.Count; i++)
         {
             var task = tasks[i];
+            if (!task.CanArriveInTime(army.Position, army.Speed, world.RemainingSeconds)) continue;
             if (isScoutArmy && task.Kind != MilitaryTaskKind.ScoutSite) continue;
             if (!isScoutArmy && task.Kind == MilitaryTaskKind.ScoutSite) continue;
 
@@ -77,20 +78,9 @@ internal sealed class MilitaryTaskAssigner
 
         if (selected is not { } bestTask || bestScore < 0.25) return false;
 
-        var isTargetUpgrade = hasPrev && prev!.TargetId == bestTask.TargetId && (
-            (prev.Kind == MilitaryTaskKind.CastlePrepMove && bestTask.Kind == MilitaryTaskKind.CastleContest)
-            || (prev.Kind == MilitaryTaskKind.RaidVillage && bestTask.Kind == MilitaryTaskKind.SiegeVillage));
-
-        // Centralized anti-ping-pong + commit-lock evaluation inside ArmyCommandGate!
-        var verdict = gate.EvaluateReassignment(army, bestTask.Kind, bestTask.TargetId, bestScore, bestTask.IsEmergency, allowSameTargetUpgrade: isTargetUpgrade);
-        if (verdict is ReassignVerdict.AlreadyOnTarget or ReassignVerdict.BlockedByCommitLock)
-            return true;
-        if (verdict != ReassignVerdict.Allowed)
-            return false;
-
         var oldTargetId = isStillExecutingOrder ? army.TargetId : null;
         var commitDuration = bestTask.Kind is MilitaryTaskKind.InterceptConvoy or MilitaryTaskKind.AttackArmy ? 10.0 : 15.0;
-        if (!gate.TryExecuteTask(army, bestTask, diffProfile.Difficulty, bestScore, commitDuration, enforceCommitLock: false))
+        if (!gate.TryExecuteTask(army, bestTask, diffProfile.Difficulty, bestScore, commitDuration))
             return false;
 
         if (oldTargetId is { } oldTid && oldTid != bestTask.TargetId
@@ -300,7 +290,8 @@ internal sealed class MilitaryTaskAssigner
             if (task.Kind == MilitaryTaskKind.CaptureOasis && task.ExpectedDefense.TotalFighters == 0)
                 planned = FormationPlanner.PlanFormation(village, task.Position, FormationPurpose.FastRaid, maxFighters, minFighters, reserve, difficulty, persProfile.Tactics);
             planned ??= FormationPlanner.PlanFormation(village, task.Position, effectivePurpose, maxFighters, minFighters, reserve, difficulty, persProfile.Tactics, allowDefensiveFallback: desperateCastleDispatch);
-            if (planned is null && task.Kind == MilitaryTaskKind.CastleContest)
+            if (task.Kind == MilitaryTaskKind.CastleContest && (planned is null
+                || !task.CanArriveInTime(village.Village.Position, planned.Profile.MinSpeed, world.RemainingSeconds)))
                 planned = FormationPlanner.PlanFormation(village, task.Position, FormationPurpose.FastRaid, maxFighters, minFighters, reserve, difficulty, persProfile.Tactics);
             if (planned is null && purpose == FormationPurpose.FastRaid
                 && task.Kind is MilitaryTaskKind.RaidVillage or MilitaryTaskKind.DefendOasis or MilitaryTaskKind.AttackArmy)
@@ -310,7 +301,7 @@ internal sealed class MilitaryTaskAssigner
                     : FormationPurpose.FieldAssault;
                 planned = FormationPlanner.PlanFormation(village, task.Position, fallbackPurpose, maxFighters, minFighters, reserve, difficulty, persProfile.Tactics);
             }
-            if (planned is null) continue;
+            if (planned is null || !task.CanArriveInTime(village.Village.Position, planned.Profile.MinSpeed, world.RemainingSeconds)) continue;
 
             if (task.Kind == MilitaryTaskKind.InterceptConvoy && task.TargetSpeed > 0.0 && task.TargetDestination is { } convoyDest
                 && !MilitaryHelpers.CanCatchMovingTarget(village.Village.Position, planned.Profile.MinSpeed, task.Position, convoyDest, task.TargetSpeed))

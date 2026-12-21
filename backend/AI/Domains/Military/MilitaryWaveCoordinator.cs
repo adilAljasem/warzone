@@ -173,7 +173,7 @@ internal sealed class MilitaryWaveCoordinator
             var planned = FormationPlanner.PlanFormation(city, waveTask.Position, purpose, maxF, 18, reserve, difficulty, persProfile.Tactics);
             if (planned is null && purpose is FormationPurpose.Conquest or FormationPurpose.Raze or FormationPurpose.FastRaid)
                 planned = FormationPlanner.PlanFormation(city, waveTask.Position, FormationPurpose.OasisCapture, maxF, 18, reserve, difficulty, persProfile.Tactics);
-            if (planned is not null)
+            if (planned is not null && waveTask.CanArriveInTime(city.Village.Position, planned.Profile.MinSpeed, world.RemainingSeconds))
                 waveVillageBuffer.Add((city, planned));
         }
 
@@ -219,7 +219,7 @@ internal sealed class MilitaryWaveCoordinator
                 if (waveTask.Kind == MilitaryTaskKind.SiegeVillage && !isSpec && launched == 0)
                     execTask = waveTask with { Kind = MilitaryTaskKind.RaidVillage, AttackObjective = AttackObjective.Raid };
 
-                if (gate.TryExecuteTask(army, execTask, difficulty, bestWaveScore, commitSeconds: 15.0, missionTagOverride: "Wave", enforceCommitLock: false))
+                if (gate.TryExecuteTask(army, execTask, difficulty, bestWaveScore, commitSeconds: 15.0, missionTagOverride: "Wave"))
                 {
                     launched++;
                     if (waveTask.TargetId is { } tid)

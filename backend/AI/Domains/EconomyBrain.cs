@@ -107,16 +107,24 @@ internal sealed class EconomyBrain
             CancelOwnMarketOffers(village, actorId, world, dispatcher, cancelAll: false);
         }
 
-        // 2. Emergency Wheat Rescue via 2:1 swap (only in genuine Crisis, respecting swap cooldown) before anything else
-        if (wheatState == WheatBudgetState.Crisis && !village.Besieged && !village.Relocating
-            && elapsed >= blackboard.GetNextMarketSwapAt(vid)
-            && village.BuildingLevel(BuildingType.Market) >= 1
-            && (village.Resources.Wheat < 400 || runwayMinutes < 1.2))
+        // Relieve shortages before upgrades, training or shipments consume the surplus.
+        var canTrade = !village.Besieged && !village.Relocating && village.BuildingLevel(BuildingType.Market) >= 1;
+        if (canTrade && elapsed >= blackboard.GetNextMarketSwapAt(vid))
         {
-            TryEmergencyWheatSwap(village, actorId, dispatcher, elapsed, blackboard);
-            homeWheatNet = village.NetWheatPerMinute(resourceSpeed);
-            effectiveWheatNet = homeWheatNet + oasisWheatIncome - fieldUpkeep;
-            wheatState = EvaluateWheatState(village, homeWheatNet, effectiveWheatNet, tribeProfile.WheatCautionMultiplier, out runwayMinutes);
+            if (wheatState == WheatBudgetState.Crisis)
+            {
+                if (village.Resources.Wheat < 400 || runwayMinutes < 1.2)
+                    TryEmergencyWheatSwap(village, actorId, dispatcher, elapsed, blackboard);
+            }
+            else
+                TryOverflowMarketSwap(village, actorId, world, dispatcher, elapsed, blackboard, wheatState, urgentOnly: true);
+
+            if (blackboard.GetNextMarketSwapAt(vid) > elapsed)
+            {
+                homeWheatNet = village.NetWheatPerMinute(resourceSpeed);
+                effectiveWheatNet = homeWheatNet + oasisWheatIncome - fieldUpkeep;
+                wheatState = EvaluateWheatState(village, homeWheatNet, effectiveWheatNet, tribeProfile.WheatCautionMultiplier, out runwayMinutes);
+            }
         }
 
         // 3. AutoQueue balancing (combat lanes + Counter-Composition + Tribe identity)
@@ -165,7 +173,7 @@ internal sealed class EconomyBrain
         if (wheatState != WheatBudgetState.Crisis && !village.Besieged && !village.Relocating
             && elapsed >= blackboard.GetNextMarketSwapAt(vid) && village.BuildingLevel(BuildingType.Market) >= 1)
         {
-            TryOverflowMarketSwap(village, actorId, world, dispatcher, elapsed, blackboard);
+            TryOverflowMarketSwap(village, actorId, world, dispatcher, elapsed, blackboard, wheatState, urgentOnly: false);
         }
 
         // 7. Smart Oasis logistics (pause convoys on camped corridors, trigger collection when safe & full) + upgrades
@@ -1162,7 +1170,9 @@ internal sealed class EconomyBrain
         IWorldReadContext world,
         BotCommandDispatcher dispatcher,
         double elapsed,
-        BotBlackboard blackboard)
+        BotBlackboard blackboard,
+        WheatBudgetState wheatState,
+        bool urgentOnly)
     {
         var res = village.Resources;
         var cap = village.Capacity;
@@ -1177,7 +1187,8 @@ internal sealed class EconomyBrain
 
         void Check(ResourceType t, long v)
         {
-            if (v >= postThreshold && v > overVal) { overType = t; overVal = v; }
+            if (v >= postThreshold && v > overVal && (t != ResourceType.Wheat || wheatState == WheatBudgetState.Healthy))
+            { overType = t; overVal = v; }
             if (v <= bottleneckThreshold && v < lowVal) { lowType = t; lowVal = v; }
         }
 
@@ -1187,6 +1198,16 @@ internal sealed class EconomyBrain
         Check(ResourceType.Wheat, res.Wheat);
 
         if (overType is not { } src || lowType is not { } dst || src == dst) return;
+
+        // A posted offer can sit unfilled for 90s. Restore a working stock immediately at 2:1.
+        if (lowVal <= cap / 10)
+        {
+            var amount = Math.Min((overVal - cap / 2) / 2, cap / 5 - lowVal);
+            if (dispatcher.SwapMarket(actorId, village.Village.Id, src, dst, amount).Accepted)
+                blackboard.VillageNextMarketSwapAt[village.Village.Id] = elapsed + 8.0;
+            return;
+        }
+        if (urgentOnly) return;
 
         var nativeWagons = GetNativeWagonAvailable(village);
         var activeTrades = CountOwnActiveTradeConvoys(actorId, world);

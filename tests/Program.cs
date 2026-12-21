@@ -322,7 +322,14 @@ if (args.Length == 0 || args.Contains("--evolution"))
     var ratios = Enumerable.Range(0,100).GroupBy(r => TrainingEvolution.Method(r,0))
         .ToDictionary(g => g.Key, g => g.Count());
     Check(ratios["es"] == 45 && ratios["refine"] == 20 && ratios["cross"] == 15
-        && ratios["tribe"] == 10 && ratios["skill"] == 5 && ratios["explore"] == 5, "Updated ES-first method proportions");
+        && ratios["tribe"] == 10 && ratios["skill"] == 5 && ratios["explore"] == 5, "Updated ES-first method proportions (cold start)");
+    var postPromoRatios = Enumerable.Range(0, 100).GroupBy(r => TrainingEvolution.Method(r, 0, promotions: 5))
+        .ToDictionary(g => g.Key, g => g.Count());
+    Check(postPromoRatios["es"] == 55 && postPromoRatios["refine"] == 20 && postPromoRatios["tribe"] == 12
+        && postPromoRatios["cross"] == 7 && postPromoRatios["skill"] == 5 && postPromoRatios["explore"] == 1,
+        "Post-promotion ratios focus on ES/refine/tribe and cut wasted explore to 1%");
+    Check(Enumerable.Range(0, 100).Count(r => TrainingEvolution.Method(r, 151, promotions: 5) == "explore") == 3,
+        "Post-promotion explore rises gently to 3% on prolonged stagnation");
     Check(Enumerable.Range(0,100).Count(r => TrainingEvolution.Method(r,101) == "explore") == 10,
         "Explore rises gently (10%) on prolonged stagnation without wasting compute");
     var single = expected.Romans.MutateSkill(2, .7);
@@ -366,8 +373,16 @@ if (args.Length == 0 || args.Contains("--evolution"))
     for (int i = 0; i < TrainingProgress.BaselineSample; i++)
         benchState = benchState.Record(new(Wins: i < 48 ? 1 : 0, Losses: i < 48 ? 0 : 1), benchTrial.Id, clock.GetUtcNow(), [100, 50, -20, 80, 120]);
     Check(benchState.ChampionBaselineWins == 80 && benchState.ChampionTribes![0].Wins == 60
+        && benchState.Benchmarks.Length == 1 && benchState.Benchmarks[0].BaselineWins == 48 && benchState.Benchmarks[0].BaselineGames == 60
         && benchState.Trials.All(t => t.Id != benchTrial.Id) && benchState.SincePromotion == 0,
-        "Completed benchmark updates ChampionBaselineWins and ChampionTribes without counting as stagnation");
+        "Completed benchmark updates ChampionBaselineWins, ChampionTribes, and dedicated Benchmarks history without counting as stagnation");
+    // Verify stale elites (> 400 generations old) are evicted automatically so ancient candidates do not freeze Elites/Cross.
+    var ancientElite = new TrainingTrial(new TribalWeights().Mutate(0.1), new(55, 5), Id: 100, Validation: new(55, 25), Confirmation: new(140, 60));
+    var modernTrial = new TrainingTrial(new TribalWeights().Mutate(0.2), new(35, 25), Id: 600, Validation: new(35, 44), Method: "es");
+    var evictionState = new TrainingProgress { Generation = 600, Promotions = 5, Elites = [ancientElite], Trials = [modernTrial] };
+    evictionState = evictionState.Record(new(Losses: 1), 600, clock.GetUtcNow());
+    Check(evictionState.Elites.All(e => e.Id != 100) && evictionState.Elites.Any(e => e.Id == 600),
+        "Stale elites older than 400 generations are automatically evicted");
     var esState = benchState with { Es = Enumerable.Range(0, 5).Select(i => i == 1 ? esAfter : esInit).ToArray() };
     var (meanTrial, afterMeanEs, startedBench) = TrainingEvolution.CreateWithEs(esState);
     Check(!startedBench && meanTrial.Method == "es-mean" && meanTrial.FocusTribe == 1 && meanTrial.Validation != null && !afterMeanEs[1].PendingMeanCheck,
@@ -432,6 +447,13 @@ if (args.Length == 0 || args.Contains("--evolution"))
             && upgraded.Trials.Single() is { Method:"legacy", Confirmation.Games:0 }, "Upgrade live asynchronous trials without auto-promoting");
         upgraded.Save(file);
         Check(TrainingProgress.Load(file).Trials.Single().Confirmation?.Games == 0, "Resume a confirmation");
+        File.WriteAllText(file, """{"Generation":208,"Completed":3456,"Trials":[{"Id":208,"Weights":{},"Baseline":{},"Validation":{"Wins":50},"Confirmation":{"Wins":111,"Losses":88}}]}""");
+        var migrated = TrainingProgress.Load(file);
+        Check(migrated.Completed == 3456 && migrated.Trials.Single() is { Confirmation.Games: 0, Validation.Wins: 50 },
+            "Do not promote using an unfinished confirmation from the old Normal difficulty");
+        migrated = migrated.Record(new(Wins: 1), 208, clock.GetUtcNow());
+        migrated.Save(file);
+        Check(TrainingProgress.Load(file).Trials.Single().Confirmation?.Games == 1, "Resume Hard confirmation results on restart");
         File.WriteAllText(file, """{"Generation":8,"Champion":{"Economy":0.13},"Candidate":{"Raid":0.08},"Baseline":{"Wins":4}}""");
         var legacy = TrainingProgress.Load(file);
         Check(legacy.Generation == 8 && legacy.Trials.Single().Baseline.Wins == 4 &&
@@ -556,6 +578,19 @@ if (args.Length == 0 || args.Contains("--evolution"))
             "Pure defensive garrison reports zero OffensiveCombatPower so it does not trigger premature AllInSiege");
 
         var match = TrainingMatch.Create(progress, progress.Generation);
+        var finalist = progress.Trials.Single(t => t.Id == progress.Generation) with { Validation = new(50, 30), Confirmation = new() };
+        var hardMatch = TrainingMatch.Create(progress with { Trials = [finalist] }, finalist.Id, seed: 4242);
+        Check(match.Room.Settings.BotDifficulty == BotDifficulty.Normal && hardMatch.Room.Players.Values.All(
+            p => hardMatch.Room.BotDifficultyFor(p.Id) == BotDifficulty.Hard), "Confirm candidates against the champion on Hard");
+        hardMatch.StepsLeft = 8;
+        hardMatch.AdvanceUntilBatch(batch: false);
+        Check(hardMatch.Room.Players.Values.All(p =>
+            hardMatch.Room.BotOrchestrator.GetOrCreateBlackboard(p.Id).MilitaryDecisionCount == 4),
+            "Both sides make decisions every half-second during confirmation");
+        hardMatch.StepsLeft = (int)(hardMatch.Room.Settings.DurationMinutes * 60 / GameLoop.StepSeconds);
+        hardMatch.AdvanceUntilBatch(batch: false);
+        Check(hardMatch.Room.Result is { } hardResult && hardMatch.Finish(Guid.NewGuid(), hardResult).Score.Games == 1,
+            "A full Hard confirmation match finishes and scores once");
         var mirrorA = TrainingMatch.Create(progress, progress.Generation, seed: 4242, swap: false, focusTribe: -1);
         var mirrorB = TrainingMatch.Create(progress, progress.Generation, seed: 4242, swap: true, focusTribe: -1);
         Check(mirrorA.Room.Players.Keys.OrderBy(x => x).SequenceEqual(mirrorB.Room.Players.Keys.OrderBy(x => x))

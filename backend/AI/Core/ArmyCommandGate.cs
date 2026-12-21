@@ -60,7 +60,7 @@ internal sealed class ArmyCommandGate
             elapsed,
             elapsed + 12.0,
             1.0,
-            "HoldCastle");
+            "HoldCastle", IsEmergency: true);
         handledArmies.Add(army.Id);
     }
 
@@ -69,55 +69,53 @@ internal sealed class ArmyCommandGate
         MilitaryTaskKind newKind,
         Guid? newTargetId,
         double newScore,
-        bool isEmergency,
-        bool allowSameTargetUpgrade = false)
+        bool isEmergency)
     {
         if (handledArmies.Contains(army.Id))
             return ReassignVerdict.BlockedByHandled;
         if (MilitaryHelpers.IsLockedCastleHolder(army, actorId, world))
             return ReassignVerdict.BlockedByLockedCastle;
 
-        var hasPrev = blackboard.ArmyAssignments.TryGetValue(army.Id, out var prev);
+        blackboard.ArmyAssignments.TryGetValue(army.Id, out var prev);
         var isStillExecutingOrder = army.Order is not ("Idle" or "Guarding" or "Camped");
 
         // Anti-Ping-Pong guard: if already actively marching toward the exact same TargetId
         // (and not upgrading CastlePrep -> CastleContest or Raid -> Siege), keep marching cleanly!
-        if (isStillExecutingOrder && !allowSameTargetUpgrade && newTargetId is { } curTid
-            && (army.TargetId == curTid || (hasPrev && prev!.TargetId == curTid)))
+        var upgrade = prev != null && prev.TargetId == newTargetId && (
+            (prev.Kind == MilitaryTaskKind.CastlePrepMove && newKind == MilitaryTaskKind.CastleContest)
+            || (prev.Kind == MilitaryTaskKind.RaidVillage && newKind == MilitaryTaskKind.SiegeVillage));
+        if (upgrade) return ReassignVerdict.Allowed;
+        if (isStillExecutingOrder && newTargetId is { } curTid
+            && (army.TargetId == curTid || prev?.TargetId == curTid))
             return ReassignVerdict.AlreadyOnTarget;
 
-        // Commit-lock & emergency precedence: prevent 0.5s target thrashing across turns.
-        if (hasPrev && isStillExecutingOrder && elapsed < prev!.MinCommitUntil)
-        {
-            var prevIsEmergency = MilitaryHelpers.IsEmergencyKind(prev.Kind);
-            if ((!isEmergency || prevIsEmergency) && newScore < prev.Score + 0.25)
-                return ReassignVerdict.BlockedByCommitLock;
-        }
+        // Protect the approach, including guard reinforcements. Extend only a contested or
+        // hostile approach through the last 15 seconds of the match or capture countdown.
+        var castle = world.Castle;
+        var committed = prev != null && isStillExecutingOrder && elapsed < prev.MinCommitUntil;
+        var finalContest = (world.RemainingSeconds <= 15 || castle.Progress >= 285)
+            && (castle.Controller is not { } holder || !world.AreAllied(actorId, holder) || castle.Contested);
+        if (army.Order == "Capturing" && army.TargetId == castle.Id && castle.Active
+            && (committed || finalContest)
+            && MilitaryHelpers.CanReachCastle(army.Position, castle.Position, army.Speed, world.RemainingSeconds))
+            return ReassignVerdict.BlockedByCommitLock;
 
-        return ReassignVerdict.Allowed;
+        // A score change alone cannot break a commitment. Only escalate to a real emergency
+        // or an imminent castle loss. Crisis raids carry the urgency of the actual order.
+        if (!committed || prev == null) return ReassignVerdict.Allowed;
+        if (isEmergency && !prev.IsEmergency) return ReassignVerdict.Allowed;
+        if (finalContest && newKind == MilitaryTaskKind.CastleContest && newScore > prev.Score)
+            return ReassignVerdict.Allowed;
+        return ReassignVerdict.BlockedByCommitLock;
     }
 
     public bool CanDraftIntoWave(Army army, MilitaryTask task)
     {
-        if (handledArmies.Contains(army.Id)) return false;
-        if (MilitaryHelpers.IsLockedCastleHolder(army, actorId, world)) return false;
-        if (task.TargetId is { } tid && army.TargetId == tid) return false;
-
-        var hasAssign = blackboard.ArmyAssignments.TryGetValue(army.Id, out var assign);
-        var commitActive = hasAssign && elapsed < assign!.MinCommitUntil;
-
-        // Non-emergency waves MUST NEVER yank armies already executing an active offensive mission (prevents 0.5s thrashing),
-        // while still allowing uncommitted surplus Capturing/Guarding armies that IsAssignableArmy already cleared.
-        if (!task.IsEmergency)
-        {
-            if (army.Order is "Idle" or "Camped") return true;
-            if (army.Order is "Marching" or "Guarding" or "Capturing" && !commitActive) return true;
+        if (!task.CanArriveInTime(army.Position, army.Speed, world.RemainingSeconds)
+            || EvaluateReassignment(army, task.Kind, task.TargetId, task.BasePriority, task.IsEmergency) != ReassignVerdict.Allowed)
             return false;
-        }
 
-        // Emergency waves may draft uncommitted/non-emergency armies, but NEVER yank another locked emergency!
-        if (commitActive && MilitaryHelpers.IsEmergencyKind(assign!.Kind)) return false;
-        return true;
+        return task.IsEmergency || army.Order is "Idle" or "Camped" or "Marching" or "Guarding" or "Capturing";
     }
 
     public bool TryExecuteTask(
@@ -126,19 +124,11 @@ internal sealed class ArmyCommandGate
         BotDifficulty difficulty,
         double score,
         double commitSeconds,
-        string? missionTagOverride = null,
-        bool enforceCommitLock = true,
-        bool allowSameTargetUpgrade = false)
+        string? missionTagOverride = null)
     {
-        if (handledArmies.Contains(army.Id)) return false;
-        if (MilitaryHelpers.IsLockedCastleHolder(army, actorId, world)) return false;
-
-        if (enforceCommitLock)
-        {
-            var verdict = EvaluateReassignment(army, task.Kind, task.TargetId, score, task.IsEmergency, allowSameTargetUpgrade);
-            if (verdict != ReassignVerdict.Allowed)
-                return false;
-        }
+        if (!task.CanArriveInTime(army.Position, army.Speed, world.RemainingSeconds)
+            || EvaluateReassignment(army, task.Kind, task.TargetId, score, task.IsEmergency) != ReassignVerdict.Allowed)
+            return false;
 
         if (!ExecuteRawTask(army, task, difficulty))
             return false;
@@ -153,7 +143,8 @@ internal sealed class ArmyCommandGate
             elapsed,
             elapsed + commitSeconds,
             score,
-            missionTagOverride ?? task.MissionTag);
+            missionTagOverride ?? task.MissionTag,
+            task.IsEmergency);
         return true;
     }
 
@@ -198,7 +189,8 @@ internal sealed class ArmyCommandGate
                 elapsed,
                 elapsed + commitSeconds,
                 score,
-                missionTagOverride ?? task.MissionTag);
+                missionTagOverride ?? task.MissionTag,
+                task.IsEmergency);
         }
         return res;
     }
@@ -326,6 +318,10 @@ internal sealed class ArmyCommandGate
     {
         if (handledArmies.Contains(army.Id)) return false;
         if (MilitaryHelpers.IsLockedCastleHolder(army, actorId, world)) return false;
+        // Do not alternate between a tactical retreat and the same emergency wave every turn.
+        if (blackboard.ArmyAssignments.TryGetValue(army.Id, out var current)
+            && current.IsEmergency && elapsed < current.MinCommitUntil && army.Order != "Idle")
+            return false;
         if (!RawMoveArmy(army.Id, kitePos).Accepted) return false;
 
         blackboard.RecentKiteAvoidance[army.Id] = (threatPos, elapsed + 14.0);
@@ -338,7 +334,7 @@ internal sealed class ArmyCommandGate
             elapsed,
             elapsed + 8.0,
             0.85,
-            "Kite");
+            "Kite", IsEmergency: true);
         handledArmies.Add(army.Id);
         return true;
     }
@@ -391,7 +387,7 @@ internal sealed class ArmyCommandGate
             elapsed,
             elapsed + commitSeconds,
             0.90,
-            missionTag);
+            missionTag, IsEmergency: true);
         handledArmies.Add(army.Id);
         return true;
     }

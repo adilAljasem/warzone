@@ -199,16 +199,27 @@ internal static class TrainingEvolution
         return es;
     }
 
-    internal static string Method(int roll, int misses) => roll switch
-    {
-        < 45 => "es",
-        < 60 => "refine",
-        < 65 => misses > 100 ? "explore" : "refine",
-        < 80 => "cross",
-        < 90 => "tribe",
-        < 95 => "skill",
-        _ => "explore"
-    };
+    internal static string Method(int roll, int misses, int promotions = 0) => promotions > 0
+        ? roll switch
+        {
+            < 55 => "es",
+            < 75 => "refine",
+            < 87 => "tribe",
+            < 94 => "cross",
+            < 96 => misses > 150 ? "explore" : "skill",
+            < 99 => "skill",
+            _ => "explore"
+        }
+        : roll switch
+        {
+            < 45 => "es",
+            < 60 => "refine",
+            < 65 => misses > 100 ? "explore" : "refine",
+            < 80 => "cross",
+            < 90 => "tribe",
+            < 95 => "skill",
+            _ => "explore"
+        };
 
     internal static double Gaussian(Random random)
     {
@@ -276,8 +287,8 @@ internal static class TrainingEvolution
                 Method: "es-mean", FocusTribe: i, SeedBase: seedBase), updatedEs, false);
         }
 
-        var method = Method(random.Next(100), state.SincePromotion);
-        if (method == "cross" && state.Elites.Length < 2) method = "es";
+        var method = Method(random.Next(100), state.SincePromotion, state.Promotions);
+        if (method == "cross" && state.Elites.Length < 2 && state.Previous.Length == 0) method = "es";
 
         // Controlled step schedule — never explodes to destructive values during stagnation.
         double scale = state.SincePromotion switch { <= 20 => .28, <= 60 => .45, _ => .65 };
@@ -300,7 +311,7 @@ internal static class TrainingEvolution
                 break;
             }
             case "cross":
-                weights = Cross(state.Elites, champion);
+                weights = Cross(state);
                 break;
             case "tribe":
                 focusTribe = target;
@@ -435,23 +446,78 @@ internal static class TrainingEvolution
             PendingMeanCheck: worthChecking, BoundsVersion: CurrentBoundsVersion);
     }
 
-    private static TribalWeights Cross(TrainingTrial[] elites, TribalWeights champion)
+    private static TribalWeights Cross(TrainingProgress state)
     {
-        // Draw distinct parents from top champion-validated elites. Blend per-tribe using paired tribe scores when available.
-        int first = Random.Shared.Next(elites.Length);
-        int second = (first + Random.Shared.Next(1, elites.Length)) % elites.Length;
-        var a = elites[first];
-        var b = elites[second];
+        // Recombine current Champion (or a recent elite) with another recent elite or recent promoted Champion,
+        // avoiding stale candidates from thousands of generations ago.
+        int minRecentId = Math.Max(0, state.Generation - 400);
+        var recentElites = state.Elites.Where(e => e.Id >= minRecentId && e.Weights != state.Champion).ToArray();
+        var recentPrev = state.Previous.Where(p => p.Id > 0 && p.Weights != state.Champion).TakeLast(5).ToArray();
+
+        if (recentElites.Length == 0 && recentPrev.Length == 0)
+        {
+            // Fallback to all elites if pre-promotion cold start
+            if (state.Elites.Length >= 2)
+            {
+                int first = Random.Shared.Next(state.Elites.Length);
+                int second = (first + Random.Shared.Next(1, state.Elites.Length)) % state.Elites.Length;
+                var ea = state.Elites[first];
+                var eb = state.Elites[second];
+                return BlendParents(ea.Weights, ea.VsChampionTribes ?? ea.Tribes, eb.Weights, eb.VsChampionTribes ?? eb.Tribes);
+            }
+            return state.Champion.Mutate(.25);
+        }
+
+        // Anchor parent A on the current Champion (70%) or a recent elite (30%), and pick a distinct modern parent B.
+        bool useChampAsA = recentElites.Length < 2 || Random.Shared.Next(10) < 7;
+        TribalWeights weightsA;
+        TribeScore[]? tribesA;
+        TribalWeights weightsB;
+        TribeScore[]? tribesB;
+
+        if (useChampAsA)
+        {
+            weightsA = state.Champion;
+            tribesA = state.ChampionTribes;
+            int totalPool = recentElites.Length + recentPrev.Length;
+            int pick = Random.Shared.Next(totalPool);
+            if (pick < recentElites.Length)
+            {
+                weightsB = recentElites[pick].Weights;
+                tribesB = recentElites[pick].VsChampionTribes ?? recentElites[pick].Tribes;
+            }
+            else
+            {
+                var prev = recentPrev[pick - recentElites.Length];
+                weightsB = prev.Weights;
+                tribesB = prev.Tribes;
+            }
+        }
+        else
+        {
+            int first = Random.Shared.Next(recentElites.Length);
+            int second = (first + Random.Shared.Next(1, recentElites.Length)) % recentElites.Length;
+            weightsA = recentElites[first].Weights;
+            tribesA = recentElites[first].VsChampionTribes ?? recentElites[first].Tribes;
+            weightsB = recentElites[second].Weights;
+            tribesB = recentElites[second].VsChampionTribes ?? recentElites[second].Tribes;
+        }
+
+        return BlendParents(weightsA, tribesA, weightsB, tribesB);
+    }
+
+    private static TribalWeights BlendParents(TribalWeights a, TribeScore[]? tribesA, TribalWeights b, TribeScore[]? tribesB)
+    {
         var picks = new bool[Tribes.Length];
         for (int i = 0; i < picks.Length; i++)
         {
-            var left = a.VsChampionTribes?[i] is { Games: >= 15 } lv ? lv : a.Tribes?[i];
-            var right = b.VsChampionTribes?[i] is { Games: >= 15 } rv ? rv : b.Tribes?[i];
+            var left = tribesA != null && i < tribesA.Length ? tribesA[i] : null;
+            var right = tribesB != null && i < tribesB.Length ? tribesB[i] : null;
             picks[i] = left is { Games: >= 15 } && right is { Games: >= 15 }
                 ? left.WinRate >= right.WinRate
-                : EliteScore(a) >= EliteScore(b) ? Random.Shared.Next(4) != 0 : Random.Shared.Next(4) == 0;
+                : Random.Shared.Next(2) == 0;
         }
         if (picks.All(p => p == picks[0])) picks[Random.Shared.Next(picks.Length)] = !picks[0];
-        return TribalWeights.Build(t => (picks[(int)t] ? a : b).Weights.For(t)).Mutate(.08);
+        return TribalWeights.Build(t => (picks[(int)t] ? a : b).For(t)).Mutate(.06);
     }
 }

@@ -30,7 +30,12 @@ internal readonly record struct MilitaryTask(
     double BattleSecondsUntilNextRound = 0.0,
     bool IsActiveBattleAssist = false,
     Guid? TargetOwnerId = null,
-    AfterAttack AfterAttack = AfterAttack.Hold);
+    AfterAttack AfterAttack = AfterAttack.Hold)
+{
+    public bool CanArriveInTime(Position from, double speed, double remainingSeconds) =>
+        Kind != MilitaryTaskKind.CastleContest
+        || MilitaryHelpers.CanReachCastle(from, Position, speed, remainingSeconds);
+}
 
 /// <summary>
 /// Shared zero-allocation tactical geometry, combat viability, and army-state helpers
@@ -38,11 +43,8 @@ internal readonly record struct MilitaryTask(
 /// </summary>
 internal static class MilitaryHelpers
 {
-    public static bool IsEmergencyKind(MilitaryTaskKind kind) =>
-        kind is MilitaryTaskKind.DefendHome
-            or MilitaryTaskKind.DefendOasis
-            or MilitaryTaskKind.ReinforceAlly
-            or MilitaryTaskKind.CastleContest;
+    public static bool CanReachCastle(Position from, Position castle, double speed, double remainingSeconds) =>
+        LogisticsWorld.Distance(from, castle) < 45.0 + speed * remainingSeconds;
 
     public static bool IsLockedCastleHolder(Army army, Guid actorId, IWorldReadContext world)
     {

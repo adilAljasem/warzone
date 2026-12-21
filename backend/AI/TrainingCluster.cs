@@ -347,7 +347,7 @@ internal sealed class BotTraining(TimeProvider time)
             var plan = Progress with
             {
                 Trials = Progress.Trials.Where(t => ids.Contains(t.Id)).ToArray(),
-                Previous = [], Elites = [], History = [], PromotionTimes = [], Methods = [], Es = null
+                Previous = [], Elites = [], History = [], Benchmarks = [], PromotionTimes = [], Methods = [], Es = null
             };
             return new(node.Settings, [.. node.Games], plan, busy);
         }

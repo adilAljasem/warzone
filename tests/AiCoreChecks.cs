@@ -604,6 +604,9 @@ internal static class AiCoreChecks
 
         // 12. PERMANENT GATE: ArmyCommandGate Direct Runtime Safety Contract
         CheckArmyCommandGateContract(Check, GiftTroops);
+        CheckMarketShortages(Check, GiftTroops);
+        CheckAllianceInvitations(Check);
+        CheckCastleCommitment(Check, GiftTroops);
 
         // 13. Regression Checks for Verified AI Bugs & 3-Village Conquest Freeze Fix
         CheckAiBugFixRegressions(Check, GiftTroops);
@@ -791,6 +794,110 @@ internal static class AiCoreChecks
             "ArmyCommandGate returns AlreadyOnTarget for same-target no-op");
         Check(gate.EvaluateReassignment(army, MilitaryTaskKind.RaidVillage, foeV.Village.Id, 0.90, isEmergency: false) == ReassignVerdict.BlockedByCommitLock,
             "ArmyCommandGate blocks low-margin target switch inside MinCommitUntil window");
+        Check(gate.EvaluateReassignment(army, MilitaryTaskKind.RaidVillage, foeV.Village.Id, 1.50, isEmergency: false) == ReassignVerdict.BlockedByCommitLock,
+            "A score spike alone cannot break a march");
+        Check(gate.EvaluateReassignment(army, MilitaryTaskKind.DefendHome, foeV.Village.Id, 1, isEmergency: true) == ReassignVerdict.Allowed,
+            "A new emergency can still interrupt a normal march");
+        bb.ArmyAssignments[army.Id] = bb.ArmyAssignments[army.Id] with { Kind = MilitaryTaskKind.RaidVillage, IsEmergency = true };
+        Check(gate.EvaluateReassignment(army, MilitaryTaskKind.DefendHome, foeV.Village.Id, 1.5, isEmergency: true) == ReassignVerdict.BlockedByCommitLock,
+            "A raid promoted to an emergency retains that priority on the next turn");
+        Check(!gate.TryKiteMove(army, botV.Village.Position, foeArmy.Position),
+            "Tactical movement cannot undo a committed emergency order");
+    }
+
+    private static void CheckMarketShortages(Action<bool, string> Check, Action<VillageEconomy, string, int> GiftTroops)
+    {
+        foreach (var missing in Enum.GetValues<ResourceType>())
+        {
+            var id = Guid.NewGuid();
+            var city = new VillageEconomy(id, TribeType.Romans, new(900, 900));
+            var world = new LogisticsWorld([city], terrainSeed: 314);
+            var cap = city.Capacity;
+            city.AddResources(new(cap, cap, cap, cap));
+            city.Pay(missing switch
+            {
+                ResourceType.Wood => new(cap, 0, 0, 0),
+                ResourceType.Iron => new(0, cap, 0, 0),
+                ResourceType.Stone => new(0, 0, cap, 0),
+                _ => new(0, 0, 0, cap)
+            });
+            GiftTroops(city, "romans-wagon", 12);
+            var commands = new RecordingCommands(world, () => 0);
+            world.BotAct(id, commands, BotPersonality.Economic, BotDifficulty.Hard, resourceSpeed: 2);
+            var trade = commands.Commands.FirstOrDefault(c => c.Kind is CommandKind.SwapMarket or CommandKind.PostMarketOffer);
+            Check(commands.AcceptedSwaps == 1 && trade is { Kind: CommandKind.SwapMarket } && trade.AskResource == missing
+                && trade.AskAmount > 0 && trade.AskAmount * 2 <= cap / 2 && trade.OfferResource != missing,
+                $"Shortage of {missing} triggers an immediate, reserve-safe swap even with free wagons");
+        }
+    }
+
+    private static void CheckAllianceInvitations(Action<bool, string> Check)
+    {
+        var room = new GameRoom(Guid.NewGuid(), "Host", TribeType.Romans, "Diplomacy",
+            new RoomSettings(BotDifficulty: BotDifficulty.Hard), DateTimeOffset.UtcNow);
+        room.SetReady(room.HostId, true);
+        room.Start(room.HostId, _ => true);
+        var bots = room.Players.Values.Where(p => p.IsBot).ToArray();
+        foreach (var bot in bots)
+            Check(room.Execute(room.HostId, new(Guid.NewGuid(), CommandKind.ProposeAlliance, bot.Id)).Accepted,
+                "Host can invite all bots before any reply");
+
+        var ctx = room.WorldReadContext!;
+        var cache = room.BotOrchestrator.IntelCache;
+        cache.EnsureFresh(ctx);
+        var brain = new DiplomacyBrain();
+        foreach (var bot in bots)
+        {
+            bot.PendingResponseAt[room.PendingRequestsFor(bot.Id).Single().Id] = 0;
+            var bb = room.BotOrchestrator.GetOrCreateBlackboard(bot.Id);
+            var turn = new BotTurnContext(ctx, room, bot, BotDifficulty.Hard, 0, cache, bb);
+            var profile = BotPersonalityProfile.Resolve(bot.Id, BotPersonality.Economic) with { DiplomacyTrust = 0.95 };
+            brain.Act(in turn, cache, bb, profile, DifficultyProfile.Hard, new BotCommandDispatcher(room));
+        }
+        Check(room.AllianceCount(room.HostId) == 2 && bots.All(b => room.PendingRequestsFor(b.Id).Length == 0),
+            "Even high-trust bots recheck the sender's active alliances when replying to simultaneous invitations");
+    }
+
+    private static void CheckCastleCommitment(Action<bool, string> Check, Action<VillageEconomy, string, int> GiftTroops)
+    {
+        var id = Guid.NewGuid();
+        var home = new VillageEconomy(id, TribeType.Romans, new(LogisticsWorld.MapCenter - 170, LogisticsWorld.MapCenter));
+        var enemy = new VillageEconomy(Guid.NewGuid(), TribeType.Germans, new(900, 900));
+        var world = new LogisticsWorld([home, enemy], terrainSeed: 317);
+        var now = 3586.0;
+        world.Advance(0.25, now, 300, 3600);
+        GiftTroops(home, "romans-swordsman", 40);
+        var armyId = world.ApplyWithResult(id, new(Guid.NewGuid(), CommandKind.DispatchArmy, home.Village.Id,
+            Formation: new Dictionary<string, int> { ["romans-swordsman"] = 40 }, Wagons: 0,
+            X: home.Village.Position.X, Y: home.Village.Position.Y), now, 300);
+        var army = world.ReadArmies.Single(a => a.Id == armyId);
+        var ctx = new StandaloneWorldReadContext(world, 1, BotDifficulty.Hard, new Dictionary<Guid, RoomPlayer>());
+        var bb = new BotBlackboard(id);
+        var gate = new ArmyCommandGate();
+        var commands = new RecordingCommands(world, () => now);
+        var capture = new MilitaryTask(MilitaryTaskKind.CastleContest, ctx.Castle.Id, ctx.Castle.Position, 1,
+            ForceProfile.Empty, 1, false, FormationPurpose.CastleAssault, AttackObjective.Raid, OasisMode.Capture, 4, "Castle");
+        var diversion = capture with { Kind = MilitaryTaskKind.RaidVillage, TargetId = enemy.Village.Id,
+            Position = enemy.Village.Position, IsEmergency = true };
+        Check(!capture.CanArriveInTime(army.Position, army.Speed, 1)
+            && capture.CanArriveInTime(army.Position, army.Speed, ctx.RemainingSeconds),
+            "The army must reach the capture radius before time expires");
+        Check(UtilityCurves.ApplyHysteresis(1.5, true, 0.2) > UtilityCurves.ApplyHysteresis(1.6, false),
+            "Emergency priorities above one retain the current mission bonus");
+        gate.BeginTurn(id, ctx, bb, commands);
+        Check(gate.TryExecuteTask(army, capture, BotDifficulty.Hard, 0.60, 1), "Start a reachable castle capture");
+        for (var i = 0; i < 10; i++)
+        {
+            now += 0.5;
+            world.Advance(0.5, now, 300, 3600);
+            gate.BeginTurn(id, ctx, bb, commands);
+            Check(!gate.CanDraftIntoWave(army, diversion) && !gate.TryExecuteTask(army, diversion, BotDifficulty.Hard, 1.3, 10),
+                $"A competing wave or single order cannot interrupt the final castle approach at {now}");
+        }
+        Check(commands.Commands.Count == 1 && army.Order == "Capturing" && army.TargetId == ctx.Castle.Id,
+            "One actual capture command across ten hard turns");
+        world.ReadCastle.Controller = id;
+        Check(gate.CanDraftIntoWave(army, diversion), "A surplus marcher can respond once its side secures the castle");
     }
 
     private static void CheckAiBugFixRegressions(Action<bool, string> Check, Action<VillageEconomy, string, int> GiftTroops)
@@ -1327,7 +1434,7 @@ internal static class AiCoreChecks
         var idleSince = new Dictionary<Guid, (double Since, Position Pos)>();
         var stuckReturnSince = new Dictionary<Guid, double>();
         var lastTarget = new Dictionary<Guid, Guid>();
-        var recentTargetSwitches = new Dictionary<Guid, Queue<double>>();
+        var recentTargetSwitches = new Dictionary<Guid, Queue<(double At, string Order)>>();
 
         var freezeViolations = new List<string>();
         var thrashViolations = new List<string>();
@@ -1335,7 +1442,7 @@ internal static class AiCoreChecks
         var passiveCastleViolations = new List<string>();
 
         var midEventFired = false;
-        var nextSampleAt = 2.0;
+        var nextSampleAt = 0.5;
         var steps = (int)(durationSeconds / 0.25);
 
         for (var step = 0; step < steps && room.Status == RoomStatus.Running; step++)
@@ -1350,7 +1457,7 @@ internal static class AiCoreChecks
             }
 
             if (now < nextSampleAt) continue;
-            nextSampleAt = now + 2.0;
+            nextSampleAt = now + 0.5;
 
             var ctx = room.WorldReadContext!;
             var liveArmies = ctx.Armies;
@@ -1431,14 +1538,15 @@ internal static class AiCoreChecks
                     {
                         if (!recentTargetSwitches.TryGetValue(army.Id, out var q))
                         {
-                            q = new Queue<double>();
+                            q = new();
                             recentTargetSwitches[army.Id] = q;
                         }
-                        q.Enqueue(now);
-                        while (q.Count > 0 && now - q.Peek() > 10.0) q.Dequeue();
+                        var mission = room.BotOrchestrator.GetArmyMissionLabel(army.OwnerId, army.Id);
+                        q.Enqueue((now, $"{army.Order}/{mission}/{curTarget.ToString()[..6]}"));
+                        while (q.Count > 0 && now - q.Peek().At > 10.0) q.Dequeue();
                         if (q.Count >= 3)
                         {
-                            thrashViolations.Add($"t={now:0}s army={army.Id.ToString()[..6]} switched live targets {q.Count}x in 10s");
+                            thrashViolations.Add($"army={army.Id.ToString()[..6]} switched live targets {q.Count}x in 10s: {string.Join(" -> ", q)}");
                             q.Clear();
                         }
                     }
@@ -1490,6 +1598,7 @@ internal static class AiCoreChecks
     private sealed class RecordingCommands(LogisticsWorld world, Func<double> now) : IGameCommands
     {
         public List<GameCommand> Commands { get; } = [];
+        public int AcceptedSwaps { get; private set; }
         public CommandResult Execute(Guid actorId, GameCommand command)
         {
             Commands.Add(command);
@@ -1501,6 +1610,7 @@ internal static class AiCoreChecks
                     return new(command.RequestId, true, "ok", "ok");
                 }
                 var entityId = world.ApplyWithResult(actorId, command, now(), 300);
+                if (command.Kind == CommandKind.SwapMarket) AcceptedSwaps++;
                 return new(command.RequestId, true, "ok", "ok", entityId);
             }
             catch (GameRuleException ex)

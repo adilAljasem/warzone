@@ -39,6 +39,7 @@ interface Status {
         methods: Record<string,{finished:number;qualified:number;promoted:number}>;
         champion: Record<string,Record<string,number> & {tactics: Record<string,number|null>|null}>;
         history: { candidates: number; best: number; generation: number; baselineWins: number; baselineGames?: number; championWins: number | null; validationGames?: number | null; confirmationWins: number|null; confirmationGames?: number | null; promoted: boolean; method?: string; focusTribe?: number | null }[];
+        benchmarks?: { generation: number; baselineWins: number; baselineGames?: number }[];
     };
 }
 
@@ -234,19 +235,27 @@ const table = (titles: string[], rows: (string|number)[][]) =>
     rows.map(row=>"<tr>"+row.map(v=>`<td>${v}</td>`).join("")+"</tr>").join("")+"</tbody></table>";
 
 function analysis(p: Status["progress"]) {
-    const baselineHistory = p.history.filter(h => (h.baselineGames ?? 100) > 0);
-    const x = (i: number) => 45 + 720*i/Math.max(1,baselineHistory.length-1);
+    const benchList = p.benchmarks ?? [];
+    const usingBenchmarks = benchList.length > 0;
+    const series = usingBenchmarks
+        ? benchList.map(b => ({ generation: b.generation, pct: rate(b.baselineWins, b.baselineGames ?? 60), gold: true }))
+        : p.history
+            .filter(h => (h.baselineGames ?? 100) > 0)
+            .map(h => ({ generation: h.generation, pct: rate(h.baselineWins, h.baselineGames ?? 100), gold: h.promoted || h.method === "benchmark" }));
+    const x = (i: number) => 45 + 720*i/Math.max(1,series.length-1);
     const y = (value: number) => 170-1.5*value;
-    const histRate = (h: Status["progress"]["history"][number]) => rate(h.baselineWins, h.baselineGames ?? 100);
-    const points = baselineHistory.map((h,i)=>[x(i),y(histRate(h))].join(",")).join(" ");
-    element("curve").innerHTML = `<h2>${l("الفوز ضد الأصل بترتيب اكتمال التقييم","Baseline win rate in completion order")}</h2>
-        <p>${l("آخر","Last")} ${baselineHistory.length} · ${l("الذهبي للترقيات وقياس المعتمد","Gold marks promotions & champion benchmarks")} ·
+    const points = series.map((pt,i)=>[x(i),y(pt.pct)].join(",")).join(" ");
+    const curveTitle = usingBenchmarks
+        ? l("تطور المعتمد ضد الأصل (قياسات المعتمد)", "Champion progress vs baseline (benchmarks)")
+        : l("الفوز ضد الأصل بترتيب اكتمال التقييم", "Baseline win rate in completion order");
+    element("curve").innerHTML = `<h2>${curveTitle}</h2>
+        <p>${l("آخر","Last")} ${series.length} · ${usingBenchmarks ? l("كل نقطة تمثل قياس ٦٠ مباراة للمعتمد الجديد ضد الأصل","Each point is a 60-game benchmark of a promoted champion vs baseline") : l("الذهبي للترقيات وقياس المعتمد","Gold marks promotions & champion benchmarks")} ·
         ${l("مرشحون مكتملون منذ آخر ترقية أو بدء القياس","Finished since promotion or tracking start")} <b>${p.sincePromotion}</b></p>
         <svg viewBox="-8 0 816 200" role="img" aria-label="${l("نسب الفوز","Win rates")}" dir="ltr">
         ${[0,55,100].map(v=>`<text x="0" y="${y(v)+5}">${v}%</text><path d="M45 ${y(v)}h720" stroke="${v===55?"#bf9650":"#395263"}" stroke-dasharray="5 4"/>`).join("")}
-        <polyline fill="none" stroke="#67dbc2" stroke-width="2" points="${points}"/>
-        ${baselineHistory.map((h,i)=>{const gold=h.promoted||h.method==="benchmark"; return `<circle cx="${x(i)}" cy="${y(histRate(h))}" r="${gold?5:3}" fill="${gold?"#f0cb86":"#67dbc2"}"><title>#${h.generation} · ${histRate(h).toFixed(1)}%</title></circle>`;}).join("")}
-        ${baselineHistory.length ? `<text x="45" y="195">#${baselineHistory[0]!.generation}</text><text x="765" y="195" text-anchor="end">#${baselineHistory.at(-1)!.generation}</text>` : ""}
+        <polyline fill="none" stroke="${usingBenchmarks?"#f0cb86":"#67dbc2"}" stroke-width="2" points="${points}"/>
+        ${series.map((pt,i)=>`<circle cx="${x(i)}" cy="${y(pt.pct)}" r="${pt.gold?4.5:3}" fill="${pt.gold?"#f0cb86":"#67dbc2"}"><title>#${pt.generation} · ${pt.pct.toFixed(1)}%</title></circle>`).join("")}
+        ${series.length ? `<text x="45" y="195">#${series[0]!.generation}</text><text x="765" y="195" text-anchor="end">#${series.at(-1)!.generation}</text>` : ""}
         </svg>`;
     element("methods").innerHTML = table([l("الطريقة","Method"),l("مكتمل","Finished"),l("تأهل","Qualified"),l("ترقيات","Promotions"),l("نسبة الترقية","Rate")],
         [...methods].filter(([key])=>key!=="benchmark").map(([key,label])=>{

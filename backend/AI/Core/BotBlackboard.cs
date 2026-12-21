@@ -32,7 +32,8 @@ internal sealed record ArmyAssignment(
     double CommittedAt,
     double MinCommitUntil,
     double Score,
-    string MissionTag);
+    string MissionTag,
+    bool IsEmergency = false);
 
 /// <summary>
 /// Persistent per-bot memory, strategic plan, episodic EnemyModelMemory, army assignments, and telemetry.

@@ -49,6 +49,10 @@ internal sealed class DiplomacyBrain
         TryProposeGeopoliticalAlliance(player, actorId, elapsed, world, cache, blackboard, in personality, memory, dispatcher);
     }
 
+    // Check live public alliances at decision time. Several invitations can be pending at once.
+    private static bool IsViablePartner(Guid partnerId, int allies, IWorldReadContext world, Guid runawayLeader) =>
+        allies < 2 && partnerId != runawayLeader && !(world.Castle.Active && world.Castle.Controller == partnerId);
+
     private void HandleIncomingRequests(
         RoomPlayer player,
         Guid actorId,
@@ -96,28 +100,26 @@ internal sealed class DiplomacyBrain
             bool accept;
             var sameTeam = player.Team > 0 && player.Team == sender.Team;
             var teamMismatch = (player.Team > 0 || sender.Team > 0) && player.Team != sender.Team;
+            var senderAllies = world.AllianceCount(sender.Id);
 
             if (sameTeam)
             {
                 accept = true;
             }
-            else if (teamMismatch || world.AllianceCount(actorId) >= personality.MaxAlliances)
+            else if (teamMismatch || world.AllianceCount(actorId) >= personality.MaxAlliances
+                || !IsViablePartner(sender.Id, senderAllies, world, hasRunawayLeader ? leaderId : Guid.Empty))
             {
                 accept = false;
             }
             else
             {
                 var grudge = memory.GetGrudge(req.SenderId);
-                var score = personality.DiplomacyTrust;
+                var score = personality.DiplomacyTrust - 0.20 * senderAllies;
 
                 // Grudge strongly blocks alliance with recent aggressors
                 score -= UtilityCurves.Linear(grudge, 8.0, 50.0) * 0.70;
 
-                // Anti-Snowball geopolitics: reject runaway leader / castle holder, ally against them
-                var senderHoldingCastle = world.Castle.Active && world.Castle.Controller == req.SenderId;
-                if (senderHoldingCastle || (hasRunawayLeader && req.SenderId == leaderId))
-                    score -= 0.45;
-                else if (hasRunawayLeader && leaderId != actorId && !world.AreAllied(req.SenderId, leaderId))
+                if (hasRunawayLeader && leaderId != actorId && !world.AreAllied(req.SenderId, leaderId))
                     score += 0.24;
 
                 // Geographic synergy
@@ -132,7 +134,7 @@ internal sealed class DiplomacyBrain
                 }
 
                 // Openness to forming a first alliance when neutral
-                if (world.AllianceCount(actorId) == 0 && grudge < 10.0 && !senderHoldingCastle)
+                if (world.AllianceCount(actorId) == 0 && grudge < 10.0)
                     score += 0.14;
 
                 accept = score >= 0.50;
@@ -172,32 +174,24 @@ internal sealed class DiplomacyBrain
             if (world.AreAllied(actorId, cand.Id) || world.HasPendingAllianceRequest(actorId, cand.Id)
                 || world.RecentlyDeclinedAlliance(actorId, cand.Id))
                 continue;
-            if (world.AllianceCount(cand.Id) >= 2) continue;
-            if (!cand.IsBot && world.PendingIncomingAllianceCount(cand.Id) > 0) continue;
+            var allies = world.AllianceCount(cand.Id);
+            if (!IsViablePartner(cand.Id, allies, world, hasRunawayLeader ? leaderId : Guid.Empty)) continue;
+            if (world.PendingIncomingAllianceCount(cand.Id) > 0) continue;
 
             var grudge = memory.GetGrudge(cand.Id);
             if (grudge >= 20.0) continue;
 
-            var holdingCastle = world.Castle.Active && world.Castle.Controller == cand.Id;
-            if (holdingCastle) continue;
-
-            var score = personality.DiplomacyTrust * 0.65;
+            var score = personality.DiplomacyTrust * 0.65 - 0.20 * allies;
             score -= UtilityCurves.Linear(grudge, 5.0, 25.0) * 0.35;
 
-            if (hasRunawayLeader && cand.Id != leaderId && leaderId != actorId && !world.AreAllied(cand.Id, leaderId))
+            if (hasRunawayLeader && leaderId != actorId && !world.AreAllied(cand.Id, leaderId))
                 score += 0.28;
-            else if (hasRunawayLeader && cand.Id == leaderId)
-                score -= 0.40;
 
             var dist = LogisticsWorld.Distance(ownPos.Value, candCity.Village.Position);
             if (personality.BasePersonality is BotPersonality.Defensive or BotPersonality.Economic)
                 score += UtilityCurves.InverseLinear(dist, 400, 2800) * 0.24;
             else
                 score += UtilityCurves.Linear(dist, 900, 3200) * 0.20;
-
-            // Keep human players naturally engaged in diplomacy when they have no allies yet
-            if (!cand.IsBot && world.AllianceCount(cand.Id) == 0)
-                score += 0.20;
 
             // Slight per-bot deterministic noise to prevent all bots inviting the exact same target
             score += blackboard.Rng.NextDouble() * 0.08;
