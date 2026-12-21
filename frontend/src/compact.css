@@ -75,9 +75,9 @@ html:not(.is-mobile-landscape) .hud .resource {
     padding: 3px 5px;
     height: 44px;
 }
-html:not(.is-mobile-landscape) .resource strong { font-size: 15px; line-height: 1.2; gap: 5px }
-html:not(.is-mobile-landscape) .resource small { font-size: 10px; line-height: 1.25 }
-html:not(.is-mobile-landscape) .resource .production-percent { font-size: 11px }
+html:not(.is-mobile-landscape) .resource strong { font-size: 17px; line-height: 1.2; gap: 5px }
+html:not(.is-mobile-landscape) .resource small { font-size: 11px; line-height: 1.25 }
+html:not(.is-mobile-landscape) .resource .production-percent { font-size: 13px }
 html:not(.is-mobile-landscape) .hud .muster-hud { padding: 3px 6px; height: 44px }
 .hud .resource strong, .hud .match-status, .army-total-count { font-variant-numeric: tabular-nums }
 @media (max-width: 1220px) {
@@ -87,7 +87,7 @@ html:not(.is-mobile-landscape) .hud .muster-hud { padding: 3px 6px; height: 44px
 }
 @media (max-width: 1160px) {
     html:not(.is-mobile-landscape) .hud { gap: 4px; padding: 3px 5px }
-    html:not(.is-mobile-landscape) .hud .resource strong { flex-direction: column; gap: 0; font-size: 13px }
+    html:not(.is-mobile-landscape) .hud .resource strong { flex-direction: column; gap: 0; font-size: 15px; line-height: 1.1 }
     html:not(.is-mobile-landscape) .hud .resource small { display: none }
     html:not(.is-mobile-landscape) .hud .match-status strong { font-size: 10px }
 }
@@ -116,7 +116,8 @@ html:not(.is-mobile-landscape) .hud .muster-hud { padding: 3px 6px; height: 44px
     }
     html:not(.is-mobile-landscape) .hud #resources .resource { flex: 1; height: 44px; padding: 1px; gap: 0 }
     html:not(.is-mobile-landscape) .hud .resource svg { display: none }
-    html:not(.is-mobile-landscape) .hud .resource small { display: block; font-size: 9px }
+    html:not(.is-mobile-landscape) .hud .resource small { display: block; font-size: 10px; line-height: 1.1 }
+    html:not(.is-mobile-landscape) .hud .resource .production-percent { font-size: 12px }
     html:not(.is-mobile-landscape) .hud .realm-possessions { grid-area: 2 / 1; max-width: 50px; min-width: 0; margin: 0; overflow-x: auto }
     html:not(.is-mobile-landscape) .hud .muster-hud { grid-area: 2 / 4; max-width: 52px; min-width: 0 }
     html:not(.is-mobile-landscape) .welcome-overlay { padding-top: 52px }

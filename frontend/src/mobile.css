@@ -358,7 +358,7 @@ html.is-mobile-landscape .resource svg {
 }
 
 html.is-mobile-landscape .resource strong {
-    font-size: 11.5px;
+    font-size: 13.5px;
     line-height: 1.1;
     white-space: nowrap;
 }
@@ -368,7 +368,7 @@ html.is-mobile-landscape .resource small {
 }
 
 html.is-mobile-landscape .resource .production-percent {
-    font-size: 9.5px;
+    font-size: 11px;
     margin-inline-start: 3px;
 }
 

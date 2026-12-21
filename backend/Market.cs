@@ -29,31 +29,65 @@ public sealed partial class LogisticsWorld
         if (city.Relocating) throw new GameRuleException("relocating", "A relocating market cannot trade.");
         if (city.BuildingLevel(BuildingType.Market) < 1) throw new GameRuleException("market", "A market is required.");
     }
+    private void TryAutoMarketSwap(VillageEconomy city, double now)
+    {
+        if (city.Ruined || city.Besieged || city.Relocating || city.BuildingLevel(BuildingType.Market) < 1) return;
+        var stock = city.Resources;
+        var give = ResourceType.Wood;
+        var take = ResourceType.Wood;
+        for (var type = ResourceType.Iron; type <= ResourceType.Wheat; type++)
+        {
+            var amount = ResourceOf(stock, type);
+            if (amount > ResourceOf(stock, give)) give = type;
+            if (amount < ResourceOf(stock, take)) take = type;
+        }
+
+        var high = ResourceOf(stock, give);
+        var low = ResourceOf(stock, take);
+        var cap = city.Capacity;
+        if (high < cap * 80 / 100 || low > cap * 30 / 100) return;
+
+        // Leave a buffer on both sides so a single production tick cannot trigger another tiny swap.
+        var gain = Math.Min((high - cap * 60 / 100) / 2, cap * 40 / 100 - low);
+        SwapMarket(city, give, take, gain, now);
+    }
+
+    private void SwapMarket(VillageEconomy city, ResourceType give, ResourceType take, long gain, double now)
+    {
+        if (!Enum.IsDefined(give) || !Enum.IsDefined(take) || give == take || gain is < 1 or > 500000)
+            throw new GameRuleException("offer", "Choose two different resources and a positive amount up to 500,000.");
+        var cost = ResourceAmount(give, gain * 2);
+        if (!city.Resources.Covers(cost))
+            throw new GameRuleException("resources", "Not enough resources for a 2:1 instant swap.");
+        if (ResourceOf(city.Resources, take) + gain > city.Capacity)
+            throw new GameRuleException("capacity", "Not enough storage capacity for the received resource.");
+        city.Pay(cost);
+        city.ReceiveCargo(ResourceAmount(take, gain));
+        Note(city.Village.OwnerId, now, $"Instant swap: traded {gain * 2} {give} for {gain} {take} (2:1).");
+    }
+
     private bool ApplyMarket(Guid actor, GameCommand command, double now, out Guid? createdEntityId)
     {
         createdEntityId = null;
-        if (command.Kind is not (CommandKind.PostMarketOffer or CommandKind.AcceptMarketOffer or CommandKind.CancelMarketOffer or CommandKind.SwapMarket)) return false;
+        if (command.Kind is not (CommandKind.PostMarketOffer or CommandKind.AcceptMarketOffer or CommandKind.CancelMarketOffer or CommandKind.SwapMarket or CommandKind.SetAutoMarketSwap)) return false;
         if (command.Kind == CommandKind.CancelMarketOffer)
         {
             var offer = marketOffers.Find(o => o.Id == command.TargetId && o.OwnerId == actor)
                 ?? throw new GameRuleException("offer", "This offer is unavailable or belongs to another player.");
             RefundOffer(offer); Note(actor, now, "Market offer cancelled. Reserved goods and wagons are available again."); return true;
         }
-        var city = EconomyTarget(actor, command.TargetId); RequireMarket(city);
+        var city = EconomyTarget(actor, command.TargetId);
+        if (command.Kind == CommandKind.SetAutoMarketSwap)
+        {
+            if (command.Enabled) RequireMarket(city);
+            city.AutoMarketSwap = command.Enabled;
+            if (city.AutoMarketSwap) TryAutoMarketSwap(city, now);
+            return true;
+        }
+        RequireMarket(city);
         if (command.Kind == CommandKind.SwapMarket)
         {
-            if (!Enum.IsDefined(command.OfferResource) || !Enum.IsDefined(command.AskResource)
-                || command.OfferResource == command.AskResource || command.AskAmount is < 1 or > 500000)
-                throw new GameRuleException("offer", "Choose two different resources and a positive amount up to 500,000.");
-            var costAmount = command.AskAmount * 2;
-            var swapCost = ResourceAmount(command.OfferResource, costAmount);
-            if (!city.Resources.Covers(swapCost))
-                throw new GameRuleException("resources", "Not enough resources for a 2:1 instant swap.");
-            if (ResourceOf(city.Resources, command.AskResource) + command.AskAmount > city.Capacity)
-                throw new GameRuleException("capacity", "Not enough storage capacity for the received resource.");
-            city.Pay(swapCost);
-            city.ReceiveCargo(ResourceAmount(command.AskResource, command.AskAmount));
-            Note(actor, now, $"Instant swap: traded {costAmount} {command.OfferResource} for {command.AskAmount} {command.AskResource} (2:1).");
+            SwapMarket(city, command.OfferResource, command.AskResource, command.AskAmount, now);
             return true;
         }
         if (command.Kind == CommandKind.PostMarketOffer)

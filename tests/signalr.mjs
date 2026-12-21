@@ -44,6 +44,10 @@ try {
   assert.equal(started.status, "Running");
   await waitFor(() => a.snapshot?.status === "Running" && b.snapshot?.status === "Running", "Both clients must receive snapshots");
   assert.notEqual(a.snapshot.economy.villageId, b.snapshot.economy.villageId);
+  assert.equal(a.snapshot.economy.autoMarketSwap, false);
+  const autoSwap = { requestId: randomUUID(), kind: "SetAutoMarketSwap", targetId: a.snapshot.economy.villageId, enabled: true };
+  assert.equal((await a.connection.invoke("SendCommand", autoSwap)).accepted, true);
+  assert.equal((await b.connection.invoke("Resume")).economy.autoMarketSwap, false);
   assert.equal(a.snapshot.you, a.identity.playerId);
   assert.equal(b.snapshot.you, b.identity.playerId);
   assert.ok(a.snapshot.players.every(player => !("resources" in player) && !("economy" in player)));
@@ -83,6 +87,9 @@ try {
   resumed = await replacement.connection.invoke("Resume");
   assert.equal(resumed.id, room.id);
   assert.equal(resumed.economy.villageId, started.economy.villageId);
+  assert.equal(resumed.economy.autoMarketSwap, true);
+  assert.equal((await replacement.connection.invoke("SendCommand", { ...autoSwap, requestId: randomUUID(), enabled: false })).accepted, true);
+  assert.equal((await replacement.connection.invoke("Resume")).economy.autoMarketSwap, false);
   await waitFor(() => replacement.snapshot?.economy.targets.find(item => item.id === target.id)?.level === 2, "Upgrade must complete across reconnect");
   const unit = replacement.snapshot.economy.targets.find(item => item.kind === "Training");
   const trained = await replacement.connection.invoke("SendCommand", { ...command, requestId: randomUUID(), kind: "Train", targetId: unit.id });

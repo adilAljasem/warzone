@@ -73,6 +73,7 @@ interface Economy {
     ownedOases: number;
     oasisBonuses: number[];
     reservedTradeWagons: number;
+    autoMarketSwap: boolean;
     production: Production[];
     villageId: string;
     resources: Resources;
@@ -4186,6 +4187,8 @@ document.addEventListener("click", event => {
         else if (action === 'market-post') { if (!state?.economy) return; await command('PostMarketOffer', state.economy.villageId, marketDraft as unknown as Record<string, unknown>); }
         else if (action === 'market-accept') { if (!state?.economy) return; await command('AcceptMarketOffer', state.economy.villageId, { destinationId: id }); }
         else if (action === 'market-cancel') await command('CancelMarketOffer', id);
+        else if (action === 'market-auto' && state?.economy?.villageId === id)
+            await command('SetAutoMarketSwap', id, { enabled: !state.economy.autoMarketSwap });
         else if (action === 'market-swap') { if (!state?.economy) return; await command('SwapMarket', state.economy.villageId, { offerResource: marketDraft.swapGiveResource, askResource: marketDraft.swapTakeResource, askAmount: marketDraft.swapAmount }); }
         else if (action === "upgrade")
             await command("Upgrade", id);

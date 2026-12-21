@@ -35,6 +35,61 @@ CommandResult Command(GameRoom room, CommandKind kind, Guid target, int quantity
 void Advance(GameRoom room, int seconds) { for (var i = 0; i < seconds * 4; i++) room.Advance(.25); }
 
 GameCatalog.Validate();
+if (args.Length == 0 || args.Contains("--market"))
+{
+    var owner = Guid.NewGuid();
+    var city = new VillageEconomy(owner, TribeType.Romans, new(500, 500));
+    var other = new VillageEconomy(Guid.NewGuid(), TribeType.Greeks, new(1800, 1800));
+    var market = new LogisticsWorld([city, other], 1010);
+    var cap = city.Capacity;
+    var high = cap * 80 / 100;
+    var low = cap * 30 / 100;
+    void Toggle(bool enabled) => market.Apply(owner, new(Guid.NewGuid(), CommandKind.SetAutoMarketSwap,
+        city.Village.Id, Enabled: enabled), 0, 0);
+    void Stock(Resources stock) { city.Pay(city.Resources); city.AddResources(stock); }
+    void Tick() => market.AdvanceEconomies(0, 1, 1);
+
+    Stock(new(high, low, cap / 2, cap / 2));
+    Tick();
+    Check(!city.Snapshot().AutoMarketSwap && city.Resources.Wood == high, "Automatic swaps default to off");
+    Reject(() => market.Apply(other.Village.OwnerId, new(Guid.NewGuid(), CommandKind.SetAutoMarketSwap, city.Village.Id), 0, 0), "not_owned");
+    Toggle(true);
+    Check(city.Snapshot().AutoMarketSwap && !other.Snapshot().AutoMarketSwap, "Automatic swaps are local to a village");
+    Check(city.Resources == new Resources(cap * 6 / 10, cap * 4 / 10, cap / 2, cap / 2), "Inclusive 80/30 thresholds, 2:1 price and 60% reserve");
+    Stock(new(high - 1, low, cap / 2, cap / 2));
+    Tick();
+    Check(city.Resources.Wood == high - 1, "No swap below 80% supply");
+    Stock(new(high, low + 1, cap / 2, cap / 2));
+    Tick();
+    Check(city.Resources.Iron == low + 1, "No swap above 30% demand");
+    Stock(new(high, low, cap, 0));
+    city.Besieged = true;
+    Tick();
+    Check(city.Resources.Stone == cap, "Paused under siege");
+    Toggle(false);
+    Reject(() => Toggle(true), "market");
+    city.Besieged = false;
+    Tick();
+    Check(city.Resources.Stone == cap && !city.AutoMarketSwap, "Can switch off even during siege");
+    Toggle(true);
+    Check(city.Resources == new Resources(high, low, cap * 6 / 10, cap / 5), "Select the highest and lowest stocks");
+    city.RelocateTarget = new(900, 900);
+    Tick();
+    Check(city.Resources.Wheat == cap / 5, "Pause while relocating");
+    city.RelocateTarget = null;
+    Tick();
+    Check(city.Resources.Wheat == low && city.Resources.Wood == cap * 6 / 10, "Resume automatically after relocation");
+    Stock(new(high - 1, 0, cap / 2, cap / 2));
+    market.AdvanceEconomies(1, 2, 1);
+    Check(city.Resources.Wood < high && city.Resources.Iron >= cap / 10, "Production triggers a swap when stock crosses 80%");
+    city.ChangeOwner(other.Village.OwnerId, null);
+    Check(!city.AutoMarketSwap, "New owners do not inherit automatic spending");
+    Stock(new(200, 0, 0, 0));
+    market.Apply(other.Village.OwnerId, new(Guid.NewGuid(), CommandKind.SwapMarket, city.Village.Id,
+        OfferResource: ResourceType.Wood, AskResource: ResourceType.Stone, AskAmount: 100), 3, 0);
+    Check(city.Resources == new Resources(0, 0, 100, 0), "Manual swaps still work below the automatic reserve");
+    if (args.Contains("--market")) { Console.WriteLine($"Passed {checks} market checks."); return; }
+}
 if (args.Length == 0 || args.Contains("--training-effects"))
 {
     foreach (var facility in new[] { "Barracks", "Stable", "SiegeWorkshop" })

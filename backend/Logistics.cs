@@ -59,7 +59,14 @@ public sealed partial class LogisticsWorld
     public VillageEconomy EconomyTarget(Guid actor, Guid target) => villages.Values.FirstOrDefault(x => !x.Ruined && x.Village.OwnerId == actor && (x.Village.Id == target || x.ContainsTarget(target)))
         ?? throw new GameRuleException("not_owned", "This settlement or target does not belong to you.");
     public void AdvanceEconomies(double seconds, double now, double speed)
-    { foreach (var village in villages.Values) village.Advance(seconds, now, speed); AdvanceOasisProduction(seconds, speed); }
+    {
+        foreach (var village in villages.Values)
+        {
+            village.Advance(seconds, now, speed);
+            if (village.AutoMarketSwap) TryAutoMarketSwap(village, now);
+        }
+        AdvanceOasisProduction(seconds, speed);
+    }
     private void Note(Guid owner, double now, string text, string kind = "info", double? endsAt = null, Guid? targetId = null)
     {
         if (kind == "info" && (text.Contains("attack", StringComparison.OrdinalIgnoreCase) || text.Contains("siege", StringComparison.OrdinalIgnoreCase) || text.Contains("Battle", StringComparison.OrdinalIgnoreCase))) kind = "war";

@@ -105,7 +105,7 @@ public sealed class GameRuleException(string code, string message) : Exception(m
 
 public enum CommandKind { Upgrade, Train, SetAutoQueue, DispatchArmy, MoveArmy, CampArmy, RecallArmy, ConfigureSupply, CaptureOasis, InterceptConvoy,
     AttackArmy, BeginSiege, CaptureCastle, RelocateVillage, SelectVillage, SetAfterAttack, Reinforce, PostMarketOffer, AcceptMarketOffer, CancelMarketOffer, SwapMarket, SetOasisTransport, CollectOasis, UpgradeOasisWall, UpgradeOasisLevel, BesiegeOasis, BurnOasis, Scout,
-    SendResources, SendChat, ProposeAlliance, RespondAlliance, CancelAllianceRequest, BreakAlliance, MergeArmies, DisbandTroops }
+    SendResources, SendChat, ProposeAlliance, RespondAlliance, CancelAllianceRequest, BreakAlliance, MergeArmies, DisbandTroops, SetAutoMarketSwap }
 public enum OasisMode { Capture, Blockade, Burn }
 public enum AfterAttack { Hold, Return }
 public enum AttackObjective { Raid, Conquest, Raze, Blockade }
@@ -123,7 +123,7 @@ public sealed record TargetSnapshot(Guid Id, string Name, string Kind, int Level
     bool Unlocked = true, double TrainingSpeedBonusPercent = 0, int TrainedCount = 0);
 public sealed record WoundedGroupSnapshot(Guid? ArmyId, int Total, IReadOnlyDictionary<string, int> Units);
 public sealed record EconomySnapshot(Guid VillageId, Resources Resources, long Capacity, int AutoSlots, int UsedAutoSlots,
-    bool FoodShortage, TargetSnapshot[] Targets, TrainingOrder[] Jobs, IReadOnlyDictionary<string, int> Garrison, int Wounded, bool Besieged, ProductionSnapshot[] Production, BiomeType Biome, int OwnedOases, double[] OasisBonuses, int ReservedTradeWagons, WoundedGroupSnapshot[]? WoundedGroups = null);
+    bool FoodShortage, TargetSnapshot[] Targets, TrainingOrder[] Jobs, IReadOnlyDictionary<string, int> Garrison, int Wounded, bool Besieged, ProductionSnapshot[] Production, BiomeType Biome, int OwnedOases, double[] OasisBonuses, int ReservedTradeWagons, WoundedGroupSnapshot[]? WoundedGroups = null, bool AutoMarketSwap = false);
 internal sealed record WoundedBatch(string UnitId, int Count, double ReadyAt, Guid? ArmyId = null);
 
 // Mutations run under the game server lock. All time is authoritative match time.
@@ -172,6 +172,7 @@ public sealed class VillageEconomy
     public double[] OasisBonuses { get; } = new double[4];
     public int OwnedOases { get; internal set; }
     public int ReservedTradeWagons { get; internal set; }
+    public bool AutoMarketSwap { get; internal set; }
     internal UnitDefinition Wagon { get; }
     internal UnitDefinition Infantry { get; }
     private double HomeUpkeep
@@ -524,6 +525,7 @@ public sealed class VillageEconomy
     {
         if (evacueeHome is not null) evacueeHome.wounded.AddRange(wounded);
         wounded.Clear(); jobs.Clear(); Besieged = false;
+        AutoMarketSwap = false;
         foreach (var target in Training) target.SetAutoQueue(false);
         OwnershipOrder = ownershipOrder;
         Village.TransferTo(owner);
@@ -619,5 +621,5 @@ public sealed class VillageEconomy
                 g.Sum(x => x.Count),
                 g.GroupBy(x => x.UnitId).ToDictionary(u => u.Key, u => u.Sum(x => x.Count))))
             .OrderBy(g => g.ArmyId is null ? 1 : 0)
-            .ToArray());
+            .ToArray(), AutoMarketSwap);
 }
