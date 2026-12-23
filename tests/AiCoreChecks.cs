@@ -20,6 +20,57 @@ internal static class AiCoreChecks
         static void GiftTroops(VillageEconomy village, string unitId, int count) =>
             village.ReceiveGift([new(BaseUnit.Create(GameCatalog.Units[unitId]), count)]);
 
+        {
+            var actor = Guid.NewGuid();
+            var rival = Guid.NewGuid();
+            var target = Guid.NewGuid();
+            RankSnapshot Rank(Guid id, long score) => new(id, score, 0, 1, 0, 0, 0, 0, false);
+            RankSnapshot[] ranks = [Rank(actor, 900), Rank(rival, 1600), Rank(target, 1000)];
+            Check(CoalitionBlackboard.FindEndgameThreat(ranks, 240) == rival
+                && CoalitionBlackboard.FindEndgameThreat(ranks, 301) == null
+                && CoalitionBlackboard.FindEndgameThreat([.. ranks, Rank(Guid.NewGuid(), 1550)], 90) == null,
+                "Only a clear late lead calls for a coalition");
+            var memory = new EnemyModelMemory();
+            foreach (var id in new[] { target, rival })
+            {
+                memory.AddGrudge(id, 1, 1);
+                var enemy = memory.GetEnemy(id)!;
+                enemy.IsRival = true;
+                enemy.LastArmySeenAt = 295;
+                enemy.ObserveDeaths(90, 295, 1);
+                Check(enemy.RecentDeaths == 0, "First sighting does not count historical losses");
+            }
+            var profile = BotPersonalityProfile.Resolve(actor, BotPersonality.Defensive);
+            var attack = new MilitaryTask(MilitaryTaskKind.AttackArmy, Guid.NewGuid(), default, .8,
+                ForceProfile.Empty, 1, false, FormationPurpose.FastRaid, AttackObjective.Raid,
+                OasisMode.Capture, 2, "Engage", TargetOwnerId: target);
+            var defense = attack with { Kind = MilitaryTaskKind.DefendHome, IsEmergency = true };
+            List<MilitaryTask> Plan(double elapsed, double remaining, Guid? leader = null)
+            {
+                List<MilitaryTask> tasks = [attack, attack with { TargetOwnerId = rival }, defense];
+                MilitaryTaskGenerator.ApplyForcePreservation(actor, elapsed, remaining, ranks, leader, memory, profile, tasks);
+                return tasks;
+            }
+            var normal = Plan(300, 500)[0];
+            var hidden = memory.GetEnemy(rival)!;
+            hidden.LastArmySeenAt = 100;
+            var cautious = Plan(300, 500);
+            Check(cautious[0].Reserve(profile, 200) > normal.Reserve(profile, 200)
+                && cautious[0].LossLimit < normal.LossLimit && cautious[2] == defense,
+                "Quiet strong third player raises reserve without blocking defense");
+            var rally = Plan(300, 200, rival);
+            Check(rally[1].BasePriority > rally[0].BasePriority && rally[1].ReserveShare < rally[0].ReserveShare,
+                "Rally favors stopping the leader over a side fight");
+            hidden.ObserveDeaths(120, 300, 5);
+            memory.GetEnemy(target)!.ObserveDeaths(120, 300, 5);
+            var waiting = Plan(301, 500)[0];
+            var opening = Plan(315, 486)[0];
+            Check(waiting.LossLimit < normal.LossLimit && opening.BasePriority > normal.BasePriority,
+                "Hold while rivals fight and exploit the opening once casualties subside");
+            Check(Plan(315, 35)[0] is { ReserveShare: 0, ReserveFloor: 0, LossLimit: 1 },
+                "Release extra reserves before time runs out");
+        }
+
         // 1. Foundation, Fair Fog-of-War, WorldIntelCache 0.5s throttle, and BotOrchestrator staggering
         {
             var settings = new RoomSettings(Capacity: 8, DurationMinutes: 30, ShieldMinutes: 0, ResourceSpeed: 2, BotCount: 7, BotDifficulty: BotDifficulty.Hard);

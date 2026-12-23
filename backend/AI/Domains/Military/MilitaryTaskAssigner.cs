@@ -156,7 +156,7 @@ internal sealed class MilitaryTaskAssigner
                 : task.AlliedBattleSupport.TotalFighters > 0 ? 0.36
                 : task.Kind == MilitaryTaskKind.CastleContest ? 0.28
                 : diffProfile.MinOffensiveWinConfidence;
-            if (est.WinConfidence < minConfidence) return 0.0;
+            if (est.WinConfidence < minConfidence || est.ExpectedAttackerLossRatio > task.LossLimit) return 0.0;
             combatFactor = (desperateCastleStop || desperateLastStand) ? (0.75 + est.WinConfidence * 0.25) : (0.45 + est.WinConfidence * 0.55);
         }
         else if (task.Kind is MilitaryTaskKind.RaidVillage or MilitaryTaskKind.SiegeVillage && profile.TotalFighters < 16)
@@ -241,7 +241,7 @@ internal sealed class MilitaryTaskAssigner
                 : 1.0;
 
             var purpose = task.PreferredPurpose;
-            var reserve = persProfile.HomeReserve(garrisonFighters, task.IsEmergency);
+            var reserve = task.Reserve(persProfile, garrisonFighters);
             int minFighters;
             int maxFighters;
 
@@ -331,7 +331,7 @@ internal sealed class MilitaryTaskAssigner
                 {
                     var nearGar = cache.GetVillageGarrisonProfile(nearestOwnerCity.Village.Id);
                     var nearbyFighters = nearGar.TotalFighters - nearGar.ScoutCount;
-                    if (nearbyFighters >= minFighters + persProfile.HomeReserve(nearbyFighters, task.IsEmergency))
+                    if (nearbyFighters >= minFighters + task.Reserve(persProfile, nearbyFighters))
                         continue;
                 }
             }
@@ -363,7 +363,7 @@ internal sealed class MilitaryTaskAssigner
                         : task.AlliedBattleSupport.TotalFighters > 0 ? 0.36
                         : task.Kind == MilitaryTaskKind.CastleContest ? 0.28
                         : diffProfile.MinOffensiveWinConfidence;
-                    if (est.WinConfidence < cutoff) continue;
+                    if (est.WinConfidence < cutoff || est.ExpectedAttackerLossRatio > task.LossLimit) continue;
                 }
                 combatFactor = desperateCastleDispatch ? (0.75 + est.WinConfidence * 0.25) : (0.45 + est.WinConfidence * 0.55);
             }

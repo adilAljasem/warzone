@@ -39,7 +39,7 @@ interface Status {
         methods: Record<string,{finished:number;qualified:number;promoted:number}>;
         champion: Record<string,Record<string,number> & {tactics: Record<string,number|null>|null}>;
         history: { candidates: number; best: number; generation: number; baselineWins: number; baselineGames?: number; championWins: number | null; validationGames?: number | null; confirmationWins: number|null; confirmationGames?: number | null; promoted: boolean; method?: string; focusTribe?: number | null }[];
-        benchmarks?: { generation: number; baselineWins: number; baselineGames?: number }[];
+        benchmarks?: { evaluationVersion?: number; generation: number; baselineWins: number; baselineGames?: number }[];
     };
 }
 
@@ -69,7 +69,7 @@ main.innerHTML = `
 <input id="code" readonly dir="ltr" size="34" autocomplete="off">
 <button id="hide-code">${l("إخفاء","Hide")}</button>
 </div>
-<p>${l("التطبيق يشغّل المحدد ويوقف غير المحدد. حتى ٥٠٠ مباراة لكل جهاز، و٨ بوتات لكل مباراة ببذور مقترنة متبادلة. بعد أول ترقية تنتقل مرشحات تحسين المعتمد والـ ES مباشرة لمواجهة المعتمد (حتى ٨٠ مباراة بعتبة ٥٣٫٧٥٪، ثم حتى ٢٠٠ مباراة تأكيد بعتبة ٥٦٪) مع إيقاف مبكر إحصائي SPRT، بينما يُقاس المعتمد الجديد ضد الأصل تلقائيًا في ٦٠ مباراة. الإيقاف يلغي المباريات غير المكتملة.","Apply starts checked servers and stops unchecked ones. Up to 500 games per machine, 8 bots per match using mirrored seed pairs. After the first promotion, ES and champion perturbations test directly vs the champion (up to 80 validation games at 53.75%, then up to 200 confirmation games at 56%) with SPRT early stopping, while each new champion is benchmarked vs baseline in 60 games. Stopping drops unfinished games.")}</p>
+<p>${l("التطبيق يشغّل المحدد ويوقف غير المحدد. حتى ٥٠٠ مباراة لكل جهاز، و٨ بوتات لكل مباراة ببذور مقترنة متبادلة. بعد أول ترقية تنتقل مرشحات تحسين المعتمد والـ ES مباشرة لمواجهة المعتمد (حتى ٨٠ مباراة بعتبة ٥٣٫٧٥٪، ثم حتى ٢٠٠ مباراة تأكيد بعتبة ٥٩٪) مع إيقاف مبكر إحصائي SPRT، بينما يُقاس المعتمد الجديد ضد الأصل تلقائيًا في ٦٠ مباراة. الإيقاف يلغي المباريات غير المكتملة.","Apply starts checked servers and stops unchecked ones. Up to 500 games per machine, 8 bots per match using mirrored seed pairs. After the first promotion, ES and champion perturbations test directly vs the champion (up to 80 validation games at 53.75%, then up to 200 confirmation games at 59%) with SPRT early stopping, while each new champion is benchmarked vs baseline in 60 games. Stopping drops unfinished games.")}</p>
 <p>${l("الجهاز المخصص يتجاوز تخفيض الحمل عند اتصال اللاعبين. الضبط التلقائي يجرّب أعدادًا مختلفة حتى السقف المحدد ويقارن عدد خطوات المحاكاة بالثانية.","Dedicated mode bypasses player load protection. Auto-tune compares simulation steps per second up to the configured game limit.")}</p>
 <section id="nodes"></section>
 <p>${l("السرعة المفتوحة تزيل انتظار المحاكاة وقد ترفع الحمل. يحسب الكرت المسافات وأوزان التهديد ودرجات القرب للأهداف. الاستهلاك والذاكرة للكرت كاملًا عند توفر قراءات NVIDIA. المعامل بجوار الكرت يخص اختبار الدفعة فقط.","Unlimited removes pacing and can increase load. GPU batches compute distances, threat weights and target proximity scores. NVIDIA load and VRAM cover the whole card when available. The multiplier benchmarks a batch only.")}</p>
@@ -80,7 +80,7 @@ main.innerHTML = `
 <article><h2>${l("القبائل ضد الأصل","Tribes vs baseline")}</h2>
 <p>${l("نقارن نقاط كل بوت بنظيره من نفس القبيلة والشخصية. آخر عمود يخص المعتمد وقت تأهله.","Each bot is compared by score to its matching tribe and personality. Last column shows the champion at qualification.")}</p>
 <div id="tribes"></div></article>
-<article><h2>${l("أفضل ١٠ حسب الفوز على الأصل","Top 10 by baseline wins")}</h2><div id="elites"></div></article>
+<article><h2>${l("أفضل ١٠ مرشحين حسب التقييم","Top 10 by evaluation score")}</h2><div id="elites"></div></article>
 <article><details><summary>${l("مقارنة الأوزان لكل قبيلة","Compare weights by tribe")}</summary>
 <select id="tribe" aria-label="${l("القبيلة","Tribe")}"></select><p>${l("الأوزان إضافات على سلوك البوت. افتراضي يعني أن اللعبة تحدد القيمة.","Weights adjust bot behavior. Default means game logic determines the value.")}</p>
 <div id="weights"></div></details></article>
@@ -235,7 +235,8 @@ const table = (titles: string[], rows: (string|number)[][]) =>
     rows.map(row=>"<tr>"+row.map(v=>`<td>${v}</td>`).join("")+"</tr>").join("")+"</tbody></table>";
 
 function analysis(p: Status["progress"]) {
-    const benchList = p.benchmarks ?? [];
+    const benchmarks = p.benchmarks ?? [];
+    const benchList = benchmarks.filter(b => b.evaluationVersion === benchmarks.at(-1)?.evaluationVersion);
     const usingBenchmarks = benchList.length > 0;
     const series = usingBenchmarks
         ? benchList.map(b => ({ generation: b.generation, pct: rate(b.baselineWins, b.baselineGames ?? 60), gold: true }))
@@ -249,7 +250,7 @@ function analysis(p: Status["progress"]) {
         ? l("تطور المعتمد ضد الأصل (قياسات المعتمد)", "Champion progress vs baseline (benchmarks)")
         : l("الفوز ضد الأصل بترتيب اكتمال التقييم", "Baseline win rate in completion order");
     element("curve").innerHTML = `<h2>${curveTitle}</h2>
-        <p>${l("آخر","Last")} ${series.length} · ${usingBenchmarks ? l("كل نقطة تمثل قياس ٦٠ مباراة للمعتمد الجديد ضد الأصل","Each point is a 60-game benchmark of a promoted champion vs baseline") : l("الذهبي للترقيات وقياس المعتمد","Gold marks promotions & champion benchmarks")} ·
+        <p>${l("آخر","Last")} ${series.length} · ${usingBenchmarks ? l("كل نقطة تمثل ٦٠ مباراة ضد الأصل · القياسات الجديدة على الصعب","60 games per benchmark vs baseline · new benchmarks use Hard") : l("الذهبي للترقيات وقياس المعتمد","Gold marks promotions & champion benchmarks")} ·
         ${l("مرشحون مكتملون منذ آخر ترقية أو بدء القياس","Finished since promotion or tracking start")} <b>${p.sincePromotion}</b></p>
         <svg viewBox="-8 0 816 200" role="img" aria-label="${l("نسب الفوز","Win rates")}" dir="ltr">
         ${[0,55,100].map(v=>`<text x="0" y="${y(v)+5}">${v}%</text><path d="M45 ${y(v)}h720" stroke="${v===55?"#bf9650":"#395263"}" stroke-dasharray="5 4"/>`).join("")}
@@ -287,8 +288,8 @@ tribe.onchange = showWeights;
 function showWeights() {
     if (!latest) return;
     const bot = latest.progress.champion[tribe.value];
-    const keys = ["economy","military","defense","oasis","raid","siege","attackDelay","attackInterval","reserveShare","cavalryShare","spearShare","mainHall","warehouse","barracks","stable","siegeWorkshop","smithy","hospital","wall","market","siegePowerMultiplier","boomWindowMultiplier","retreatBias","diplomacyBias"];
-    const labels = ["الاقتصاد","الجيش","الدفاع","الواحات","الغارات","الحصار","تأخير الهجوم (ث)","فاصل الهجوم (ث)","احتياطي الدفاع","حصة الفرسان","حصة الرماح","المبنى الرئيسي","المخزن","الثكنة","الإسطبل","ورشة الحصار","الحداد","المستشفى","السور","السوق","معامل قوة الحصار","معامل نافذة النمو","ميل الانسحاب","ميل الدبلوماسية"];
+    const keys = ["economy","military","defense","oasis","raid","siege","attackDelay","attackInterval","reserveShare","cavalryShare","spearShare","mainHall","warehouse","barracks","stable","siegeWorkshop","smithy","hospital","wall","market","siegePowerMultiplier","boomWindowMultiplier","retreatBias","diplomacyBias","preservation","patience","opportunism","leaderPressure"];
+    const labels = ["الاقتصاد","الجيش","الدفاع","الواحات","الغارات","الحصار","تأخير الهجوم (ث)","فاصل الهجوم (ث)","احتياطي الدفاع","حصة الفرسان","حصة الرماح","المبنى الرئيسي","المخزن","الثكنة","الإسطبل","ورشة الحصار","الحداد","المستشفى","السور","السوق","معامل قوة الحصار","معامل نافذة النمو","ميل الانسحاب","ميل الدبلوماسية","حفظ القوة","الصبر","استغلال الفرص","الضغط على المتصدر"];
     const values = {...bot, ...bot?.tactics};
     const base = l("افتراضي","Default");
     element("weights").innerHTML = table([l("المتغير","Parameter"),l("الأصل","Baseline"),l("المعتمد","Champion")],

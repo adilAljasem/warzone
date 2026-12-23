@@ -43,6 +43,32 @@ internal sealed class CoalitionBlackboard
     private readonly Dictionary<Guid, long> scoreByPlayer = [];
     private readonly HashSet<Guid> countedArmyIds = [];
 
+    public Guid? EndgameThreat { get; private set; }
+
+    public Guid? LeaderToStop(Guid actor, IWorldReadContext world) =>
+        EndgameThreat is { } leader && leader != actor && !world.AreAllied(actor, leader) ? leader : null;
+
+    internal static Guid? FindEndgameThreat(RankSnapshot[] rankings, double remaining)
+    {
+        if (remaining > 300) return null;
+        Guid? leader = null;
+        long first = 0, second = 0;
+        var alive = 0;
+        foreach (var rank in rankings)
+        {
+            if (rank.Eliminated) continue;
+            alive++;
+            if (rank.Score > first)
+            {
+                second = first;
+                first = rank.Score;
+                leader = rank.PlayerId;
+            }
+            else second = Math.Max(second, rank.Score);
+        }
+        return alive >= 3 && first > Math.Max(400, second * 1.25) ? leader : null;
+    }
+
     public void Rebuild(IWorldReadContext world, WorldIntelCache cache)
     {
         // Preserve previous focus targets for hysteresis so coalition focus never flickers every 0.5s
@@ -117,6 +143,7 @@ internal sealed class CoalitionBlackboard
         foreach (var p in world.Players.Values)
             playerIdsBuffer.Add(p.Id);
 
+        EndgameThreat = FindEndgameThreat(cache.Rankings, world.RemainingSeconds);
         if (playerIdsBuffer.Count < 2) return;
 
         scoreByPlayer.Clear();
@@ -263,6 +290,12 @@ internal sealed class CoalitionBlackboard
                 focusTargetByPlayer[actor] = attackerOwner;
                 return;
             }
+        }
+
+        if (EndgameThreat is { } leader && leader != actor && !world.AreAllied(actor, leader))
+        {
+            focusTargetByPlayer[actor] = leader;
+            return;
         }
 
         // Priority 3: Highest threat / closest common enemy across this actor's direct allies

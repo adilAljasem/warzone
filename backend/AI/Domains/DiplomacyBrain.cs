@@ -40,8 +40,10 @@ internal sealed class DiplomacyBrain
             EvaluateEndgameBetrayal(player, actorId, elapsed, world, cache, blackboard, in personality, dispatcher);
 
         // 3. Outgoing geopolitical alliance proposals (rate-limited by player.NextSocialAction)
+        var rally = cache.Coalition.LeaderToStop(actorId, world) != null;
+        if (rally) player.NextSocialAction = Math.Min(player.NextSocialAction, elapsed + 21);
         if (elapsed < 20.0 || player.NextSocialAction > elapsed) return;
-        player.NextSocialAction = elapsed + 45.0 + blackboard.Rng.Next(0, 50);
+        player.NextSocialAction = elapsed + (rally ? 12 + blackboard.Rng.Next(10) : 45 + blackboard.Rng.Next(50));
 
         if (player.Team > 0) return;
         if (world.AllianceCount(actorId) >= personality.MaxAlliances) return;
@@ -80,7 +82,8 @@ internal sealed class DiplomacyBrain
 
         var rankings = cache.Rankings.Length > 0 ? cache.Rankings : world.GetRankings();
         FindLeaderStats(rankings, out var leaderId, out var leaderScore, out var avgScore);
-        var hasRunawayLeader = elapsed >= 120.0 && leaderId != Guid.Empty && leaderScore > Math.Max(400, avgScore * 1.35);
+        var rally = cache.Coalition.LeaderToStop(actorId, world) != null;
+        var hasRunawayLeader = rally || elapsed >= 120.0 && leaderId != Guid.Empty && leaderScore > Math.Max(400, avgScore * 1.35);
         var ownPos = world.PrimaryVillage(actorId)?.Village.Position;
 
         for (var i = 0; i < pending.Length; i++)
@@ -106,7 +109,7 @@ internal sealed class DiplomacyBrain
             {
                 accept = true;
             }
-            else if (teamMismatch || world.AllianceCount(actorId) >= personality.MaxAlliances
+            else if (teamMismatch || (rally && world.AreAllied(sender.Id, leaderId)) || world.AllianceCount(actorId) >= personality.MaxAlliances
                 || !IsViablePartner(sender.Id, senderAllies, world, hasRunawayLeader ? leaderId : Guid.Empty))
             {
                 accept = false;
@@ -120,7 +123,7 @@ internal sealed class DiplomacyBrain
                 score -= UtilityCurves.Linear(grudge, 8.0, 50.0) * 0.70;
 
                 if (hasRunawayLeader && leaderId != actorId && !world.AreAllied(req.SenderId, leaderId))
-                    score += 0.24;
+                    score += rally ? 0.52 : 0.24;
 
                 // Geographic synergy
                 var senderPos = world.PrimaryVillage(req.SenderId)?.Village.Position;
@@ -161,7 +164,8 @@ internal sealed class DiplomacyBrain
 
         var rankings = cache.Rankings.Length > 0 ? cache.Rankings : world.GetRankings();
         FindLeaderStats(rankings, out var leaderId, out var leaderScore, out var avgScore);
-        var hasRunawayLeader = elapsed >= 120.0 && leaderId != Guid.Empty && leaderScore > Math.Max(400, avgScore * 1.35);
+        var rally = cache.Coalition.LeaderToStop(actorId, world) != null;
+        var hasRunawayLeader = rally || elapsed >= 120.0 && leaderId != Guid.Empty && leaderScore > Math.Max(400, avgScore * 1.35);
 
         Guid? bestCandidate = null;
         var bestScore = 0.0;
@@ -175,17 +179,18 @@ internal sealed class DiplomacyBrain
                 || world.RecentlyDeclinedAlliance(actorId, cand.Id))
                 continue;
             var allies = world.AllianceCount(cand.Id);
+            if (rally && world.AreAllied(cand.Id, leaderId)) continue;
             if (!IsViablePartner(cand.Id, allies, world, hasRunawayLeader ? leaderId : Guid.Empty)) continue;
             if (world.PendingIncomingAllianceCount(cand.Id) > 0) continue;
 
             var grudge = memory.GetGrudge(cand.Id);
-            if (grudge >= 20.0) continue;
+            if (grudge >= (rally ? 35.0 : 20.0)) continue;
 
             var score = personality.DiplomacyTrust * 0.65 - 0.20 * allies;
             score -= UtilityCurves.Linear(grudge, 5.0, 25.0) * 0.35;
 
             if (hasRunawayLeader && leaderId != actorId && !world.AreAllied(cand.Id, leaderId))
-                score += 0.28;
+                score += rally ? 0.55 : 0.28;
 
             var dist = LogisticsWorld.Distance(ownPos.Value, candCity.Village.Position);
             if (personality.BasePersonality is BotPersonality.Defensive or BotPersonality.Economic)

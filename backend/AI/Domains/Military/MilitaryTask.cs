@@ -32,6 +32,19 @@ internal readonly record struct MilitaryTask(
     Guid? TargetOwnerId = null,
     AfterAttack AfterAttack = AfterAttack.Hold)
 {
+    public double LossLimit { get; init; } = 1;
+    public int ReserveFloor { get; init; }
+    public double ReserveShare { get; init; }
+
+    public int Reserve(in BotPersonalityProfile personality, int fighters) =>
+        Math.Max(personality.HomeReserve(fighters, IsEmergency), Math.Max(ReserveFloor, (int)Math.Ceiling(fighters * ReserveShare)));
+
+    public bool CanWin(ForceProfile force, double confidence)
+    {
+        var estimate = CombatEstimator.EstimateBattle(force, ExpectedDefense, WallMultiplier, IsSiege);
+        return estimate.WinConfidence >= confidence && estimate.ExpectedAttackerLossRatio <= LossLimit;
+    }
+
     public bool CanArriveInTime(Position from, double speed, double remainingSeconds) =>
         Kind != MilitaryTaskKind.CastleContest
         || MilitaryHelpers.CanReachCastle(from, Position, speed, remainingSeconds);

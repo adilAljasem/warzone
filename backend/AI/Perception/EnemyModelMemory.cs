@@ -7,6 +7,25 @@ namespace Warzone.AI.Perception;
 
 internal sealed class EnemyProfileMemory
 {
+    public bool IsRival { get; set; }
+    public double LastArmySeenAt { get; set; }
+    public double LastCasualtyAt { get; private set; }
+    public double RecentDeaths { get; private set; }
+    private int? previousDeaths;
+
+    public void ObserveDeaths(int deaths, double elapsed, double dt)
+    {
+        RecentDeaths *= Math.Exp(-dt / 35);
+        if (previousDeaths is int previous && deaths > previous)
+        {
+            RecentDeaths += deaths - previous;
+            LastCasualtyAt = elapsed;
+        }
+        previousDeaths = deaths;
+    }
+
+    public double QuietSeconds(double elapsed) => elapsed - Math.Max(LastArmySeenAt, LastCasualtyAt);
+
     public double GrudgeScore { get; set; }
     public double ObservedMountedRatio { get; set; } = 0.25;
     public int ObservedWallLevel { get; set; }
@@ -177,6 +196,14 @@ internal sealed class EnemyModelMemory
             }
         }
 
+        foreach (var rank in cache.Rankings)
+        {
+            if (rank.Eliminated || rank.PlayerId == actorId) continue;
+            var rival = GetOrCreate(rank.PlayerId, elapsed);
+            rival.IsRival = !world.AreAllied(actorId, rank.PlayerId);
+            rival.ObserveDeaths(rank.Dead, elapsed, dt);
+        }
+
         // 2. Process combat & scout reports involving this bot OR allied commanders (shared alliance intel!)
         var reports = world.Reports;
         for (var i = 0; i < reports.Count; i++)
@@ -275,6 +302,7 @@ internal sealed class EnemyModelMemory
             }
 
             var mem = GetOrCreate(a.OwnerId, elapsed);
+            mem.LastArmySeenAt = elapsed;
             if (elapsed - mem.LastRatioSampleAt >= 6.0 || mem.CombatSamples == 0)
             {
                 mem.ObservedMountedRatio = mem.CombatSamples == 0

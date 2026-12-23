@@ -169,8 +169,10 @@ public sealed partial class GameRoom : IGameCommands
         StartInternal();
     }
 
-    internal static GameRoom CreateTrainingMatch(HashSet<Guid> challengers, int seed, bool swap, TribeType? focusTribe, BotDifficulty difficulty) =>
-        new("Training", new RoomSettings(DurationMinutes: 30, BotCount: 8, ShieldMinutes: 0, CastleUnlockMinutes: 20, BotDifficulty: difficulty),
+    internal static GameRoom CreateTrainingMatch(HashSet<Guid> challengers, int seed, bool swap, TribeType? focusTribe, BotDifficulty difficulty, bool longGame = false) =>
+        new("Training", longGame
+            ? new RoomSettings(BotCount: 8, BotDifficulty: difficulty)
+            : new RoomSettings(DurationMinutes: 30, BotCount: 8, ShieldMinutes: 0, CastleUnlockMinutes: 20, BotDifficulty: difficulty),
             DateTimeOffset.UtcNow, 1, challengers: challengers, trainingSeed: seed, trainingSwap: swap, focusTribe: focusTribe);
 
     private void AssignTrainingPairs(HashSet<Guid> challengers, Random? rng = null, bool swap = false, TribeType? focusTribe = null)

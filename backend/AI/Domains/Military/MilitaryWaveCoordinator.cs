@@ -67,7 +67,7 @@ internal sealed class MilitaryWaveCoordinator
                 : Math.Clamp(diffProfile.MinOffensiveWinConfidence + archetypeConfDelta, 0.46, 0.68);
 
             if (!desperateLastStand && task.AlliedBattleSupport.TotalFighters > 0
-                && CombatEstimator.EstimateBattle(task.AlliedBattleSupport, task.ExpectedDefense, task.WallMultiplier, task.IsSiege).WinConfidence >= minConf)
+                && task.CanWin(task.AlliedBattleSupport, minConf))
                 continue;
 
             var soloCanWin = false;
@@ -87,7 +87,7 @@ internal sealed class MilitaryWaveCoordinator
                 if (LogisticsWorld.Distance(army.Position, task.Position) > 3400.0) continue;
 
                 var soloEff = taskSupport.TotalFighters > 0 ? CombatEstimator.Combine(in p, in taskSupport) : p;
-                if (!desperateLastStand && CombatEstimator.EstimateBattle(soloEff, task.ExpectedDefense, task.WallMultiplier, task.IsSiege).WinConfidence >= minConf)
+                if (!desperateLastStand && task.CanWin(soloEff, minConf))
                 { soloCanWin = true; break; }
 
                 combined = CombatEstimator.Combine(in combined, in p);
@@ -108,13 +108,13 @@ internal sealed class MilitaryWaveCoordinator
 
                 var gp = cache.GetVillageGarrisonProfile(city.Village.Id);
                 var fighters = gp.TotalFighters - gp.ScoutCount;
-                var reserve = persProfile.HomeReserve(fighters, task.IsEmergency);
+                var reserve = task.Reserve(persProfile, fighters);
                 var usable = Math.Min(Math.Max(0, fighters - reserve), (int)(fighters * 0.78));
                 if (usable < 18) continue;
 
                 var scaled = ForceProfile.Scale(in gp, Math.Clamp(usable / (double)Math.Max(1, gp.TotalFighters), 0.0, 0.85));
                 var soloEff = taskSupport.TotalFighters > 0 ? CombatEstimator.Combine(in scaled, in taskSupport) : scaled;
-                if (!desperateLastStand && CombatEstimator.EstimateBattle(soloEff, task.ExpectedDefense, task.WallMultiplier, task.IsSiege).WinConfidence >= minConf)
+                if (!desperateLastStand && task.CanWin(soloEff, minConf))
                 { soloCanWin = true; break; }
 
                 combined = CombatEstimator.Combine(in combined, in scaled);
@@ -127,7 +127,7 @@ internal sealed class MilitaryWaveCoordinator
             if (soloCanWin || contributors < 2 || !hasSpecialist) continue;
 
             var waveEst = CombatEstimator.EstimateBattle(combined, task.ExpectedDefense, task.WallMultiplier, task.IsSiege);
-            if (waveEst.WinConfidence < minConf) continue;
+            if (waveEst.WinConfidence < minConf || waveEst.ExpectedAttackerLossRatio > task.LossLimit) continue;
 
             var score = task.BasePriority * (0.55 + waveEst.WinConfidence * 0.45) + (task.IsEmergency ? 0.30 : 0.0);
             if (score > bestWaveScore)
@@ -165,7 +165,7 @@ internal sealed class MilitaryWaveCoordinator
 
             var gp = cache.GetVillageGarrisonProfile(city.Village.Id);
             var fighters = gp.TotalFighters - gp.ScoutCount;
-            var reserve = persProfile.HomeReserve(fighters, waveTask.IsEmergency);
+            var reserve = waveTask.Reserve(persProfile, fighters);
             var maxF = Math.Max(18, (int)(fighters * 0.88));
             if (fighters - reserve < 18) continue;
 
@@ -192,7 +192,7 @@ internal sealed class MilitaryWaveCoordinator
             : waveTask.IsEmergency ? 0.45
             : waveTask.Kind == MilitaryTaskKind.CastleContest ? 0.50
             : Math.Clamp(diffProfile.MinOffensiveWinConfidence + archetypeConfDelta, 0.46, 0.68);
-        if (CombatEstimator.EstimateBattle(actualCombined, waveTask.ExpectedDefense, waveTask.WallMultiplier, waveTask.IsSiege).WinConfidence < requiredConf)
+        if (!waveTask.CanWin(actualCombined, requiredConf))
             return 0;
 
         var launched = 0;

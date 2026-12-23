@@ -53,6 +53,76 @@ internal sealed class MilitaryTaskGenerator
 
         // Soft Priority Scaling Pass: re-weight candidate tasks during Crown Keep crises instead of deleting categories!
         ApplyStrategicPriorityScaling(actorId, world, tasks);
+        if (world.Castle.Active && world.Castle.Controller is { } holder && !world.AreAllied(actorId, holder)
+            && world.Castle.Progress >= 60) return;
+
+        var leader = cache.Coalition.LeaderToStop(actorId, world);
+        ApplyForcePreservation(actorId, elapsed, world.RemainingSeconds, cache.Rankings, leader,
+            blackboard.Memory, in persProfile, tasks);
+    }
+
+    internal static void ApplyForcePreservation(Guid actorId, double elapsed, double remaining,
+        RankSnapshot[] rankings, Guid? leader, EnemyModelMemory memory,
+        in BotPersonalityProfile personality, List<MilitaryTask> tasks)
+    {
+        var tactics = personality.Tactics;
+        var patience = tactics?.Patience ?? .5;
+        var preservation = tactics?.Preservation ?? .5;
+        var opportunism = tactics?.Opportunism ?? .5;
+        var pressure = tactics?.LeaderPressure ?? .5;
+        var style = personality.Archetype switch
+        {
+            BotArchetype.Raider or BotArchetype.Conqueror => -.12,
+            BotArchetype.Fortress or BotArchetype.Boomer => .12,
+            _ => 0
+        };
+
+        // A quiet rival is a risk, not proof of a hidden army. Only use scoreboard and sightings.
+        long ownScore = 0;
+        foreach (var rank in rankings)
+            if (rank.PlayerId == actorId) ownScore = rank.Score;
+
+        var quietRivals = 0;
+        var fighting = 0;
+        foreach (var rank in rankings)
+        {
+            if (rank.Eliminated || rank.PlayerId == actorId || memory.GetEnemy(rank.PlayerId) is not { IsRival: true } enemy) continue;
+            if (enemy.RecentDeaths >= 12 && elapsed - enemy.LastCasualtyAt < 12) fighting++;
+            if (rank.Score >= Math.Max(400, ownScore * .8) && enemy.QuietSeconds(elapsed) >= 120)
+                quietRivals++;
+        }
+
+        var recovering = memory.LastObservedLossAt > 0 && elapsed - memory.LastObservedLossAt < 30 + patience * 60;
+        var waiting = fighting >= 2 && remaining > 120;
+        for (var i = 0; i < tasks.Count; i++)
+        {
+            var task = tasks[i];
+            if (task.IsEmergency || task.IsActiveBattleAssist || task.MissionTag is "ClearCamp" or "CastleDef" or "ReclaimOasis"
+                || task.Kind is not (MilitaryTaskKind.AttackArmy or MilitaryTaskKind.RaidVillage
+                    or MilitaryTaskKind.SiegeVillage or MilitaryTaskKind.BurnOasis or MilitaryTaskKind.CaptureOasis)
+                || task.TargetOwnerId is not { } target) continue;
+
+            var stopLeader = target == leader;
+            var enemy = memory.GetEnemy(target);
+            var opening = !waiting && enemy is { RecentDeaths: >= 12 } && elapsed - enemy.LastCasualtyAt >= 12;
+            var risk = quietRivals > 1 || quietRivals == 1 && enemy?.QuietSeconds(elapsed) < 120;
+            var caution = .18 + preservation * .34 + style + (recovering ? .25 : 0)
+                + (risk ? .18 : 0) + (waiting ? patience * .3 : 0);
+            if (opening) caution -= opportunism * .35;
+            if (stopLeader) caution -= .30;
+            // Release the strategic reserve as the last opportunity to act approaches.
+            caution = Math.Clamp(caution, 0, .9) * Math.Clamp((remaining - 45) / 100, 0, 1);
+            var priority = task.BasePriority * (1 - caution * .45);
+            if (leader != null) priority *= stopLeader ? 1.25 + pressure * .65 : .75 - pressure * .35;
+            if (opening) priority *= 1 + opportunism * .5;
+            tasks[i] = task with
+            {
+                BasePriority = priority,
+                ReserveShare = caution * .75,
+                ReserveFloor = (int)(caution * Math.Clamp(memory.LargestObservedEnemyArmy, 45, 180)),
+                LossLimit = Math.Clamp(1 - caution + (task.Kind == MilitaryTaskKind.SiegeVillage ? .1 : 0), .12, 1)
+            };
+        }
     }
 
     private static void ApplyStrategicPriorityScaling(Guid actorId, IWorldReadContext world, List<MilitaryTask> tasks)

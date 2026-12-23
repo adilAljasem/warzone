@@ -353,22 +353,30 @@ if (args.Length == 0 || args.Contains("--evolution"))
     // Pass baseline (28 wins) and validation (36 wins) into confirmation.
     for (int i = 0; i < 64; i++) Play(Result(candidate));
     Check(progress.Trials.Single().Confirmation?.Games == 0 && progress.Promotions == 0, "No promotion before confirmation");
-    // Boundary test on Confirmation: 111/200 rejects (needs 112/200 = 56%), 112/200 promotes.
+    var reordered = progress;
+    for (int i = 0; i < 80; i++)
+        reordered = reordered.Record(new(Wins: 1), 3, clock.GetUtcNow(), slot: 2 * i);
+    Check(reordered.Promotions == 0, "Even counts of unpaired wins cannot promote");
+    for (int i = 0; i < 80; i++)
+        reordered = reordered.Record(new(Wins: 1), 3, clock.GetUtcNow(), slot: 2 * i + 1);
+    Check(reordered.Promotions == 1, "Completing the mirrored sides allows confirmation");
+
+    // Boundary test on Confirmation: 117/200 rejects (needs 118/200 = 59%), 118/200 promotes.
     var failedConfirmation = progress;
     var passedConfirmation = progress;
     for (int i = 0; i < 200; i++)
     {
         // Interleave wins & losses so SPRT runs the full 200 games to exact boundary.
-        bool passWin = (i * 112) / 200 != ((i + 1) * 112) / 200;
-        bool failWin = (i * 111) / 200 != ((i + 1) * 111) / 200;
+        bool passWin = (i * 118) / 200 != ((i + 1) * 118) / 200;
+        bool failWin = (i * 117) / 200 != ((i + 1) * 117) / 200;
         passedConfirmation = passedConfirmation.Record(passWin ? new(Wins: 1) : new(Losses: 1), 3, clock.GetUtcNow());
         failedConfirmation = failedConfirmation.Record(failWin ? new(Wins: 1) : new(Losses: 1), 3, clock.GetUtcNow());
     }
-    Check(failedConfirmation.Promotions == 0 && failedConfirmation.History.Last().ConfirmationWins is <= 111
+    Check(failedConfirmation.Promotions == 0 && failedConfirmation.History.Last().ConfirmationWins is <= 117
         && failedConfirmation.History.Last().ConfirmationGames is >= 198 and <= 200
-        && failedConfirmation.SincePromotion == 3, "Futility rejects impossible 111/200 and tracks stagnation");
+        && failedConfirmation.SincePromotion == 3, "Futility rejects impossible 117/200 and tracks stagnation");
     Check(passedConfirmation.Promotions == 1 && passedConfirmation.SincePromotion == 0
-        && passedConfirmation.Champion == expected && passedConfirmation.ChampionGeneration == 3, "Promote at 112 of 200 (56%)");
+        && passedConfirmation.Champion == expected && passedConfirmation.ChampionGeneration == 3, "Promote at 118 of 200 (59%)");
     // Also verify SPRT early promotion on strong Confirmation performance (80 consecutive wins).
     for (int i = 0; i < 80; i++) Play(Result(candidate));
     Check(progress.SincePromotion == 0 && progress.Methods.Values.Sum(m => m.Promoted) == 1
@@ -390,6 +398,14 @@ if (args.Length == 0 || args.Contains("--evolution"))
     var single = expected.Romans.MutateSkill(2, .7);
     Check(single with { Defense = expected.Romans.Defense } == expected.Romans,
         "A defense-only mutation preserves all other parameters");
+    for (int skill = 24; skill < 28; skill++)
+    {
+        var before = TrainingEvolution.Encode(expected.Romans);
+        var after = TrainingEvolution.Encode(expected.Romans.MutateSkill(skill, .7));
+        Check(after[skill] != before[skill] && after.Where((v, i) => i != skill && v != before[i]).Count() == 0
+            && Math.Abs(TrainingEvolution.Encode(TrainingEvolution.Decode(after))[skill] - after[skill]) < 1e-8,
+            "Strategic skill mutates independently and survives ES encoding");
+    }
     var tacticalSkill = expected.Romans.MutateSkill(20, .7);
     Check(tacticalSkill.Tactics?.SiegePowerMultiplier != expected.Romans.Tactics?.SiegePowerMultiplier
         && tacticalSkill.Economy == expected.Romans.Economy,
@@ -475,7 +491,7 @@ if (args.Length == 0 || args.Contains("--evolution"))
         Generation = 10, Promotions = 1, Champion = prevChamp,
         Trials =
         [
-            new TrainingTrial(candAll, new(), 10, Validation: new(45, 35), Confirmation: new(111, 88), Method: "refine", VsChampionTribes: regGaps),
+            new TrainingTrial(candAll, new(), 10, Validation: new(45, 35), Confirmation: new(117, 82), Method: "refine", VsChampionTribes: regGaps),
             new TrainingTrial(germOnly, new(), 11, Validation: new(10, 5), Method: "es", FocusTribe: (int)TribeType.Germans)
         ]
     };
@@ -500,6 +516,20 @@ if (args.Length == 0 || args.Contains("--evolution"))
         var upgraded = TrainingProgress.Load(file).Record(new(Wins: 1),207,clock.GetUtcNow());
         Check(upgraded is { ChampionGeneration:147, Completed:30929, Promotions:3 } && upgraded.Champion.Romans.Economy == .1
             && upgraded.Trials.Single() is { Method:"legacy", Confirmation.Games:0 }, "Upgrade live asynchronous trials without auto-promoting");
+        File.WriteAllText(file, """{"ConfirmationDifficulty":2,"Generation":207,"Completed":30928,"Promotions":3,"Champion":{"Romans":{"Economy":0.1,"Tactics":{"AttackDelay":30}}},"Trials":[{"Id":207,"Weights":{},"Baseline":{},"Validation":{"Wins":60},"Confirmation":{"Wins":80}}]}""");
+        var upgradedStrategy = TrainingProgress.Load(file);
+        Check(upgradedStrategy is { Completed: 30928, PendingBenchmark: true, Champion.Romans.Economy: .1 }
+            && upgradedStrategy.Champion.Romans.Tactics is { Preservation: .5, Patience: .5, Opportunism: .5, LeaderPressure: .5 }
+            && upgradedStrategy.Trials.Single() is { Id: 207, Validation.Games: 0, Confirmation: null },
+            "Upgrade live training without losing champion or mixing incompatible results");
+        var partialPair = new TrainingProgress().Record(new(Wins: 1), 1, clock.GetUtcNow(), slot: 1);
+        partialPair.Save(file);
+        var resuming = new BotTraining(clock) { Progress = TrainingProgress.Load(file) };
+        resuming.Poll(local, false);
+        resuming.Configure([new("local", 2)]);
+        var reissued = resuming.Poll(local, false).Games;
+        Check(reissued.Select(g => g.Slot).SequenceEqual([0, 2]), "Restart only reissues missing sides");
+
         upgraded.Save(file);
         Check(TrainingProgress.Load(file).Trials.Single().Confirmation?.Games == 0, "Resume a confirmation");
         File.WriteAllText(file, """{"Generation":208,"Completed":3456,"Trials":[{"Id":208,"Weights":{},"Baseline":{},"Validation":{"Wins":50},"Confirmation":{"Wins":111,"Losses":88}}]}""");
@@ -530,13 +560,13 @@ if (args.Length == 0 || args.Contains("--evolution"))
             && assigned.Length == 180 && tail.Progress.Completed == 2590, "Fill 170 slots alongside final ten games");
         File.WriteAllText(file, """{"Generation":7,"Trials":[{"Weights":{},"Baseline":{"Wins":60,"Losses":40}},{"Weights":{},"Baseline":{"Wins":70,"Losses":30}}],"Finalist":1,"Challenge":{"Wins":42,"Losses":37}}""");
         var overlap = new BotTraining(clock) { Progress = TrainingProgress.Load(file) };
+        overlap.Progress = overlap.Progress with { Trials = overlap.Progress.Trials.Select(t => t.Id == 7
+            ? t with { Validation = new(43,37), Confirmation = new(117,82) } : t).ToArray() };
         overlap.Poll(local, false);
         overlap.Configure([new("local",80)]);
         var oldPlan = overlap.Poll(local, false);
         Check(oldPlan.Games.Count(g => g.Trial == 7) == 1 && oldPlan.Games.Count(g => g.Trial == 8) == 79,
             "Preserve the unfinished finalist and other qualified baselines");
-        overlap.Progress = overlap.Progress with { Trials = overlap.Progress.Trials.Select(t => t.Id == 7
-            ? t with { Validation = new(43,37), Confirmation = new(111,88) } : t).ToArray() };
         var retry = overlap.Poll(local with { Results = Scores(oldPlan,80) },false);
         Check(overlap.Progress.Completed == 1 && overlap.Progress.ChampionBaselineWins == 70
             && retry.Games.All(g => g.Validation && g.Trial == 8) && !retry.Games.Intersect(oldPlan.Games).Any(),
@@ -633,9 +663,15 @@ if (args.Length == 0 || args.Contains("--evolution"))
             "Pure defensive garrison reports zero OffensiveCombatPower so it does not trigger premature AllInSiege");
 
         var match = TrainingMatch.Create(progress, progress.Generation);
+        var longBenchmark = TrainingMatch.Create(progress, progress.Generation, seed: 4244);
+        Check(longBenchmark.Room.Settings is { DurationMinutes: 60, ShieldMinutes: 5, CastleUnlockMinutes: 45, BotDifficulty: BotDifficulty.Hard },
+            "Hard benchmark includes standard one-hour games with protection");
+        var screening = new TrainingProgress();
+        Check(TrainingMatch.Create(screening, 1).Room.Settings.BotDifficulty == BotDifficulty.Normal,
+            "Initial screening stays on Normal");
         var finalist = progress.Trials.Single(t => t.Id == progress.Generation) with { Validation = new(50, 30), Confirmation = new() };
         var hardMatch = TrainingMatch.Create(progress with { Trials = [finalist] }, finalist.Id, seed: 4242);
-        Check(match.Room.Settings.BotDifficulty == BotDifficulty.Normal && hardMatch.Room.Players.Values.All(
+        Check(match.Room.Settings.BotDifficulty == BotDifficulty.Hard && hardMatch.Room.Players.Values.All(
             p => hardMatch.Room.BotDifficultyFor(p.Id) == BotDifficulty.Hard), "Confirm candidates against the champion on Hard");
         hardMatch.StepsLeft = 8;
         hardMatch.AdvanceUntilBatch(batch: false);

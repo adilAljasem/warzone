@@ -35,16 +35,16 @@ public sealed record TribeEsState(
 
 internal static class TrainingEvolution
 {
-    internal const int ParamCount = 24;
+    internal const int ParamCount = 28;
     internal const int EsBatchSize = 8;
     internal const int EsParents = 4;
-    internal const int CurrentBoundsVersion = 2;
+    internal const int CurrentBoundsVersion = 3;
     internal const double ChampionAnchorFitness = 1.50;
     private const double MeanLearningRate = 0.65;
 
     internal static readonly TribeType[] Tribes = Enum.GetValues<TribeType>();
 
-    // (Min, Max, Default) for each of the 24 per-tribe trainable parameters.
+    // (Min, Max, Default) for each of the per-tribe trainable parameters.
     internal static readonly (double Min, double Max, double Default)[] Bounds =
     [
         (-0.55, 0.55, 0.0),   // 0: Economy
@@ -71,6 +71,10 @@ internal static class TrainingEvolution
         (0.40, 1.60, 1.0),    // 21: BoomWindowMultiplier
         (-0.20, 0.20, 0.0),   // 22: RetreatBias
         (-0.25, 0.25, 0.0),   // 23: DiplomacyBias
+        (0, 1, .5), // 24: Preservation
+        (0, 1, .5), // 25: Patience
+        (0, 1, .5), // 26: Opportunism
+        (0, 1, .5), // 27: LeaderPressure
     ];
 
     private static readonly double[] RecombinationWeights = BuildWeights(EsParents);
@@ -113,7 +117,11 @@ internal static class TrainingEvolution
             t?.SiegePowerMultiplier ?? Bounds[20].Default,
             t?.BoomWindowMultiplier ?? Bounds[21].Default,
             t?.RetreatBias ?? Bounds[22].Default,
-            t?.DiplomacyBias ?? Bounds[23].Default
+            t?.DiplomacyBias ?? Bounds[23].Default,
+            t?.Preservation ?? Bounds[24].Default,
+            t?.Patience ?? Bounds[25].Default,
+            t?.Opportunism ?? Bounds[26].Default,
+            t?.LeaderPressure ?? Bounds[27].Default
         ];
         var vec = new double[ParamCount];
         for (int i = 0; i < ParamCount; i++)
@@ -151,7 +159,8 @@ internal static class TrainingEvolution
             SiegePowerMultiplier: Val(20),
             BoomWindowMultiplier: Val(21),
             RetreatBias: Val(22),
-            DiplomacyBias: Val(23));
+            DiplomacyBias: Val(23),
+            Preservation: Val(24), Patience: Val(25), Opportunism: Val(26), LeaderPressure: Val(27));
 
         return new BotWeights(Val(0), Val(1), Val(2), Val(3), Val(4), Val(5), tactics);
     }
